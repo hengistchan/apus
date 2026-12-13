@@ -2,7 +2,7 @@
 //! (centered icon toolbar tabs + right-aligned two-column form grid + minimal footer).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use captr_core::settings::{
@@ -24,13 +24,13 @@ use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, BoxShadow, ClickEvent, Context, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
-    Render, StatefulInteractiveElement, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowOptions, div, point, px, rems, rgba, size, svg,
+    Render, StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowOptions, div, point, px, rems, rgba, size, svg,
 };
 
 use crate::i18n::{
     Strings, fmt_hotkey_conflict, fmt_hotkey_failed, fmt_hotkey_updated, fmt_record_hotkey_updated,
-    fmt_save_updated, resolve_language, strings,
+    fmt_save_updated, fmt_update_available, resolve_language, strings,
 };
 
 /// Active top-toolbar tab in [`PreferencesView`].
@@ -65,6 +65,8 @@ pub struct SharedSettings {
     path: Option<PathBuf>,
     /// Monotonic revision of the latest requested write (latest-wins).
     revision: Arc<AtomicU64>,
+    /// Coalesces rapid bursts of setting mutations onto a single background writer.
+    writer_active: Arc<AtomicBool>,
     /// Serializes background writers so the file is never written concurrently.
     write_lock: Arc<Mutex<()>>,
 }
@@ -83,6 +85,7 @@ impl SharedSettings {
             inner: Arc::new(RwLock::new(settings)),
             path: None,
             revision: Arc::default(),
+            writer_active: Arc::default(),
             write_lock: Arc::default(),
         }
     }
@@ -101,6 +104,7 @@ impl SharedSettings {
             inner: Arc::new(RwLock::new(loaded)),
             path,
             revision: Arc::default(),
+            writer_active: Arc::default(),
             write_lock: Arc::default(),
         }
     }
@@ -126,23 +130,46 @@ impl SharedSettings {
             }
             Err(_) => return self.get(),
         };
-        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(path) = &self.path {
-            let contents = updated.to_config_string();
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        if let Some(path) = &self.path
+            && self
+                .writer_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let inner = Arc::clone(&self.inner);
             let latest = Arc::clone(&self.revision);
+            let active = Arc::clone(&self.writer_active);
             let lock = Arc::clone(&self.write_lock);
             let path = path.clone();
-            // Persist off the UI thread; superseded writes are skipped and the
-            // file is replaced atomically via a temp file + rename.
+            // Coalesced background writer: drains all concurrent setting mutations
+            // on a single worker thread and writes atomically via temp file + rename.
             std::thread::spawn(move || {
                 let _guard = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if latest.load(Ordering::SeqCst) != rev {
-                    return;
-                }
-                if let Err(err) = write_atomic(&path, &contents) {
-                    tracing::warn!(error = %err, path = %path.display(), "failed to persist Captr settings");
+                loop {
+                    let target_rev = latest.load(Ordering::SeqCst);
+                    let contents = inner
+                        .read()
+                        .map(|g| g.to_config_string())
+                        .unwrap_or_default();
+                    if !contents.is_empty()
+                        && let Err(err) = write_atomic(&path, &contents)
+                    {
+                        tracing::warn!(error = %err, path = %path.display(), "failed to persist Captr settings");
+                    }
+                    if latest.load(Ordering::SeqCst) == target_rev {
+                        active.store(false, Ordering::Release);
+                        // Guard against a mutation landing right before `active` cleared.
+                        if latest.load(Ordering::SeqCst) == target_rev
+                            || active
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             });
         }
@@ -451,6 +478,7 @@ pub struct PreferencesView {
     cached_settings_rev: u64,
     screen_recording_granted: bool,
     accessibility_granted: bool,
+    _appearance_sub: Subscription,
 }
 
 impl Drop for PreferencesView {
@@ -482,6 +510,14 @@ impl PreferencesView {
                 prefs.registry.clear();
             });
             true
+        });
+        let weak_appearance = cx.weak_entity();
+        let settings_for_appearance = settings.clone();
+        let appearance_sub = window.observe_window_appearance(move |win, cx| {
+            if settings_for_appearance.get().theme == ThemePreference::System {
+                apply_theme_preference(ThemePreference::System, Some(win), cx);
+                let _ = weak_appearance.update(cx, |_, cx| cx.notify());
+            }
         });
         let tab_focus_handles = [
             cx.focus_handle().tab_stop(true),
@@ -523,6 +559,7 @@ impl PreferencesView {
             cached_settings_rev,
             screen_recording_granted,
             accessibility_granted,
+            _appearance_sub: appearance_sub,
         }
     }
 
@@ -593,6 +630,39 @@ impl PreferencesView {
             });
         })
         .detach();
+    }
+
+    /// Moves keyboard focus and selection across the top Preferences tab bar
+    /// (`Left` / `Right` / `Home` / `End` composite navigation).
+    fn navigate_tab_by_key(
+        &mut self,
+        current_ix: usize,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const TABS: [PreferencesTab; 4] = [
+            PreferencesTab::General,
+            PreferencesTab::Toolbar,
+            PreferencesTab::Permissions,
+            PreferencesTab::Shortcuts,
+        ];
+        let next_ix = match key {
+            "left" => (current_ix + TABS.len() - 1) % TABS.len(),
+            "right" => (current_ix + 1) % TABS.len(),
+            "home" => 0,
+            "end" => TABS.len() - 1,
+            "enter" | "space" => current_ix,
+            _ => return false,
+        };
+        self.tab_focus_handles[next_ix].focus(window, cx);
+        self.select_tab(TABS[next_ix], cx);
+        true
+    }
+    /// Returns the currently active [`PreferencesTab`].
+    #[must_use]
+    pub const fn active_tab(&self) -> PreferencesTab {
+        self.active_tab
     }
 
     /// Switches the active toolbar tab.
@@ -1477,7 +1547,8 @@ impl PreferencesView {
                                     .xsmall()
                                     .ghost()
                                     .disabled(!can_up)
-                                    .label("↑")
+                                    .icon(Icon::empty().path("icons/chevron-up.svg"))
+                                    .tooltip(t.tip_move_up)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.move_toolbar_tool_up(tool, cx);
                                     })),
@@ -1487,7 +1558,8 @@ impl PreferencesView {
                                     .xsmall()
                                     .ghost()
                                     .disabled(!can_down)
-                                    .label("↓")
+                                    .icon(Icon::empty().path("icons/chevron-down.svg"))
+                                    .tooltip(t.tip_move_down)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.move_toolbar_tool_down(tool, cx);
                                     })),
@@ -1602,7 +1674,7 @@ impl PreferencesView {
                     .child(shortcut_item(t.sc_pin_opacity, &["⌘Scroll / [ ]"], cx))
                     .child(shortcut_item(t.sc_pin_reset, &["0"], cx))
                     .child(shortcut_item(t.sc_save, &["⌘", "S"], cx))
-                    .child(shortcut_item(t.sc_pin_menu, &["Right-click"], cx))
+                    .child(shortcut_item(t.sc_pin_menu, &[t.key_right_click], cx))
                     .child(shortcut_item(t.sc_exit, &["Esc"], cx)),
             )
     }
@@ -1658,9 +1730,9 @@ impl Render for PreferencesView {
                         cx.listener(|this, _, _, cx| {
                             this.select_tab(PreferencesTab::General, cx);
                         }),
-                        cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.select_tab(PreferencesTab::General, cx);
+                        cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if this.navigate_tab_by_key(0, event.keystroke.key.as_str(), window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         }),
@@ -1675,9 +1747,9 @@ impl Render for PreferencesView {
                         cx.listener(|this, _, _, cx| {
                             this.select_tab(PreferencesTab::Toolbar, cx);
                         }),
-                        cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.select_tab(PreferencesTab::Toolbar, cx);
+                        cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if this.navigate_tab_by_key(1, event.keystroke.key.as_str(), window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         }),
@@ -1692,9 +1764,9 @@ impl Render for PreferencesView {
                         cx.listener(|this, _, _, cx| {
                             this.select_tab(PreferencesTab::Permissions, cx);
                         }),
-                        cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.select_tab(PreferencesTab::Permissions, cx);
+                        cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if this.navigate_tab_by_key(2, event.keystroke.key.as_str(), window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         }),
@@ -1709,9 +1781,9 @@ impl Render for PreferencesView {
                         cx.listener(|this, _, _, cx| {
                             this.select_tab(PreferencesTab::Shortcuts, cx);
                         }),
-                        cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.select_tab(PreferencesTab::Shortcuts, cx);
+                        cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if this.navigate_tab_by_key(3, event.keystroke.key.as_str(), window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         }),
@@ -1747,7 +1819,38 @@ impl Render for PreferencesView {
                     .child(tab_content),
             );
 
-        // Minimal macOS-native footer status bar: optional left note + bottom-right version & status.
+        // Minimal macOS-native footer status bar: optional left note + bottom-right version & truth-reflective update status.
+        let mut version_status = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(format!("v{}", env!("CARGO_PKG_VERSION")));
+        match &self.update_state {
+            UpdateCheckState::Idle | UpdateCheckState::Failed(_) => {}
+            UpdateCheckState::Checking => {
+                version_status = version_status.child("·").child(t.updates_checking);
+            }
+            UpdateCheckState::UpToDate => {
+                version_status = version_status
+                    .child(
+                        svg()
+                            .path("icons/circle-check.svg")
+                            .size_3()
+                            .text_color(theme.success),
+                    )
+                    .child(t.status_up_to_date);
+            }
+            UpdateCheckState::Available(info) => {
+                version_status = version_status.child(
+                    div()
+                        .text_color(theme.info)
+                        .child(fmt_update_available(lang, &info.tag_name)),
+                );
+            }
+        }
+
         let footer = div()
             .flex_shrink_0()
             .w_full()
@@ -1764,22 +1867,7 @@ impl Render for PreferencesView {
                     .text_color(theme.muted_foreground)
                     .child(self.status_note.clone().unwrap_or_default()),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .child(
-                        svg()
-                            .path("icons/circle-check.svg")
-                            .size_3()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(t.status_up_to_date),
-            );
+            .child(version_status);
 
         div()
             .id("captr-preferences-root")
@@ -1856,6 +1944,7 @@ fn toolbar_tab(
     };
     let hover_bg = theme.accent;
     let active_bg = theme.accent;
+    let press_bg = theme.secondary_active;
     let ring = theme.ring;
     div()
         .id(id)
@@ -1870,6 +1959,7 @@ fn toolbar_tab(
             gpui_kit::transparent_black()
         })
         .hover(move |s| if active { s } else { s.bg(hover_bg) })
+        .active(move |s| s.bg(press_bg))
         .focus_visible(move |s| {
             s.shadow(vec![BoxShadow {
                 color: ring,
@@ -1967,4 +2057,52 @@ fn shortcut_item(
                 .child(label),
         )
         .child(keycaps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesced_disk_persistence_writes_latest_revision_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "captr-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let path = dir.join("settings.conf");
+        let store = SharedSettings {
+            inner: Arc::new(RwLock::new(AppSettings::default())),
+            path: Some(path.clone()),
+            revision: Arc::default(),
+            writer_active: Arc::default(),
+            write_lock: Arc::default(),
+        };
+
+        for idx in 0..12 {
+            store.update(|s| {
+                s.ui_element_snap = idx % 2 == 0;
+                s.theme = if idx == 11 {
+                    ThemePreference::Light
+                } else {
+                    ThemePreference::Dark
+                };
+            });
+        }
+
+        for _ in 0..50 {
+            if !store.writer_active.load(Ordering::Acquire) && path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        let reloaded = AppSettings::from_config_string(&raw);
+        assert_eq!(reloaded.theme, ThemePreference::Light);
+        assert!(!reloaded.ui_element_snap);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

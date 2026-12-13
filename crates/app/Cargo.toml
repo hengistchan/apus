@@ -12,6 +12,8 @@ rust-version.workspace = true
 default = ["gpui-pre"]
 gpui-pre = ["gpui-kit/gpui-pre"]
 gpui-fast = ["gpui-kit/gpui-fast"]
+inspector = ["gpui-kit/inspector"]
+test-support = ["gpui-kit/test-support"]
 
 [dependencies]
 anyhow.workspace = true

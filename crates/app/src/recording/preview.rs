@@ -18,7 +18,7 @@ use captr_core::recording::{
     DEFAULT_GIF_MAX_WIDTH, RecordingFormat, TrimRange, default_recording_filename,
     format_recording_duration, format_trim_time_ms,
 };
-use captr_core::settings::ResolvedLanguage;
+use captr_core::settings::{ResolvedLanguage, ThemePreference};
 use captr_platform::{
     GifExportOptions, NativeVideoPlayer, PlatformServices, attach_native_video_player,
     export_mp4_to_gif, open_file_in_default_app, trim_recording,
@@ -26,10 +26,11 @@ use captr_platform::{
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Colorize, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, canvas as gpui_canvas, div, px, size,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, BoxShadow, Context, CursorStyle,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, Styled,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas as gpui_canvas, div,
+    point, px, size,
 };
 use raw_window_handle::HasWindowHandle;
 
@@ -101,6 +102,8 @@ pub struct RecordingPreviewView {
     settings: SharedSettings,
     lang: ResolvedLanguage,
     focus_handle: FocusHandle,
+    scrubber_focus_handle: FocusHandle,
+    hovered_trim_handle: bool,
     native_player: Option<Rc<Box<dyn NativeVideoPlayer>>>,
     native_pos_ms: u64,
     playing: bool,
@@ -114,6 +117,7 @@ pub struct RecordingPreviewView {
     prebake_seq: u64,
     pending_gif_action: Option<PendingGifAction>,
     status_note: Option<String>,
+    _appearance_sub: Subscription,
 }
 
 impl Drop for RecordingPreviewView {
@@ -130,8 +134,9 @@ impl Drop for RecordingPreviewView {
 }
 
 impl RecordingPreviewView {
+    /// Creates a new post-recording preview & trim view.
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         temp_path: PathBuf,
         format: RecordingFormat,
         duration_secs: u64,
@@ -143,11 +148,20 @@ impl RecordingPreviewView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let scrubber_focus_handle = cx.focus_handle().tab_stop(true);
         focus_handle.focus(window, cx);
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = weak_close.update(cx, |preview, _| preview.teardown_resources());
             true
+        });
+        let weak_appearance = cx.weak_entity();
+        let settings_for_appearance = settings.clone();
+        let appearance_sub = window.observe_window_appearance(move |win, cx| {
+            if settings_for_appearance.get().theme == ThemePreference::System {
+                apply_theme_preference(ThemePreference::System, Some(win), cx);
+                let _ = weak_appearance.update(cx, |_, cx| cx.notify());
+            }
         });
 
         let mp4_size_bytes = std::fs::metadata(&temp_path).map_or(0, |m| m.len());
@@ -164,10 +178,12 @@ impl RecordingPreviewView {
             }
         });
 
-        let total_ms = native_player.as_ref().map_or_else(
-            || duration_secs.max(1) * 1_000,
-            |p| p.duration_ms().max(200),
-        );
+        let fallback_ms = (duration_secs.max(1) * 1_000).max(200);
+        let total_ms = native_player.as_ref().map_or(fallback_ms, |p| {
+            let d = p.duration_ms();
+            // The platform floors unreadable durations at 200ms; treat that as unknown.
+            if d > 200 { d } else { fallback_ms }
+        });
         let effective_duration_secs = (total_ms / 1_000).max(1);
         let trim = TrimRange::full(total_ms);
 
@@ -186,6 +202,8 @@ impl RecordingPreviewView {
             settings,
             lang,
             focus_handle,
+            scrubber_focus_handle,
+            hovered_trim_handle: false,
             native_player,
             native_pos_ms: 0,
             playing: true,
@@ -197,6 +215,7 @@ impl RecordingPreviewView {
             prebake_seq: 0,
             pending_gif_action: None,
             status_note: None,
+            _appearance_sub: appearance_sub,
         };
 
         // 30Hz lightweight UI sync loop: updates scrubber playhead and loops
@@ -217,8 +236,13 @@ impl RecordingPreviewView {
                             let Some(player) = p.native_player.as_ref() else {
                                 return;
                             };
+                            // While paused or scrubbing, the user's seek target owns the
+                            // playhead; async AVPlayer seeks must not clobber it.
+                            if !p.playing || p.drag_target.is_some() {
+                                return;
+                            }
                             let mut pos = player.current_time_ms();
-                            if p.playing && p.drag_target.is_none() {
+                            {
                                 let end_bound = p.trim.end_ms.saturating_sub(25);
                                 let cooling_down = last_loop_seek
                                     .is_some_and(|t| t.elapsed() < LOOP_SEEK_COOLDOWN);
@@ -252,6 +276,18 @@ impl RecordingPreviewView {
         }
 
         view
+    }
+
+    /// Returns the currently selected export format (`MP4` or `GIF`).
+    #[must_use]
+    pub const fn export_format(&self) -> RecordingFormat {
+        self.format
+    }
+
+    /// Returns the active [`TrimRange`].
+    #[must_use]
+    pub const fn trim_range(&self) -> TrimRange {
+        self.trim
     }
 
     fn teardown_resources(&mut self) {
@@ -487,23 +523,51 @@ impl RecordingPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let moved = std::fs::rename(gif_path, dest).or_else(|_| {
-            std::fs::copy(gif_path, dest)?;
-            let _ = std::fs::remove_file(gif_path);
-            Ok::<_, std::io::Error>(())
-        });
-        match moved {
-            Ok(()) => {
-                tracing::info!(path = %dest.display(), "saved prebaked GIF to disk (0ms)");
-                self.keep_prebaked_gif = true;
-                self.teardown_and_close(window);
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to save prebaked GIF to disk");
-                self.status_note = Some(err.to_string());
-                cx.notify();
-            }
+        if std::fs::rename(gif_path, dest).is_ok() {
+            tracing::info!(path = %dest.display(), "saved prebaked GIF to disk (0ms)");
+            self.keep_prebaked_gif = true;
+            self.teardown_and_close(window);
+            return;
         }
+        // Cross-volume fallback: copy off the main UI thread so large exports never stall.
+        self.exporting = true;
+        self.keep_prebaked_gif = true;
+        cx.notify();
+        let src = gif_path.to_path_buf();
+        let dst = dest.to_path_buf();
+        let win_handle = Window::window_handle(window);
+        cx.spawn(async move |weak, cx| {
+            let dst_bg = dst.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::copy(&src, &dst_bg)?;
+                    let _ = std::fs::remove_file(&src);
+                    Ok::<_, std::io::Error>(())
+                })
+                .await;
+            match res {
+                Ok(()) => {
+                    tracing::info!(path = %dst.display(), "saved prebaked GIF across volumes");
+                    let _ = win_handle.update(cx, |_, win, cx| {
+                        let _ = weak.update(cx, |view, _| {
+                            view.exporting = false;
+                            view.teardown_and_close(win);
+                        });
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to save prebaked GIF to disk");
+                    let _ = weak.update(cx, |view, cx| {
+                        view.exporting = false;
+                        view.keep_prebaked_gif = false;
+                        view.status_note = Some(err.to_string());
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn finalize_copy_prebaked_gif(
@@ -602,17 +666,34 @@ impl RecordingPreviewView {
         self.apply_track_ratio(target, rel, cx);
     }
 
+    fn is_near_trim_handle(&self, x: Pixels) -> bool {
+        let Some((rel, width)) = self.ratio_for_x(x) else {
+            return false;
+        };
+        let start_rel = (self.trim.start_ms as f32) / (self.total_ms.max(1) as f32);
+        let end_rel = (self.trim.end_ms as f32) / (self.total_ms.max(1) as f32);
+        ((rel - start_rel).abs() * width <= 12.0) || ((rel - end_rel).abs() * width <= 12.0)
+    }
+
     fn on_root_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.exporting {
             self.drag_target = None;
             self.drag_initial_trim = None;
             return;
         }
-        let Some(target) = self.drag_target else {
+        if let Some(target) = self.drag_target {
+            if let Some((rel, _)) = self.ratio_for_x(event.position.x) {
+                self.apply_track_ratio(target, rel, cx);
+            }
             return;
-        };
-        if let Some((rel, _)) = self.ratio_for_x(event.position.x) {
-            self.apply_track_ratio(target, rel, cx);
+        }
+        let bounds = self.track_bounds.get();
+        let in_y = event.position.y >= bounds.origin.y
+            && event.position.y <= bounds.origin.y + bounds.size.height;
+        let near = in_y && self.is_near_trim_handle(event.position.x);
+        if self.hovered_trim_handle != near {
+            self.hovered_trim_handle = near;
+            cx.notify();
         }
     }
 
@@ -823,23 +904,51 @@ impl RecordingPreviewView {
 
         // MP4 save path
         if !self.trim.is_trimmed(self.total_ms) {
-            let moved = std::fs::rename(&self.temp_path, &dest).or_else(|_| {
-                std::fs::copy(&self.temp_path, &dest)?;
-                let _ = std::fs::remove_file(&self.temp_path);
-                Ok::<_, std::io::Error>(())
-            });
-            match moved {
-                Ok(()) => {
-                    tracing::info!(path = %dest.display(), "saved MP4 recording to disk");
-                    self.keep_temp_file = true;
-                    self.teardown_and_close(window);
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to save MP4 recording to disk");
-                    self.status_note = Some(err.to_string());
-                    cx.notify();
-                }
+            if std::fs::rename(&self.temp_path, &dest).is_ok() {
+                tracing::info!(path = %dest.display(), "saved MP4 recording to disk");
+                self.keep_temp_file = true;
+                self.teardown_and_close(window);
+                return;
             }
+            // Cross-volume fallback: copy off the main UI thread so large MP4s never block.
+            self.exporting = true;
+            self.keep_temp_file = true;
+            cx.notify();
+            let src = self.temp_path.clone();
+            let dst = dest.clone();
+            let win_handle = Window::window_handle(window);
+            cx.spawn(async move |weak, cx| {
+                let dst_bg = dst.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        std::fs::copy(&src, &dst_bg)?;
+                        let _ = std::fs::remove_file(&src);
+                        Ok::<_, std::io::Error>(())
+                    })
+                    .await;
+                match res {
+                    Ok(()) => {
+                        tracing::info!(path = %dst.display(), "saved MP4 recording across volumes");
+                        let _ = win_handle.update(cx, |_, win, cx| {
+                            let _ = weak.update(cx, |view, _| {
+                                view.exporting = false;
+                                view.teardown_and_close(win);
+                            });
+                        });
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to save MP4 recording to disk");
+                        let _ = weak.update(cx, |view, cx| {
+                            view.exporting = false;
+                            view.keep_temp_file = false;
+                            view.status_note = Some(err.to_string());
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+            .detach();
             return;
         }
 
@@ -893,12 +1002,53 @@ impl RecordingPreviewView {
         self.teardown_and_close(window);
     }
 
+    fn step_playhead_by_ms(&mut self, delta_ms: i64, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        let next = if delta_ms >= 0 {
+            self.native_pos_ms.saturating_add(delta_ms as u64)
+        } else {
+            self.native_pos_ms.saturating_sub((-delta_ms) as u64)
+        }
+        .clamp(self.trim.start_ms, self.trim.end_ms);
+        self.playing = false;
+        self.native_pos_ms = next;
+        if let Some(player) = self.native_player.as_ref() {
+            player.pause();
+            player.seek_ms(next);
+        }
+        cx.notify();
+    }
+
+    fn set_trim_bound_at_playhead(&mut self, is_start: bool, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        let prev = self.trim;
+        if is_start {
+            self.trim.set_start_ms(self.native_pos_ms, self.total_ms);
+        } else {
+            self.trim.set_end_ms(self.native_pos_ms, self.total_ms);
+        }
+        if self.trim != prev && self.format == RecordingFormat::Gif {
+            self.schedule_speculative_prebake(PREBAKE_DEBOUNCE, cx);
+        }
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let cmd = event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
+        let step_ms = if shift { 1_000 } else { 100 };
         match key {
             "escape" => self.discard_and_close(window),
             "space" => self.toggle_play(cx),
+            "left" if !cmd => self.step_playhead_by_ms(-step_ms, cx),
+            "right" if !cmd => self.step_playhead_by_ms(step_ms, cx),
+            "[" if !cmd => self.set_trim_bound_at_playhead(true, cx),
+            "]" if !cmd => self.set_trim_bound_at_playhead(false, cx),
             "c" if cmd => self.copy_to_clipboard(window, cx),
             "s" if cmd => self.save_to_disk(window, cx),
             "enter" => self.save_to_disk(window, cx),
@@ -923,13 +1073,23 @@ impl Render for RecordingPreviewView {
             theme.muted
         };
 
-        let duration_label = format_recording_duration(self.duration_secs);
+        let is_trimmed = self.trim.is_trimmed(self.total_ms);
+        let trimmed_ms = self.trim.end_ms.saturating_sub(self.trim.start_ms);
+        let effective_secs = if is_trimmed {
+            ((trimmed_ms + 500) / 1_000).max(1)
+        } else {
+            self.duration_secs
+        };
+        let duration_label = format_recording_duration(effective_secs);
+        let mp4_size_label = if is_trimmed && self.total_ms > 0 {
+            let est = ((self.mp4_size_bytes as f64) * (trimmed_ms as f64 / self.total_ms as f64))
+                .round() as u64;
+            format!("~{}", format_file_size(est.max(1)))
+        } else {
+            format_file_size(self.mp4_size_bytes)
+        };
         let meta_badge = match self.format {
-            RecordingFormat::Mp4 => format!(
-                "MP4 · {} · {}",
-                duration_label,
-                format_file_size(self.mp4_size_bytes)
-            ),
+            RecordingFormat::Mp4 => format!("MP4 · {duration_label} · {mp4_size_label}"),
             RecordingFormat::Gif => match &self.prebaked_gif {
                 PrebakedGifState::Ready {
                     file_size_bytes, ..
@@ -1002,6 +1162,7 @@ impl Render for RecordingPreviewView {
                             .bg(theme.muted)
                             .border_1()
                             .border_color(theme.border)
+                            .font_family("Menlo")
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
@@ -1072,7 +1233,6 @@ impl Render for RecordingPreviewView {
         };
 
         // 3. Compact playback control bar beneath the video stage.
-        let is_trimmed = self.trim.is_trimmed(self.total_ms);
         let handle_color = if is_trimmed {
             theme.warning
         } else {
@@ -1083,6 +1243,16 @@ impl Render for RecordingPreviewView {
         } else {
             theme.accent
         };
+        let scrubber_cursor = if matches!(
+            self.drag_target,
+            Some(TrimDragTarget::Start | TrimDragTarget::End)
+        ) || self.hovered_trim_handle
+        {
+            CursorStyle::ResizeLeftRight
+        } else {
+            CursorStyle::Arrow
+        };
+        let ring = theme.ring;
 
         let playback_row = div()
             .flex_shrink_0()
@@ -1112,9 +1282,23 @@ impl Render for RecordingPreviewView {
                 let start_ratio = (self.trim.start_ms as f32) / (self.total_ms.max(1) as f32);
                 let end_ratio = (self.trim.end_ms as f32) / (self.total_ms.max(1) as f32);
                 let span_ratio = (end_ratio - start_ratio).clamp(0.0, 1.0);
-                // Custom interactive timeline scrubber geometry (physical hit-test track).
+                // Custom interactive timeline scrubber geometry: handles are anchored
+                // at `left_0()` and `right_0()` of the `[start_ratio, span_ratio]` range
+                // container so resizing the window never introduces fractional handle drift.
                 div()
                     .id("rec-preview-scrubber")
+                    .track_focus(&self.scrubber_focus_handle)
+                    .cursor(scrubber_cursor)
+                    .rounded_md()
+                    .focus_visible(move |s| {
+                        s.shadow(vec![BoxShadow {
+                            color: ring,
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius: px(0.0),
+                            spread_radius: px(2.0),
+                            inset: true,
+                        }])
+                    })
                     .relative()
                     .flex_1()
                     .h_6()
@@ -1122,20 +1306,51 @@ impl Render for RecordingPreviewView {
                     .items_center()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, event, _, cx| this.on_track_mouse_down(event, cx)),
+                        cx.listener(|this, event, window, cx| {
+                            this.scrubber_focus_handle.focus(window, cx);
+                            this.on_track_mouse_down(event, cx);
+                        }),
                     )
                     .child(div().w_full().h_1p5().rounded_full().bg(theme.border))
                     .child(
                         div()
                             .absolute()
-                            .top_1()
-                            .h_4()
+                            .top_0p5()
+                            .h_5()
                             .left(gpui_kit::relative(start_ratio.clamp(0.0, 1.0)))
                             .w(gpui_kit::relative(span_ratio))
-                            .rounded_sm()
-                            .bg(range_fill)
-                            .border_y_1()
-                            .border_color(handle_color),
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0p5()
+                                    .bottom_0p5()
+                                    .left_0()
+                                    .right_0()
+                                    .rounded_sm()
+                                    .bg(range_fill)
+                                    .border_y_1()
+                                    .border_color(handle_color),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w_2()
+                                    .rounded_sm()
+                                    .bg(handle_color),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .w_2()
+                                    .rounded_sm()
+                                    .bg(handle_color),
+                            ),
                     )
                     .child(
                         div()
@@ -1146,26 +1361,6 @@ impl Render for RecordingPreviewView {
                             .left(gpui_kit::relative(progress_ratio))
                             .rounded_full()
                             .bg(theme.primary),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0p5()
-                            .h_5()
-                            .w_2()
-                            .left(gpui_kit::relative(start_ratio.clamp(0.0, 1.0)))
-                            .rounded_sm()
-                            .bg(handle_color),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0p5()
-                            .h_5()
-                            .w_2()
-                            .left(gpui_kit::relative((end_ratio - 0.014).clamp(0.0, 0.986)))
-                            .rounded_sm()
-                            .bg(handle_color),
                     )
                     .child(
                         gpui_canvas(
@@ -1186,6 +1381,7 @@ impl Render for RecordingPreviewView {
                     .gap_1p5()
                     .child(
                         div()
+                            .font_family("Menlo")
                             .text_xs()
                             .text_color(if is_trimmed {
                                 theme.warning
