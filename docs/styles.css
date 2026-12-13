@@ -33,6 +33,7 @@
   --radius-pill: 9999px;
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
   --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --container: 1120px;
 }
 
@@ -209,7 +210,7 @@ button {
   font-size: 13px;
   font-weight: 550;
   line-height: 1;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: border-color 0.15s ease, background-color 0.15s ease, transform 140ms var(--ease-out);
   text-decoration: none;
   white-space: nowrap;
 }
@@ -218,6 +219,13 @@ button {
   border-color: var(--border-strong);
   background: var(--bg-subtle);
   text-decoration: none;
+}
+
+.nav-pill-btn:active,
+.btn:active,
+.copy-btn:active,
+.tab-btn:active {
+  transform: scale(0.97);
 }
 
 .nav-icon-btn {
@@ -233,6 +241,7 @@ button {
 
 .star-count {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 12px;
   color: var(--text-secondary);
   padding-left: 4px;
@@ -1418,6 +1427,14 @@ kbd {
   .arch-actions {
     flex-direction: column;
     align-items: stretch;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .site-header {
+    background: var(--bg);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 }
 

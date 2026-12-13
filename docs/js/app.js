@@ -5,6 +5,8 @@ const RELEASES_PAGE_URL = `https://github.com/${REPO}/releases/latest`;
 const ALL_RELEASES_URL = `https://github.com/${REPO}/releases`;
 const RELEASE_API_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
 const REPO_API_URL = `https://api.github.com/repos/${REPO}`;
+const UNGH_RELEASE_URL = `https://ungh.cc/repos/${REPO}/releases/latest`;
+const UNGH_REPO_URL = `https://ungh.cc/repos/${REPO}`;
 
 const RELEASE_CACHE_KEY = 'captr-release-cache-v1';
 const REPO_CACHE_KEY = 'captr-repo-cache-v1';
@@ -207,17 +209,57 @@ async function fetchLatestRelease() {
     const res = await fetch(RELEASE_API_URL, {
       headers: { Accept: 'application/vnd.github+json' },
     });
-    if (!res.ok) {
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.tag_name) {
+        writeSessionCache(RELEASE_CACHE_KEY, data);
+        applyReleaseData(data);
+        return;
+      }
+    }
+  } catch (_) {
+    // Fall through to rate-limit-free edge cache (`ungh.cc`).
+  }
+
+  try {
+    const edgeRes = await fetch(UNGH_RELEASE_URL, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!edgeRes.ok) {
       setReleaseFallback();
       return;
     }
-    const data = await res.json();
-    if (!data || !data.tag_name) {
+    const edgeJson = await edgeRes.json();
+    const rel = edgeJson && edgeJson.release;
+    if (!rel || typeof rel.tag !== 'string' || !rel.tag) {
       setReleaseFallback();
       return;
     }
-    writeSessionCache(RELEASE_CACHE_KEY, data);
-    applyReleaseData(data);
+    const tag = rel.tag;
+    const dlBase = `https://github.com/${REPO}/releases/download/${encodeURIComponent(tag)}`;
+    const synthesized = {
+      tag_name: tag,
+      published_at: rel.publishedAt || rel.createdAt || null,
+      assets: [
+        {
+          name: `Captr-${tag}-macos-arm64.dmg`,
+          browser_download_url: `${dlBase}/Captr-${encodeURIComponent(tag)}-macos-arm64.dmg`,
+          size: null,
+        },
+        {
+          name: `Captr-${tag}-macos-x64.dmg`,
+          browser_download_url: `${dlBase}/Captr-${encodeURIComponent(tag)}-macos-x64.dmg`,
+          size: null,
+        },
+        {
+          name: 'SHA256SUMS.txt',
+          browser_download_url: `${dlBase}/SHA256SUMS.txt`,
+          size: null,
+        },
+      ],
+    };
+    writeSessionCache(RELEASE_CACHE_KEY, synthesized);
+    applyReleaseData(synthesized);
   } catch (_) {
     setReleaseFallback();
   }
@@ -262,6 +304,25 @@ async function fetchRepoStars() {
     state.stars = cached.stargazers_count;
     renderStarCount();
     return;
+  }
+
+  // Prefer rate-limit-free `ungh.cc` edge cache first, falling back to `api.github.com`.
+  try {
+    const edgeRes = await fetch(UNGH_REPO_URL, {
+      headers: { Accept: 'application/json' },
+    });
+    if (edgeRes.ok) {
+      const edgeData = await edgeRes.json();
+      const stars = edgeData && edgeData.repo && edgeData.repo.stars;
+      if (typeof stars === 'number') {
+        writeSessionCache(REPO_CACHE_KEY, { stargazers_count: stars });
+        state.stars = stars;
+        renderStarCount();
+        return;
+      }
+    }
+  } catch (_) {
+    // Fall back to GitHub REST API below.
   }
 
   try {
