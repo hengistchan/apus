@@ -56,6 +56,12 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Import signing certificate
+        env:
+          CAPTR_SIGN_CERT_P12_BASE64: ${{ secrets.CAPTR_SIGN_CERT_P12_BASE64 }}
+          CAPTR_SIGN_CERT_PASSWORD: ${{ secrets.CAPTR_SIGN_CERT_PASSWORD }}
+        run: ./scripts/ci-import-signing-cert.sh
+
       - name: Build Captr.app bundle
         env:
           CAPTR_VERSION: ${{ steps.meta.outputs.version }}
@@ -64,6 +70,8 @@ jobs:
         run: ./scripts/bundle-macos.sh
 
       - name: Package DMG and ZIP archives
+        env:
+          CAPTR_UPDATE_PRIVATE_KEY: ${{ secrets.CAPTR_UPDATE_PRIVATE_KEY }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           ARCH="${{ matrix.arch }}"
@@ -76,7 +84,7 @@ jobs:
           rm -rf "$DMG_STAGE"
           mkdir -p "$DMG_STAGE"
 
-          # 1. ZIP archive (preserves macOS bundle metadata & ad-hoc signature)
+          # 1. ZIP archive (preserves macOS bundle metadata & code signature)
           ditto -c -k --sequesterRsrc --keepParent "target/bundle/Captr.app" "${DIST_DIR}/${ZIP_NAME}"
 
           # 2. Drag-to-Applications DMG installer
@@ -89,7 +97,17 @@ jobs:
             -format UDZO \
             "${DIST_DIR}/${DMG_NAME}"
 
-          # 3. Generate per-arch SHA256 checksums
+          # 3. Ed25519-sign the updater ZIP (<zip>.sig, hex) for in-app updates
+          if [ -n "${CAPTR_UPDATE_PRIVATE_KEY:-}" ]; then
+            cargo run -q --release -p captr-platform --example update_sign -- sign "${DIST_DIR}/${ZIP_NAME}"
+          else
+            echo "::warning::CAPTR_UPDATE_PRIVATE_KEY is not set; in-app update signature skipped."
+          fi
+
+          # 4. Stable, version-less aliases for the website's permanent download links
+          cp "${DIST_DIR}/${DMG_NAME}" "${DIST_DIR}/Captr-macos-${ARCH}.dmg"
+
+          # 5. Generate per-arch SHA256 checksums
           (cd "$DIST_DIR" && shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > "SHA256SUMS-${ARCH}.txt")
           ls -lh "$DIST_DIR"
 
@@ -158,7 +176,35 @@ jobs:
           files: |
             release-assets/*.dmg
             release-assets/*.zip
+            release-assets/*.sig
             release-assets/SHA256SUMS.txt
+
+      - name: Verify published release assets
+        run: |
+          TAG="${{ steps.release.outputs.tag }}"
+          BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          mkdir -p verify && cd verify
+          curl -fsSL -o SHA256SUMS.txt "${BASE}/SHA256SUMS.txt"
+          for ARCH in arm64 x64; do
+            for EXT in dmg zip; do
+              NAME="Captr-${TAG}-macos-${ARCH}.${EXT}"
+              curl -fsSL --retry 5 --retry-delay 5 -o "$NAME" "${BASE}/${NAME}"
+              EXPECTED="$(awk -v f="$NAME" '$2 == f { print $1; exit }' SHA256SUMS.txt)"
+              ACTUAL="$(sha256sum "$NAME" | awk '{print $1}')"
+              if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+                echo "::error::Checksum mismatch for $NAME (expected '$EXPECTED', got '$ACTUAL')"
+                exit 1
+              fi
+            done
+            # Updater signature must be published and be 64 bytes of hex.
+            SIG="$(curl -fsSL "${BASE}/Captr-${TAG}-macos-${ARCH}.zip.sig" || true)"
+            if ! echo "$SIG" | grep -Eq '^[0-9a-f]{128}$'; then
+              echo "::warning::Updater signature missing or malformed for ${ARCH}; in-app update will be unavailable."
+            fi
+            # Permanent version-less download link must resolve.
+            curl -fsSIL -o /dev/null "https://github.com/${{ github.repository }}/releases/latest/download/Captr-macos-${ARCH}.dmg"
+          done
+          echo "All release assets verified."
 
       - name: Checkout repository for Homebrew Cask update
         if: steps.release.outputs.prerelease == 'false'
