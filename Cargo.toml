@@ -19,6 +19,7 @@ captr-core = { path = "crates/core" }
 captr-platform = { path = "crates/platform" }
 
 anyhow = "1.0"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 async-channel = "2.5"
 thiserror = "2.0"
 sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls", "tracing"] }
