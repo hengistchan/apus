@@ -174,6 +174,11 @@ pub struct Strings {
     pub hotkey_need_modifier: &'static str,
     pub hotkey_unsupported_key: &'static str,
     pub hotkey_reset: &'static str,
+    pub key_right_click: &'static str,
+    pub tip_move_up: &'static str,
+    pub tip_move_down: &'static str,
+    pub rec_error_prefix: &'static str,
+    pub scroll_export_failed: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -193,7 +198,7 @@ const EN: Strings = Strings {
     save_location: "Save location",
     save_location_desc: "Default folder for PNG exports",
     appearance: "Appearance",
-    appearance_desc: "Theme for Preferences chrome",
+    appearance_desc: "Theme for toolbars, preview, and Preferences",
     language: "Language",
     language_desc: "Display language (System follows macOS)",
     version_label: "Version",
@@ -326,6 +331,11 @@ const EN: Strings = Strings {
     hotkey_need_modifier: "Include ⌘, ⌥, or ⌃ (or use F1–F12)",
     hotkey_unsupported_key: "Unsupported key for global shortcut",
     hotkey_reset: "Reset",
+    key_right_click: "Right-click",
+    tip_move_up: "Move up",
+    tip_move_down: "Move down",
+    rec_error_prefix: "Recording failed",
+    scroll_export_failed: "Export failed",
 };
 
 const ZH_CN: Strings = Strings {
@@ -345,12 +355,12 @@ const ZH_CN: Strings = Strings {
     save_location: "保存位置",
     save_location_desc: "保存 PNG 截图时的默认目录",
     appearance: "外观主题",
-    appearance_desc: "偏好设置窗口的外观风格",
+    appearance_desc: "工具栏、预览与偏好设置的外观风格",
     language: "界面语言",
     language_desc: "默认跟随 macOS 系统首选语言",
     version_label: "版本",
     colon: "：",
-    btn_choose_dir: "选择目录...",
+    btn_choose_dir: "选择…",
     status_up_to_date: "已更新",
     lang_system: "跟随系统",
     lang_en: "English",
@@ -478,6 +488,11 @@ const ZH_CN: Strings = Strings {
     hotkey_need_modifier: "请包含 ⌘、⌥ 或 ⌃ 修饰键（或使用 F1–F12）",
     hotkey_unsupported_key: "该按键不支持设为全局快捷键",
     hotkey_reset: "重置",
+    key_right_click: "右键",
+    tip_move_up: "上移",
+    tip_move_down: "下移",
+    rec_error_prefix: "录制失败",
+    scroll_export_failed: "保存失败",
 };
 
 /// Returns the static localized [`Strings`] table for `lang`.
@@ -622,6 +637,15 @@ pub fn fmt_save_updated(lang: ResolvedLanguage, display_path: &str) -> String {
     }
 }
 
+/// Formats localized footer status when a newer GitHub Release is available.
+#[must_use]
+pub fn fmt_update_available(lang: ResolvedLanguage, tag: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Update available ({tag})"),
+        ResolvedLanguage::ZhCn => format!("有可用更新 ({tag})"),
+    }
+}
+
 impl Strings {
     /// Returns the localized tool name (with shortcut) for a [`ToolbarToolId`].
     #[must_use]
@@ -637,6 +661,192 @@ impl Strings {
             ToolbarToolId::Spotlight => self.tip_spotlight,
             ToolbarToolId::Numbered => self.tip_numbered,
             ToolbarToolId::Text => self.tip_text,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 140] {
+        [
+            ("prefs_window_title", s.prefs_window_title),
+            ("prefs_subtitle", s.prefs_subtitle),
+            ("nav_general", s.nav_general),
+            ("nav_toolbar", s.nav_toolbar),
+            ("nav_permissions", s.nav_permissions),
+            ("nav_shortcuts", s.nav_shortcuts),
+            ("nav_general_desc", s.nav_general_desc),
+            ("nav_toolbar_desc", s.nav_toolbar_desc),
+            ("nav_permissions_desc", s.nav_permissions_desc),
+            ("nav_shortcuts_desc", s.nav_shortcuts_desc),
+            ("btn_reset_default", s.btn_reset_default),
+            ("capture_shortcut", s.capture_shortcut),
+            ("capture_shortcut_desc", s.capture_shortcut_desc),
+            ("save_location", s.save_location),
+            ("save_location_desc", s.save_location_desc),
+            ("appearance", s.appearance),
+            ("appearance_desc", s.appearance_desc),
+            ("language", s.language),
+            ("language_desc", s.language_desc),
+            ("version_label", s.version_label),
+            ("colon", s.colon),
+            ("btn_choose_dir", s.btn_choose_dir),
+            ("status_up_to_date", s.status_up_to_date),
+            ("lang_system", s.lang_system),
+            ("lang_en", s.lang_en),
+            ("lang_zh_cn", s.lang_zh_cn),
+            ("theme_dark", s.theme_dark),
+            ("theme_light", s.theme_light),
+            ("theme_system", s.theme_system),
+            ("save_desktop", s.save_desktop),
+            ("save_pictures", s.save_pictures),
+            ("save_downloads", s.save_downloads),
+            ("screen_recording", s.screen_recording),
+            ("screen_recording_desc", s.screen_recording_desc),
+            ("ui_element_snap", s.ui_element_snap),
+            ("ui_element_snap_desc", s.ui_element_snap_desc),
+            ("badge_granted", s.badge_granted),
+            ("badge_required", s.badge_required),
+            ("badge_opt_in", s.badge_opt_in),
+            ("btn_refresh", s.btn_refresh),
+            ("btn_grant", s.btn_grant),
+            ("ax_needed_hint", s.ax_needed_hint),
+            ("btn_grant_ax", s.btn_grant_ax),
+            ("shortcuts_capture_group", s.shortcuts_capture_group),
+            ("shortcuts_pin_group", s.shortcuts_pin_group),
+            ("sc_ocr", s.sc_ocr),
+            ("sc_pin", s.sc_pin),
+            ("sc_color", s.sc_color),
+            ("sc_copy", s.sc_copy),
+            ("sc_save", s.sc_save),
+            ("sc_tools", s.sc_tools),
+            ("sc_undo", s.sc_undo),
+            ("sc_exit", s.sc_exit),
+            ("sc_pin_zoom", s.sc_pin_zoom),
+            ("scroll_too_fast", s.scroll_too_fast),
+            ("sc_pin_opacity", s.sc_pin_opacity),
+            ("sc_pin_reset", s.sc_pin_reset),
+            ("sc_pin_menu", s.sc_pin_menu),
+            ("note_ax_needed", s.note_ax_needed),
+            ("note_ui_snap_on", s.note_ui_snap_on),
+            ("note_ui_snap_off", s.note_ui_snap_off),
+            ("note_ax_prompted", s.note_ax_prompted),
+            ("tb_ocr", s.tb_ocr),
+            ("tb_pin", s.tb_pin),
+            ("tb_save", s.tb_save),
+            ("tb_copy", s.tb_copy),
+            ("tb_copy_text", s.tb_copy_text),
+            ("tb_mosaic_pixel", s.tb_mosaic_pixel),
+            ("tb_mosaic_blur", s.tb_mosaic_blur),
+            ("tb_mosaic_area", s.tb_mosaic_area),
+            ("tb_mosaic_brush", s.tb_mosaic_brush),
+            ("tip_arrow", s.tip_arrow),
+            ("tip_rect", s.tip_rect),
+            ("tip_ellipse", s.tip_ellipse),
+            ("tip_line", s.tip_line),
+            ("tip_pen", s.tip_pen),
+            ("tip_highlighter", s.tip_highlighter),
+            ("tip_mosaic", s.tip_mosaic),
+            ("tip_spotlight", s.tip_spotlight),
+            ("tip_numbered", s.tip_numbered),
+            ("tip_text", s.tip_text),
+            ("text_placeholder", s.text_placeholder),
+            ("tip_undo", s.tip_undo),
+            ("tip_redo", s.tip_redo),
+            ("tip_ocr", s.tip_ocr),
+            ("tip_scroll", s.tip_scroll),
+            ("tip_pin", s.tip_pin),
+            ("tip_save", s.tip_save),
+            ("tip_copy", s.tip_copy),
+            ("tip_size_small", s.tip_size_small),
+            ("tip_size_medium", s.tip_size_medium),
+            ("tip_size_large", s.tip_size_large),
+            ("tip_fill_none", s.tip_fill_none),
+            ("tip_fill_translucent", s.tip_fill_translucent),
+            ("tip_fill_solid", s.tip_fill_solid),
+            ("tip_dim_light", s.tip_dim_light),
+            ("tip_dim_medium", s.tip_dim_medium),
+            ("tip_dim_dark", s.tip_dim_dark),
+            ("toast_recognizing", s.toast_recognizing),
+            ("toast_no_text", s.toast_no_text),
+            ("toast_ocr_failed", s.toast_ocr_failed),
+            ("pin_ocr_loading", s.pin_ocr_loading),
+            ("pin_no_text", s.pin_no_text),
+            ("pin_copied_image", s.pin_copied_image),
+            ("record_shortcut", s.record_shortcut),
+            ("record_shortcut_desc", s.record_shortcut_desc),
+            ("rec_start", s.rec_start),
+            ("rec_stop", s.rec_stop),
+            ("rec_cancel", s.rec_cancel),
+            ("rec_sys_audio", s.rec_sys_audio),
+            ("rec_mic", s.rec_mic),
+            ("rec_mic_denied", s.rec_mic_denied),
+            ("rec_saving", s.rec_saving),
+            ("rec_preview_title", s.rec_preview_title),
+            ("rec_preview_loading", s.rec_preview_loading),
+            ("rec_preview_ready", s.rec_preview_ready),
+            ("rec_play", s.rec_play),
+            ("rec_pause", s.rec_pause),
+            ("rec_open_player", s.rec_open_player),
+            ("rec_discard", s.rec_discard),
+            ("rec_copy_file", s.rec_copy_file),
+            ("rec_save_local", s.rec_save_local),
+            ("rec_click_highlight", s.rec_click_highlight),
+            ("rec_keystrokes", s.rec_keystrokes),
+            ("rec_keystrokes_denied", s.rec_keystrokes_denied),
+            ("rec_trimming", s.rec_trimming),
+            ("rec_trim_reset", s.rec_trim_reset),
+            ("launch_at_login", s.launch_at_login),
+            ("launch_at_login_desc", s.launch_at_login_desc),
+            ("updates_label", s.updates_label),
+            ("btn_check_updates", s.btn_check_updates),
+            ("updates_checking", s.updates_checking),
+            ("updates_up_to_date", s.updates_up_to_date),
+            ("btn_copy_brew", s.btn_copy_brew),
+            ("btn_open_release", s.btn_open_release),
+            ("updates_brew_copied", s.updates_brew_copied),
+            ("diagnostics_label", s.diagnostics_label),
+            ("diagnostics_desc", s.diagnostics_desc),
+            ("btn_export_logs", s.btn_export_logs),
+            ("logs_exported", s.logs_exported),
+        ]
+    }
+
+    fn contains_cjk(text: &str) -> bool {
+        text.chars()
+            .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch))
+    }
+
+    #[test]
+    fn i18n_catalog_obeys_single_ellipsis_and_locale_purity() {
+        for (locale, catalog) in [("EN", &EN), ("ZH_CN", &ZH_CN)] {
+            let extra = [
+                ("hotkey_press_prompt", catalog.hotkey_press_prompt),
+                ("hotkey_click_to_record", catalog.hotkey_click_to_record),
+                ("hotkey_need_modifier", catalog.hotkey_need_modifier),
+                ("hotkey_unsupported_key", catalog.hotkey_unsupported_key),
+                ("hotkey_reset", catalog.hotkey_reset),
+                ("key_right_click", catalog.key_right_click),
+                ("tip_move_up", catalog.tip_move_up),
+                ("tip_move_down", catalog.tip_move_down),
+                ("rec_error_prefix", catalog.rec_error_prefix),
+                ("scroll_export_failed", catalog.scroll_export_failed),
+            ];
+            for (key, val) in all_entries(catalog).into_iter().chain(extra) {
+                assert!(!val.is_empty(), "{locale}.{key} must not be empty");
+                assert!(
+                    !val.contains("..."),
+                    "{locale}.{key} contains three ASCII periods (`...`); use `…` instead: {val:?}"
+                );
+                if locale == "EN" && key != "lang_zh_cn" {
+                    assert!(
+                        !contains_cjk(val),
+                        "EN.{key} unexpectedly contains CJK characters: {val:?}"
+                    );
+                }
+            }
         }
     }
 }

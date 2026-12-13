@@ -67,6 +67,8 @@ pub fn render_inline_toolbar(
     ocr_has_results: bool,
     ocr_selected_count: usize,
     active_tooltip_id: Option<&'static str>,
+    tooltip_instant: bool,
+    skip_subbar_anim: bool,
     toolbar_config: &ToolbarConfig,
     lang: ResolvedLanguage,
     theme: SurfaceTheme,
@@ -173,6 +175,7 @@ pub fn render_inline_toolbar(
             .child(copy_label),
         active_tip("action-copy", t.tip_copy),
         primary_tip_below,
+        tooltip_instant,
         theme,
     );
 
@@ -200,6 +203,7 @@ pub fn render_inline_toolbar(
                 true,
                 active_tip("tool-rect", t.tip_rect),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-rect", *hovered, cx);
@@ -214,6 +218,7 @@ pub fn render_inline_toolbar(
                 true,
                 active_tip("tool-ellipse", t.tip_ellipse),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-ellipse", *hovered, cx);
@@ -228,6 +233,7 @@ pub fn render_inline_toolbar(
                 true,
                 active_tip("tool-line", t.tip_line),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-line", *hovered, cx);
@@ -242,6 +248,7 @@ pub fn render_inline_toolbar(
                 true,
                 active_tip("tool-arrow", t.tip_arrow),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-arrow", *hovered, cx);
@@ -256,6 +263,7 @@ pub fn render_inline_toolbar(
                 true,
                 active_tip("tool-pen", t.tip_pen),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-pen", *hovered, cx);
@@ -270,6 +278,7 @@ pub fn render_inline_toolbar(
                 true,
                 active_tip("tool-highlighter", t.tip_highlighter),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-highlighter", *hovered, cx);
@@ -281,6 +290,7 @@ pub fn render_inline_toolbar(
                 active_tool == AnnotationTool::Mosaic,
                 active_tip("tool-mosaic", t.tip_mosaic),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-mosaic", *hovered, cx);
@@ -292,6 +302,7 @@ pub fn render_inline_toolbar(
                 active_tool == AnnotationTool::Spotlight,
                 active_tip("tool-spotlight", t.tip_spotlight),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-spotlight", *hovered, cx);
@@ -303,6 +314,7 @@ pub fn render_inline_toolbar(
                 active_tool == AnnotationTool::Numbered,
                 active_tip("tool-numbered", t.tip_numbered),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-numbered", *hovered, cx);
@@ -317,6 +329,7 @@ pub fn render_inline_toolbar(
                 true,
                 active_tip("tool-text", t.tip_text),
                 primary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(|this, hovered, _, cx| {
                     this.on_toolbar_btn_hover("tool-text", *hovered, cx);
@@ -339,6 +352,7 @@ pub fn render_inline_toolbar(
             can_undo,
             active_tip("action-undo", t.tip_undo),
             primary_tip_below,
+            tooltip_instant,
             theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-undo", *hovered, cx);
@@ -352,6 +366,7 @@ pub fn render_inline_toolbar(
             can_redo,
             active_tip("action-redo", t.tip_redo),
             primary_tip_below,
+            tooltip_instant,
             theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-redo", *hovered, cx);
@@ -366,6 +381,7 @@ pub fn render_inline_toolbar(
             ocr_active,
             active_tip("action-ocr", t.tip_ocr),
             primary_tip_below,
+            tooltip_instant,
             theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-ocr", *hovered, cx);
@@ -379,6 +395,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("action-scroll", t.tip_scroll),
             primary_tip_below,
+            tooltip_instant,
             theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-scroll", *hovered, cx);
@@ -392,6 +409,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("action-pin", t.tip_pin),
             primary_tip_below,
+            tooltip_instant,
             theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-pin", *hovered, cx);
@@ -405,6 +423,7 @@ pub fn render_inline_toolbar(
             true,
             active_tip("action-save", t.tip_save),
             primary_tip_below,
+            tooltip_instant,
             theme,
             cx.listener(|this, hovered, _, cx| {
                 this.on_toolbar_btn_hover("action-save", *hovered, cx);
@@ -504,6 +523,7 @@ pub fn render_inline_toolbar(
                 active_tier == tier,
                 active_tip(btn_id, size_tips[tier]),
                 secondary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(move |this, hovered, _, cx| {
                     this.on_toolbar_btn_hover(btn_id, *hovered, cx);
@@ -537,6 +557,7 @@ pub fn render_inline_toolbar(
                     style.fill_mode == mode,
                     active_tip(btn_id, tip_label),
                     secondary_tip_below,
+                    tooltip_instant,
                     theme,
                     cx.listener(move |this, hovered, _, cx| {
                         this.on_toolbar_btn_hover(btn_id, *hovered, cx);
@@ -545,10 +566,17 @@ pub fn render_inline_toolbar(
                 ));
             }
         }
+        let no_sub_anim = skip_subbar_anim || reduced_motion_enabled();
         Some(pill.with_animation(
             "captr-style-subbar-anim",
             fast_out_animation(motion::SUBBAR_ENTER_MS),
-            |el, delta| el.opacity(0.15 + 0.85 * delta),
+            move |el, delta| {
+                if no_sub_anim {
+                    el
+                } else {
+                    el.opacity(0.15 + 0.85 * delta)
+                }
+            },
         ))
     } else if show_mosaic_subbar {
         let active_tier = mosaic_size_tier(style);
@@ -569,6 +597,7 @@ pub fn render_inline_toolbar(
                 style.mosaic_style == MosaicStyle::GaussianBlur,
                 None,
                 secondary_tip_below,
+                tooltip_instant,
                 theme,
                 |_, _, _| {},
                 cx.listener(|this, _, _, cx| this.set_mosaic_style(MosaicStyle::GaussianBlur, cx)),
@@ -582,6 +611,7 @@ pub fn render_inline_toolbar(
                 style.mosaic_draw_mode == MosaicDrawMode::Area,
                 None,
                 secondary_tip_below,
+                tooltip_instant,
                 theme,
                 |_, _, _| {},
                 cx.listener(|this, _, _, cx| this.set_mosaic_draw_mode(MosaicDrawMode::Area, cx)),
@@ -593,6 +623,7 @@ pub fn render_inline_toolbar(
                 style.mosaic_draw_mode == MosaicDrawMode::Brush,
                 None,
                 secondary_tip_below,
+                tooltip_instant,
                 theme,
                 |_, _, _| {},
                 cx.listener(|this, _, _, cx| this.set_mosaic_draw_mode(MosaicDrawMode::Brush, cx)),
@@ -606,6 +637,7 @@ pub fn render_inline_toolbar(
                 active_tier == tier,
                 active_tip(btn_id, size_tips[tier]),
                 secondary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(move |this, hovered, _, cx| {
                     this.on_toolbar_btn_hover(btn_id, *hovered, cx);
@@ -613,10 +645,17 @@ pub fn render_inline_toolbar(
                 cx.listener(move |this, _, _, cx| this.set_mosaic_size_tier(tier, cx)),
             ));
         }
+        let no_sub_anim = skip_subbar_anim || reduced_motion_enabled();
         Some(pill.with_animation(
             "captr-mosaic-subbar-anim",
             fast_out_animation(motion::SUBBAR_ENTER_MS),
-            |el, delta| el.opacity(0.15 + 0.85 * delta),
+            move |el, delta| {
+                if no_sub_anim {
+                    el
+                } else {
+                    el.opacity(0.15 + 0.85 * delta)
+                }
+            },
         ))
     } else if show_spotlight_subbar {
         let mut pill = subbar_shell("captr-spotlight-subbar", theme);
@@ -633,6 +672,7 @@ pub fn render_inline_toolbar(
                 active,
                 active_tip(btn_id, tip),
                 secondary_tip_below,
+                tooltip_instant,
                 theme,
                 cx.listener(move |this, hovered, _, cx| {
                     this.on_toolbar_btn_hover(btn_id, *hovered, cx);
@@ -640,10 +680,17 @@ pub fn render_inline_toolbar(
                 cx.listener(move |this, _, _, cx| this.set_spotlight_dim(dim, cx)),
             ));
         }
+        let no_sub_anim = skip_subbar_anim || reduced_motion_enabled();
         Some(pill.with_animation(
             "captr-spotlight-subbar-anim",
             fast_out_animation(motion::SUBBAR_ENTER_MS),
-            |el, delta| el.opacity(0.15 + 0.85 * delta),
+            move |el, delta| {
+                if no_sub_anim {
+                    el
+                } else {
+                    el.opacity(0.15 + 0.85 * delta)
+                }
+            },
         ))
     } else {
         None
@@ -657,7 +704,8 @@ pub fn render_inline_toolbar(
             if reduced {
                 el
             } else {
-                el.opacity(0.15 + 0.85 * delta).mt(px((1.0 - delta) * 4.0))
+                // Opacity-only entrance: avoids per-frame flex `margin-top` layout shifts.
+                el.opacity(0.15 + 0.85 * delta)
             }
         },
     );
@@ -1064,6 +1112,7 @@ fn wrap_with_tooltip(
     el: gpui_kit::Stateful<gpui_kit::Div>,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    instant: bool,
     theme: SurfaceTheme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let Some(label) = tip_text else {
@@ -1075,6 +1124,7 @@ fn wrap_with_tooltip(
     } else {
         anchor.bottom(px(metrics::CAPSULE_BTN_SIZE + 8.0))
     };
+    let no_anim = instant || reduced_motion_enabled();
     el.relative().child(
         anchor.child(
             div()
@@ -1092,7 +1142,13 @@ fn wrap_with_tooltip(
                 .with_animation(
                     "captr-toolbar-tip-anim",
                     fast_out_animation(motion::SUBBAR_ENTER_MS),
-                    |tip, delta| tip.opacity(0.15 + 0.85 * delta),
+                    move |tip, delta| {
+                        if no_anim {
+                            tip
+                        } else {
+                            tip.opacity(0.15 + 0.85 * delta)
+                        }
+                    },
                 ),
         ),
     )
@@ -1105,6 +1161,7 @@ fn size_dot_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    tip_instant: bool,
     theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1141,7 +1198,7 @@ fn size_dot_btn(
                 .bg(dot_color),
         );
 
-    wrap_with_tooltip(el, tip_text, tip_below, theme)
+    wrap_with_tooltip(el, tip_text, tip_below, tip_instant, theme)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1151,6 +1208,7 @@ fn fill_mode_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    tip_instant: bool,
     theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1194,13 +1252,14 @@ fn fill_mode_btn(
                 .border_color(ink),
         );
 
-    wrap_with_tooltip(el, tip_text, tip_below, theme)
+    wrap_with_tooltip(el, tip_text, tip_below, tip_instant, theme)
 }
 
 fn toolbar_numbered_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    tip_instant: bool,
     theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1244,13 +1303,14 @@ fn toolbar_numbered_btn(
                 .child("1"),
         );
 
-    wrap_with_tooltip(el, tip_text, tip_below, theme)
+    wrap_with_tooltip(el, tip_text, tip_below, tip_instant, theme)
 }
 
 fn toolbar_mosaic_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    tip_instant: bool,
     theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1293,13 +1353,14 @@ fn toolbar_mosaic_btn(
         .on_click(on_click)
         .child(grid);
 
-    wrap_with_tooltip(el, tip_text, tip_below, theme)
+    wrap_with_tooltip(el, tip_text, tip_below, tip_instant, theme)
 }
 
 fn toolbar_spotlight_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    tip_instant: bool,
     theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1341,7 +1402,7 @@ fn toolbar_spotlight_btn(
         .on_click(on_click)
         .child(frame);
 
-    wrap_with_tooltip(el, tip_text, tip_below, theme)
+    wrap_with_tooltip(el, tip_text, tip_below, tip_instant, theme)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1351,6 +1412,7 @@ fn toolbar_spotlight_dim_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    tip_instant: bool,
     theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1382,7 +1444,7 @@ fn toolbar_spotlight_dim_btn(
         .on_click(on_click)
         .child(label);
 
-    wrap_with_tooltip(el, tip_text, tip_below, theme)
+    wrap_with_tooltip(el, tip_text, tip_below, tip_instant, theme)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1393,6 +1455,7 @@ fn toolbar_icon_btn(
     enabled: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    tip_instant: bool,
     theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1428,7 +1491,7 @@ fn toolbar_icon_btn(
             .active(move |s| s.bg(rgba(theme.press_bg)))
             .on_click(on_click);
     }
-    wrap_with_tooltip(el, tip_text, tip_below, theme)
+    wrap_with_tooltip(el, tip_text, tip_below, tip_instant, theme)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1439,6 +1502,7 @@ fn toolbar_icon_label_btn(
     active: bool,
     tip_text: Option<&'static str>,
     tip_below: bool,
+    tip_instant: bool,
     theme: SurfaceTheme,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1472,7 +1536,7 @@ fn toolbar_icon_label_btn(
         .child(svg().path(icon_path).size(px(14.0)).text_color(fg))
         .child(label);
 
-    wrap_with_tooltip(el, tip_text, tip_below, theme)
+    wrap_with_tooltip(el, tip_text, tip_below, tip_instant, theme)
 }
 
 fn toolbar_text_btn(

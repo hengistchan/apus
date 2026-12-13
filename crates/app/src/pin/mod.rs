@@ -18,8 +18,7 @@ use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::PinState;
 use captr_core::settings::ResolvedLanguage;
-use captr_platform::{OverlayWindowMode, PlatformServices};
-use gpui_kit::component::theme::ActiveTheme;
+use captr_platform::{NativePinPalette, NativePinStrings, OverlayWindowMode, PlatformServices};
 use gpui_kit::{
     AnimationExt, App, AppContext, AsyncApp, Bounds, ClickEvent, Context, DisplayId, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -32,6 +31,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use self::registry::PinWindowRegistry;
 use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, strings};
 use crate::overlay::canvas::paint_ocr_layer;
+use crate::settings::SharedSettings;
 use crate::tokens::{SurfaceTheme, fast_out_animation, metrics, motion};
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
@@ -52,6 +52,7 @@ pub struct SmartPinView {
     half_render_image: Option<Arc<RenderImage>>,
     services: PlatformServices,
     pin_registry: PinWindowRegistry,
+    settings: SharedSettings,
     lang: ResolvedLanguage,
     raw_handle: Option<RawWindowHandle>,
     state: PinState,
@@ -95,6 +96,7 @@ impl SmartPinView {
         base_size: LogicalSize,
         services: PlatformServices,
         pin_registry: PinWindowRegistry,
+        settings: SharedSettings,
         lang: ResolvedLanguage,
         raw_handle: Option<RawWindowHandle>,
         window: &mut Window,
@@ -159,6 +161,7 @@ impl SmartPinView {
             half_render_image: None,
             services,
             pin_registry,
+            settings,
             lang,
             raw_handle,
             state: PinState::new(base_size),
@@ -536,7 +539,7 @@ impl SmartPinView {
     fn save_action(&mut self, cx: &mut Context<Self>) {
         let (full_res, render_img) = self.export_rgba_source();
         let phys_size = self.phys_size;
-        let save_dir = crate::settings::SharedSettings::load_default().save_directory();
+        let save_dir = self.settings.save_directory();
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -801,7 +804,7 @@ impl Render for SmartPinView {
         } else {
             self.state.current_size()
         };
-        let theme = SurfaceTheme::from_is_dark(cx.theme().is_dark());
+        let theme = SurfaceTheme::resolve(self.settings.get().theme);
         let w = cur_size.width as f32;
         let h = cur_size.height as f32;
         let ocr_active = self.state.is_ocr_active();
@@ -982,11 +985,18 @@ impl Render for SmartPinView {
                         .text_color(rgba(theme.ink_primary)),
                 );
 
+            let reduced = crate::tokens::reduced_motion_enabled();
             root = root.child(div().absolute().top(px(6.0)).right(px(6.0)).child(
                 trigger.with_animation(
                     "captr-pin-trigger-enter",
                     fast_out_animation(motion::PIN_MENU_ENTER_MS),
-                    |el, delta| el.opacity(0.2 + 0.8 * delta),
+                    move |el, delta| {
+                        if reduced {
+                            el
+                        } else {
+                            el.opacity(0.2 + 0.8 * delta)
+                        }
+                    },
                 ),
             ));
         }
@@ -1055,6 +1065,21 @@ fn pin_icon_btn(
         }))
 }
 
+fn surface_to_native_pin_palette(theme: SurfaceTheme) -> NativePinPalette {
+    NativePinPalette {
+        bg: theme.bg,
+        bg_subtle: theme.bg_subtle,
+        hairline: theme.hairline,
+        hairline_active: theme.hairline_active,
+        ink_primary: theme.ink_primary,
+        ink_strong: theme.ink_strong,
+        hover_bg: theme.hover_bg,
+        press_bg: theme.press_bg,
+        active_bg: theme.active_bg,
+        pin_border: theme.pin_border,
+    }
+}
+
 /// Spawns a new borderless always-on-top Smart Pin window positioned at
 /// `global_bounds` on `display_id`.
 #[allow(clippy::too_many_arguments)]
@@ -1066,6 +1091,7 @@ pub fn spawn_smart_pin(
     global_bounds: LogicalRect,
     services: PlatformServices,
     pin_registry: PinWindowRegistry,
+    settings: SharedSettings,
     lang: ResolvedLanguage,
     cx: &mut AsyncApp,
 ) {
@@ -1075,13 +1101,24 @@ pub fn spawn_smart_pin(
 
     // Prefer pure native `NSPanel` + `CALayer` Smart Pin on macOS so each pin
     // consumes only ~4–6 MiB instead of a full GPUI Metal window (~20 MiB).
-    let save_directory = crate::settings::SharedSettings::load_default().save_directory();
+    let save_directory = settings.save_directory();
+    let theme_pref = settings.get().theme;
+    let t = strings(lang);
     let native_config = captr_platform::NativePinConfig {
         pin_id,
         rgba: Arc::clone(&rgba),
         phys_size,
         global_bounds,
         lang,
+        theme: theme_pref,
+        dark_palette: surface_to_native_pin_palette(SurfaceTheme::dark()),
+        light_palette: surface_to_native_pin_palette(SurfaceTheme::light()),
+        strings: NativePinStrings {
+            ocr_loading: t.pin_ocr_loading,
+            no_text: t.pin_no_text,
+            ocr_failed: t.toast_ocr_failed,
+            copied_image: t.pin_copied_image,
+        },
         save_directory,
         clipboard: Arc::clone(&services.clipboard),
         ocr: Arc::clone(&services.ocr),
@@ -1135,6 +1172,7 @@ pub fn spawn_smart_pin(
 
     let reg = pin_registry.clone();
     let svc = services.clone();
+    let cfg = settings;
     let mut weak_view = None;
     let opened = cx.update(|cx| {
         cx.open_window(options, |window, cx| {
@@ -1150,6 +1188,7 @@ pub fn spawn_smart_pin(
                     base_size,
                     svc,
                     reg.clone(),
+                    cfg,
                     lang,
                     raw_handle,
                     window,
