@@ -10,8 +10,8 @@ use captr_core::settings::{
     SaveLocation, ThemePreference, ToolbarToolId,
 };
 use captr_platform::{
-    PermissionStatus, PlatformServices, ReleaseUpdateInfo, check_for_update,
-    open_file_in_default_app,
+    PermissionStatus, PlatformServices, ReleaseUpdateInfo, UpdateProgress, check_for_update,
+    download_update, install_update, open_file_in_default_app, relaunch_app,
 };
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::kbd::Kbd;
@@ -459,6 +459,12 @@ enum UpdateCheckState {
     UpToDate,
     Available(ReleaseUpdateInfo),
     Failed(String),
+    /// Downloading and authenticating the signed update package.
+    Downloading(ReleaseUpdateInfo),
+    /// Handing the verified bundle to the install helper before quitting.
+    Installing(ReleaseUpdateInfo),
+    /// In-app install failed; the release page stays available as a fallback.
+    InstallFailed(ReleaseUpdateInfo, String),
 }
 
 /// Native macOS-style Preferences view (centered icon toolbar + two-column form + footer).
@@ -473,6 +479,8 @@ pub struct PreferencesView {
     hotkey_focus_handles: [FocusHandle; 2],
     status_note: Option<String>,
     update_state: UpdateCheckState,
+    update_cancel: Arc<AtomicBool>,
+    update_progress: Arc<Mutex<Option<UpdateProgress>>>,
     launch_at_login_enabled: bool,
     cached_settings: AppSettings,
     cached_settings_rev: u64,
@@ -554,6 +562,8 @@ impl PreferencesView {
             hotkey_focus_handles,
             status_note: initial_note,
             update_state: UpdateCheckState::Idle,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_progress: Arc::new(Mutex::new(None)),
             launch_at_login_enabled,
             cached_settings,
             cached_settings_rev,
@@ -630,6 +640,120 @@ impl PreferencesView {
             });
         })
         .detach();
+    }
+
+    /// Downloads, authenticates and installs `info`, then quits so the detached
+    /// helper can swap the bundle and relaunch. Any failure keeps the running
+    /// version untouched and exposes the release page as a manual fallback.
+    fn start_update_install(&mut self, info: ReleaseUpdateInfo, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateCheckState::Downloading(_) | UpdateCheckState::Installing(_)
+        ) {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Arc::clone(&cancel);
+        if let Ok(mut guard) = self.update_progress.lock() {
+            *guard = None;
+        }
+        self.update_state = UpdateCheckState::Downloading(info.clone());
+        cx.notify();
+
+        let progress = Arc::clone(&self.update_progress);
+        let progress_for_task = Arc::clone(&progress);
+        let tag = info.tag_name.clone();
+        let info_for_task = info.clone();
+
+        // Lightweight UI poller: repaints the progress readout while downloading.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        let active = matches!(view.update_state, UpdateCheckState::Downloading(_));
+                        if active {
+                            cx.notify();
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    download_update(
+                        "hengistchan/captr",
+                        &tag,
+                        &mut |p| {
+                            if let Ok(mut guard) = progress_for_task.lock() {
+                                *guard = Some(p);
+                            }
+                        },
+                        &cancel,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(staged) => {
+                    view.update_state = UpdateCheckState::Installing(info_for_task.clone());
+                    cx.notify();
+                    match install_update(&staged) {
+                        Ok(()) => cx.quit(),
+                        Err(err) => {
+                            view.update_state =
+                                UpdateCheckState::InstallFailed(info_for_task, err.to_string());
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    view.update_state =
+                        UpdateCheckState::InstallFailed(info_for_task, err.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_update_install(&mut self, cx: &mut Context<Self>) {
+        self.update_cancel.store(true, Ordering::Relaxed);
+        if let UpdateCheckState::Downloading(info) = &self.update_state {
+            self.update_state = UpdateCheckState::Available(info.clone());
+        }
+        cx.notify();
+    }
+
+    fn reset_permission_records(&mut self, cx: &mut Context<Self>) {
+        let lang = resolve_language(self.settings.get().language);
+        let t = strings(lang);
+        match self.services.permissions.reset_permission_records() {
+            Ok(()) => self.status_note = Some(t.perm_reset_done.to_string()),
+            Err(err) => self.status_note = Some(format!("{}: {err}", t.perm_reset_failed)),
+        }
+        self.refresh_permission_statuses();
+        cx.notify();
+    }
+
+    fn restart_app(&mut self, cx: &mut Context<Self>) {
+        match relaunch_app() {
+            Ok(()) => cx.quit(),
+            Err(_) => {
+                let lang = resolve_language(self.settings.get().language);
+                self.status_note = Some(strings(lang).restart_unavailable.to_string());
+                cx.notify();
+            }
+        }
     }
 
     /// Moves keyboard focus and selection across the top Preferences tab bar
@@ -1279,12 +1403,17 @@ impl PreferencesView {
         let theme = cx.theme();
         let mut row = div().flex().items_center().gap_2().flex_wrap();
         let checking = matches!(self.update_state, UpdateCheckState::Checking);
+        let busy = checking
+            || matches!(
+                self.update_state,
+                UpdateCheckState::Downloading(_) | UpdateCheckState::Installing(_)
+            );
         row = row.child(
             Button::new("check-updates-btn")
                 .small()
                 .outline()
                 .loading(checking)
-                .disabled(checking)
+                .disabled(busy)
                 .label(if checking {
                     t.updates_checking
                 } else {
@@ -1309,15 +1438,93 @@ impl PreferencesView {
                         )),
                 );
             }
+            UpdateCheckState::Downloading(info) | UpdateCheckState::Installing(info) => {
+                let installing = matches!(self.update_state, UpdateCheckState::Installing(_));
+                let snapshot = self.update_progress.lock().ok().and_then(|g| *g);
+                let label = if installing {
+                    t.updates_installing.to_string()
+                } else {
+                    match snapshot {
+                        Some(UpdateProgress {
+                            downloaded,
+                            total: Some(total),
+                        }) if total > 0 && downloaded < total => format!(
+                            "{} {} · {:.1} / {:.1} MB",
+                            t.updates_downloading,
+                            info.tag_name,
+                            downloaded as f64 / 1_048_576.0,
+                            total as f64 / 1_048_576.0
+                        ),
+                        Some(UpdateProgress { downloaded, total }) if total == Some(downloaded) => {
+                            t.updates_verifying.to_string()
+                        }
+                        _ => format!("{} {}", t.updates_downloading, info.tag_name),
+                    }
+                };
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .font_family("Menlo")
+                        .text_color(theme.info)
+                        .child(label),
+                );
+                if !installing {
+                    row = row.child(
+                        Button::new("cancel-update-btn")
+                            .small()
+                            .outline()
+                            .label(t.btn_cancel_update)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_update_install(cx);
+                            })),
+                    );
+                }
+            }
+            UpdateCheckState::InstallFailed(info, err) => {
+                let url = info.html_url.clone();
+                let retry_info = info.clone();
+                row = row
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(format!("{} ({err})", t.updates_failed_hint)),
+                    )
+                    .child(
+                        Button::new("retry-update-btn")
+                            .small()
+                            .outline()
+                            .label(t.btn_update_now)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_update_install(retry_info.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Link::new("open-release-url-link-failed")
+                            .href(url)
+                            .text_xs()
+                            .child(t.btn_open_release),
+                    );
+            }
             UpdateCheckState::Available(info) => {
                 let url = info.html_url.clone();
                 let copied_msg = t.updates_brew_copied;
+                let install_info = info.clone();
                 row = row
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.info)
                             .child(info.tag_name.clone()),
+                    )
+                    .child(
+                        Button::new("install-update-btn")
+                            .small()
+                            .primary()
+                            .label(t.btn_update_now)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_update_install(install_info.clone(), cx);
+                            })),
                     )
                     .child(
                         Button::new("copy-brew-upgrade-btn")
@@ -1481,6 +1688,50 @@ impl PreferencesView {
                     .text_xs()
                     .text_color(theme.warning)
                     .child(t.ax_needed_hint),
+                cx,
+            ));
+        }
+
+        let needs_help = !screen_ok || (current.ui_element_snap && !ax_ok);
+        if needs_help {
+            col = col.child(form_row(
+                "",
+                "",
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(t.perm_stale_hint),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("reset-permissions")
+                                    .small()
+                                    .outline()
+                                    .label(t.btn_reset_permissions)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_permission_records(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("restart-app")
+                                    .small()
+                                    .outline()
+                                    .label(t.btn_restart_app)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restart_app(cx);
+                                    })),
+                            ),
+                    ),
                 cx,
             ));
         }
@@ -1828,7 +2079,15 @@ impl Render for PreferencesView {
             .text_color(theme.muted_foreground)
             .child(format!("v{}", env!("CARGO_PKG_VERSION")));
         match &self.update_state {
-            UpdateCheckState::Idle | UpdateCheckState::Failed(_) => {}
+            UpdateCheckState::Idle
+            | UpdateCheckState::Failed(_)
+            | UpdateCheckState::InstallFailed(..) => {}
+            UpdateCheckState::Downloading(_) => {
+                version_status = version_status.child("·").child(t.updates_downloading);
+            }
+            UpdateCheckState::Installing(_) => {
+                version_status = version_status.child("·").child(t.updates_installing);
+            }
             UpdateCheckState::Checking => {
                 version_status = version_status.child("·").child(t.updates_checking);
             }
