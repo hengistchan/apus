@@ -32,7 +32,7 @@ use captr_core::coords::{
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::PinState;
-use captr_core::settings::ResolvedLanguage;
+use captr_core::settings::{ResolvedLanguage, ThemePreference};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::{
@@ -53,7 +53,10 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
 use crate::error::PlatformError;
-use crate::traits::{ClipboardProvider, NativePinConfig, NativePinWindow, OcrEngine};
+use crate::traits::{
+    ClipboardProvider, NativePinConfig, NativePinPalette, NativePinStrings, NativePinWindow,
+    OcrEngine,
+};
 
 /// `NSBackingStoreBuffered` constant from AppKit (`NSWindow.h`).
 const NS_BACKING_STORE_BUFFERED: usize = 2;
@@ -88,50 +91,33 @@ enum ChromeHit {
     BtnClose,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PinChromePalette {
-    bg: u32,
-    bg_subtle: u32,
-    hairline: u32,
-    hairline_active: u32,
-    ink_primary: u32,
-    ink_strong: u32,
-    hover_bg: u32,
-    press_bg: u32,
-    active_bg: u32,
-    pin_border: u32,
-}
-
-impl PinChromePalette {
-    fn current() -> Self {
-        if super::system_prefers_dark_mode() {
-            Self {
-                bg: 0x1818_1BEB,
-                bg_subtle: 0x1818_1BB8,
-                hairline: 0xFFFF_FF24,
-                hairline_active: 0xFFFF_FF29,
-                ink_primary: 0xF4F4_F5FF,
-                ink_strong: 0xFFFF_FFFF,
-                hover_bg: 0xFFFF_FF17,
-                press_bg: 0xFFFF_FF2E,
-                active_bg: 0xFFFF_FF29,
-                pin_border: 0xFFFF_FF29,
-            }
+fn resolve_pin_palette(
+    theme: ThemePreference,
+    dark: NativePinPalette,
+    light: NativePinPalette,
+) -> NativePinPalette {
+    let is_dark = match theme {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::System => super::system_prefers_dark_mode(),
+    };
+    let mut p = if is_dark { dark } else { light };
+    if super::prefers_reduced_transparency() {
+        if is_dark {
+            p.bg = 0x1818_1BFF;
+            p.bg_subtle = 0x2222_26FF;
+            p.hairline = 0xFFFF_FF45;
+            p.hairline_active = 0xFFFF_FF66;
+            p.pin_border = 0xFFFF_FF4D;
         } else {
-            Self {
-                bg: 0xFFFF_FFED,
-                bg_subtle: 0xFFFF_FFCC,
-                hairline: 0x0000_001F,
-                hairline_active: 0x0000_002B,
-                ink_primary: 0x1818_1BFF,
-                ink_strong: 0x0909_0BFF,
-                hover_bg: 0x0000_000F,
-                press_bg: 0x0000_001F,
-                active_bg: 0x0000_0017,
-                pin_border: 0x0000_0026,
-            }
+            p.bg = 0xFFFF_FFFF;
+            p.bg_subtle = 0xF4F4_F5FF;
+            p.hairline = 0x0000_003D;
+            p.hairline_active = 0x0000_005C;
+            p.pin_border = 0x0000_0047;
         }
     }
+    p
 }
 
 define_class!(
@@ -184,6 +170,10 @@ struct NativePinViewIvars {
     cg_image: RefCell<Option<CFRetained<CGImage>>>,
     phys_size: PhysicalSize,
     lang: ResolvedLanguage,
+    theme: ThemePreference,
+    dark_palette: NativePinPalette,
+    light_palette: NativePinPalette,
+    strings: NativePinStrings,
     save_directory: PathBuf,
     clipboard: Arc<dyn ClipboardProvider>,
     ocr: Arc<dyn OcrEngine>,
@@ -836,11 +826,7 @@ impl NativePinView {
         let next_seq = ivars.ocr_seq.get().wrapping_add(1);
         ivars.ocr_seq.set(next_seq);
 
-        let loading_msg = match ivars.lang {
-            ResolvedLanguage::En => "OCR…",
-            ResolvedLanguage::ZhCn => "识别中…",
-        };
-        self.show_toast(loading_msg);
+        self.show_toast(ivars.strings.ocr_loading);
 
         let pin_id = ivars.pin_id;
         let phys_size = ivars.phys_size;
@@ -886,19 +872,11 @@ impl NativePinView {
                 self.setNeedsDisplay(true);
             }
             Ok(_) => {
-                let msg = match ivars.lang {
-                    ResolvedLanguage::En => "No text detected",
-                    ResolvedLanguage::ZhCn => "未识别到文字",
-                };
-                self.show_toast(msg);
+                self.show_toast(ivars.strings.no_text);
             }
             Err(err) => {
                 tracing::error!(error = %err, "Smart Pin native OCR failed");
-                let msg = match ivars.lang {
-                    ResolvedLanguage::En => "OCR failed",
-                    ResolvedLanguage::ZhCn => "OCR 识别失败",
-                };
-                self.show_toast(msg);
+                self.show_toast(ivars.strings.ocr_failed);
             }
         }
     }
@@ -933,11 +911,7 @@ impl NativePinView {
         };
         let phys_size = ivars.phys_size;
         let clipboard = Arc::clone(&ivars.clipboard);
-        let copied_msg = match ivars.lang {
-            ResolvedLanguage::En => "Copied image",
-            ResolvedLanguage::ZhCn => "已复制图片",
-        };
-        self.show_toast(copied_msg);
+        self.show_toast(ivars.strings.copied_image);
 
         std::thread::spawn(move || {
             let rgba = match autoreleasepool(|_| extract_rgba_from_cg_image(&cg_image.0, phys_size))
@@ -1024,8 +998,8 @@ impl NativePinView {
 
     fn paint_overlay(&self) {
         let bounds = self.bounds();
-        let palette = PinChromePalette::current();
         let ivars = self.ivars();
+        let palette = resolve_pin_palette(ivars.theme, ivars.dark_palette, ivars.light_palette);
 
         // 1. 1px hairline border on top of the edge-to-edge rounded image.
         let border_rect = NSRect::new(
@@ -1321,7 +1295,7 @@ fn draw_toolbar_icon(hit: ChromeHit, rect: LogicalRect, ink_hex: u32) {
     }
 }
 
-fn paint_status_toast(text: &str, view_height: f64, palette: PinChromePalette) {
+fn paint_status_toast(text: &str, view_height: f64, palette: NativePinPalette) {
     let ns_text = NSString::from_str(text);
     let ns_color = ns_color_rgba(palette.ink_primary);
     // SAFETY: `NSFontWeightMedium`, `NSFontAttributeName`, and
@@ -1466,6 +1440,10 @@ pub fn spawn_native_pin_window(
             cg_image: RefCell::new(Some(cg_image)),
             phys_size: config.phys_size,
             lang: config.lang,
+            theme: config.theme,
+            dark_palette: config.dark_palette,
+            light_palette: config.light_palette,
+            strings: config.strings,
             save_directory: config.save_directory,
             clipboard: config.clipboard,
             ocr: config.ocr,

@@ -47,6 +47,18 @@ pub fn prefers_reduced_motion() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
+/// Reads `NSWorkspace.accessibilityDisplayShouldReduceTransparency` and
+/// `accessibilityDisplayShouldIncreaseContrast`.
+#[must_use]
+pub fn prefers_reduced_transparency() -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    ws.accessibilityDisplayShouldReduceTransparency()
+        || ws.accessibilityDisplayShouldIncreaseContrast()
+}
+
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

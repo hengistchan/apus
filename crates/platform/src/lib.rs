@@ -25,10 +25,10 @@ pub use services::{
 pub use traits::{
     ActiveRecording, CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec,
     ImageFilterBackend, InputActivityEvent, InputActivityMonitor, InputMonitorGuard,
-    LaunchAtLoginProvider, NativePinConfig, NativePinWindow, NativeVideoPlayer, OcrBlock,
-    OcrEngine, OverlayWindowMode, PermissionChecker, PermissionStatus, PreviewFrame,
-    RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder, TextRasterizer,
-    TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
+    LaunchAtLoginProvider, NativePinConfig, NativePinPalette, NativePinStrings, NativePinWindow,
+    NativeVideoPlayer, OcrBlock, OcrEngine, OverlayWindowMode, PermissionChecker, PermissionStatus,
+    PreviewFrame, RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder,
+    TextRasterizer, TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
 };
 
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
@@ -40,6 +40,22 @@ pub fn prefers_reduced_motion() -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::prefers_reduced_motion()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the user enabled the system "Reduce transparency" or
+/// "Increase contrast" accessibility preference.
+///
+/// Returns `false` on platforms without a backend and when called off the main thread.
+#[must_use]
+pub fn prefers_reduced_transparency() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::prefers_reduced_transparency()
     }
     #[cfg(not(target_os = "macos"))]
     {

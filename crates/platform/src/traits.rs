@@ -7,7 +7,7 @@ use captr_core::annotation::AnnotationShape;
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
 use captr_core::image::{PixelFormat, RgbaImageData, crop_to_rgba, swap_red_blue_in_place};
 use captr_core::recording::RecordingOptions;
-use captr_core::settings::{Hotkey, ResolvedLanguage};
+use captr_core::settings::{Hotkey, ResolvedLanguage, ThemePreference};
 use captr_core::window::WindowSnapshot;
 use raw_window_handle::RawWindowHandle;
 
@@ -542,6 +542,46 @@ pub trait NativeVideoPlayer {
     fn detach(&self);
 }
 
+/// RGBA (`0xRRGGBBAA`) color palette injected by the presentation layer for
+/// native floating Smart Pin micro-chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativePinPalette {
+    /// Primary frosted capsule surface.
+    pub bg: u32,
+    /// Subtle hover trigger surface.
+    pub bg_subtle: u32,
+    /// 1px outer hairline border.
+    pub hairline: u32,
+    /// 1px active button border.
+    pub hairline_active: u32,
+    /// Primary icon & toast ink.
+    pub ink_primary: u32,
+    /// High-contrast active icon ink.
+    pub ink_strong: u32,
+    /// Button hover fill.
+    pub hover_bg: u32,
+    /// Button press fill.
+    pub press_bg: u32,
+    /// Active toggle fill.
+    pub active_bg: u32,
+    /// 1px outer pin window border.
+    pub pin_border: u32,
+}
+
+/// Localized toast strings injected by the presentation layer for native
+/// floating Smart Pin feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativePinStrings {
+    /// Shown while offline OCR is running (e.g. `"OCR…"`).
+    pub ocr_loading: &'static str,
+    /// Shown when OCR detects zero text blocks (e.g. `"No text detected"`).
+    pub no_text: &'static str,
+    /// Shown when OCR fails with an error (e.g. `"OCR failed"`).
+    pub ocr_failed: &'static str,
+    /// Shown when the pinned image is copied (e.g. `"Copied image"`).
+    pub copied_image: &'static str,
+}
+
 /// Configuration for spawning a pure native floating Smart Pin window
 /// (`NSPanel` + `CALayer` on macOS, bypassing GPUI Metal swapchain overhead).
 pub struct NativePinConfig {
@@ -553,8 +593,16 @@ pub struct NativePinConfig {
     pub phys_size: PhysicalSize,
     /// Initial global top-left logical screen rectangle for the floating pin.
     pub global_bounds: LogicalRect,
-    /// Active UI language for native context-menu labels.
+    /// Active UI language for formatted native toasts.
     pub lang: ResolvedLanguage,
+    /// User's theme preference (`Dark`, `Light`, or `System`).
+    pub theme: ThemePreference,
+    /// Dark-mode floating chrome palette supplied by `captr-app`.
+    pub dark_palette: NativePinPalette,
+    /// Light-mode floating chrome palette supplied by `captr-app`.
+    pub light_palette: NativePinPalette,
+    /// Localized static feedback copy supplied by `captr-app`.
+    pub strings: NativePinStrings,
     /// Default directory used when saving the pinned image via `⌘S`.
     pub save_directory: PathBuf,
     /// Clipboard provider for `⌘C` image copy and OCR text copy.
