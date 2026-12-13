@@ -10,6 +10,7 @@ rust-version.workspace = true
 
 [dependencies]
 captr-core.workspace = true
+ed25519-dalek.workspace = true
 gif.workspace = true
 global-hotkey.workspace = true
 png.workspace = true

@@ -22,6 +22,7 @@ pub mod player;
 pub mod recorder;
 pub mod stream;
 pub mod text;
+pub mod updater;
 pub mod windows;
 
 pub use accessibility::MacUiElementDetector;

@@ -73,6 +73,30 @@ impl PermissionChecker for MacPermissionChecker {
         }
     }
 
+    fn reset_permission_records(&self) -> Result<(), PlatformError> {
+        let mut failures = Vec::new();
+        for service in ["ScreenCapture", "Accessibility"] {
+            let out = Command::new("/usr/bin/tccutil")
+                .args(["reset", service, crate::macos::updater::BUNDLE_ID])
+                .output()
+                .map_err(|e| PlatformError::Backend(format!("cannot run tccutil: {e}")))?;
+            if !out.status.success() {
+                failures.push(format!(
+                    "{service}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(PlatformError::Backend(format!(
+                "tccutil reset failed ({})",
+                failures.join("; ")
+            )))
+        }
+    }
+
     fn microphone_status(&self) -> PermissionStatus {
         // SAFETY: `AVMediaTypeAudio` is a static Apple constant and
         // `authorizationStatusForMediaType:` is a thread-safe class getter.

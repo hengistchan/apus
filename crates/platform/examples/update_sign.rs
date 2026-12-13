@@ -1,0 +1,61 @@
+//! Release tooling for signed in-app updates.
+//!
+//! ```text
+//! update_sign keygen <private-key-file>   # prints the public key (hex)
+//! update_sign sign <file>                 # writes <file>.sig
+//! ```
+//!
+//! `sign` reads the 32-byte seed (hex) from `CAPTR_UPDATE_PRIVATE_KEY`.
+
+use std::io::Read;
+
+use ed25519_dalek::{Signer, SigningKey};
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["keygen", out] => {
+            let mut seed = [0_u8; 32];
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut seed))
+                .map_err(|e| format!("cannot read /dev/urandom: {e}"))?;
+            std::fs::write(out, format!("{}\n", to_hex(&seed)))
+                .map_err(|e| format!("cannot write {out}: {e}"))?;
+            let key = SigningKey::from_bytes(&seed);
+            println!("{}", to_hex(key.verifying_key().as_bytes()));
+            Ok(())
+        }
+        ["sign", file] => {
+            let seed_hex = std::env::var("CAPTR_UPDATE_PRIVATE_KEY")
+                .map_err(|_| "CAPTR_UPDATE_PRIVATE_KEY is not set".to_string())?;
+            let seed: [u8; 32] = captr_core::update::decode_hex(&seed_hex)
+                .and_then(|b| b.try_into().ok())
+                .ok_or("CAPTR_UPDATE_PRIVATE_KEY must be 32 bytes of hex")?;
+            let data = std::fs::read(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+            let sig = SigningKey::from_bytes(&seed).sign(&data);
+            std::fs::write(
+                format!("{file}.sig"),
+                format!("{}\n", to_hex(&sig.to_bytes())),
+            )
+            .map_err(|e| format!("cannot write signature: {e}"))?;
+            Ok(())
+        }
+        _ => Err("usage: update_sign keygen <private-key-file> | sign <file>".into()),
+    }
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
