@@ -1657,24 +1657,6 @@ fn extract_rgba_from_cg_image(
     Ok(pixels)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rgba_cg_image_round_trip_preserves_channels_and_alpha() {
-        let size = PhysicalSize::new(2, 2);
-        // Premultiplied RGBA8 pixels: opaque red, semi-transparent teal,
-        // fully transparent, and semi-transparent slate blue.
-        let expected: Vec<u8> = vec![
-            255, 0, 0, 255, 0, 128, 64, 128, 0, 0, 0, 0, 40, 80, 120, 200,
-        ];
-        let cg_image = rgba_to_cg_image(&expected, size).expect("create CGImage");
-        let round_tripped = extract_rgba_from_cg_image(&cg_image, size).expect("extract RGBA");
-        assert_eq!(round_tripped, expected);
-    }
-}
-
 fn macos_version_string() -> String {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED
@@ -1844,4 +1826,22 @@ pub fn recover_unresponsive_pins() -> Result<(), PlatformError> {
         });
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_cg_image_round_trip_preserves_channels_and_alpha() {
+        let size = PhysicalSize::new(2, 2);
+        // Premultiplied RGBA8 pixels: opaque red, semi-transparent teal,
+        // fully transparent, and semi-transparent slate blue.
+        let expected: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 128, 64, 128, 0, 0, 0, 0, 40, 80, 120, 200,
+        ];
+        let cg_image = rgba_to_cg_image(&expected, size).expect("create CGImage");
+        let round_tripped = extract_rgba_from_cg_image(&cg_image, size).expect("extract RGBA");
+        assert_eq!(round_tripped, expected);
+    }
 }
