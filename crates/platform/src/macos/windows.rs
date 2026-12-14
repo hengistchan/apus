@@ -243,7 +243,7 @@ fn dict_bool(dict: &CFDictionary, key: &'static str) -> Option<bool> {
     Some(boolean.value())
 }
 
-fn dict_string(dict: &CFDictionary, key: &'static str) -> Option<String> {
+pub(crate) fn dict_string(dict: &CFDictionary, key: &'static str) -> Option<String> {
     let ptr = dict_value(dict, key)?;
     // SAFETY: Caller requests a string property (`kCGWindowOwnerName` / `kCGWindowName`);
     // verify runtime type ID before reading as `CFString`.
@@ -254,7 +254,7 @@ fn dict_string(dict: &CFDictionary, key: &'static str) -> Option<String> {
     Some(cf_str.to_string())
 }
 
-fn dict_rect(dict: &CFDictionary, key: &'static str) -> Option<LogicalRect> {
+pub(crate) fn dict_rect(dict: &CFDictionary, key: &'static str) -> Option<LogicalRect> {
     let ptr = dict_value(dict, key)?;
     // SAFETY: `kCGWindowBounds` is a `CFDictionary` representing a `CGRect`.
     let bounds_dict = unsafe { &*ptr.cast::<CFDictionary>() };

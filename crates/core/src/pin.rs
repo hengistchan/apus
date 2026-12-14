@@ -210,6 +210,219 @@ impl PinState {
     }
 }
 
+/// Minimum number of consecutive positive `Gesture Blocking Overlay` probes
+/// required before classifying active Smart Pins as stuck (e.g. 2 × 5s = 10s).
+pub const STUCK_OVERLAY_CONSECUTIVE_THRESHOLD: u32 = 2;
+
+/// Edge proximity threshold (in logical points) for classifying a Smart Pin as
+/// snapped/adjacent to a display border.
+const EDGE_SNAP_TOLERANCE_PT: f64 = 16.0;
+
+/// Returns `true` when two axis-aligned logical rectangles have positive-area
+/// intersection.
+#[must_use]
+pub fn rect_intersects(a: LogicalRect, b: LogicalRect) -> bool {
+    let ax2 = a.x + a.width;
+    let ay2 = a.y + a.height;
+    let bx2 = b.x + b.width;
+    let by2 = b.y + b.height;
+    a.width > 0.0
+        && a.height > 0.0
+        && b.width > 0.0
+        && b.height > 0.0
+        && a.x < bx2
+        && ax2 > b.x
+        && a.y < by2
+        && ay2 > b.y
+}
+
+/// Display-topology classification for a Smart Pin's current screen rectangle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PinDisplayPlacement {
+    /// Number of active displays evaluated.
+    pub display_count: usize,
+    /// `true` when the pin intersects two or more displays simultaneously.
+    pub cross_display: bool,
+    /// `true` when any edge of the pin lies within [`EDGE_SNAP_TOLERANCE_PT`]
+    /// of an intersecting display's edge (or extends past it).
+    pub edge_snapped: bool,
+}
+
+/// Classifies whether `pin_bounds` spans multiple displays or sits flush
+/// against a display edge (in global top-left logical coordinates, supporting
+/// negative secondary-display coordinates such as a display stacked above the
+/// primary screen).
+#[must_use]
+pub fn classify_pin_display_placement(
+    pin_bounds: LogicalRect,
+    displays: &[LogicalRect],
+) -> PinDisplayPlacement {
+    let mut intersecting = 0usize;
+    let mut edge_snapped = false;
+    let px1 = pin_bounds.x;
+    let py1 = pin_bounds.y;
+    let px2 = pin_bounds.x + pin_bounds.width;
+    let py2 = pin_bounds.y + pin_bounds.height;
+
+    for &d in displays {
+        if !rect_intersects(pin_bounds, d) {
+            continue;
+        }
+        intersecting += 1;
+        let dx1 = d.x;
+        let dy1 = d.y;
+        let dx2 = d.x + d.width;
+        let dy2 = d.y + d.height;
+        if (px1 - dx1).abs() <= EDGE_SNAP_TOLERANCE_PT
+            || (px2 - dx2).abs() <= EDGE_SNAP_TOLERANCE_PT
+            || (py1 - dy1).abs() <= EDGE_SNAP_TOLERANCE_PT
+            || (py2 - dy2).abs() <= EDGE_SNAP_TOLERANCE_PT
+            || px1 < dx1
+            || px2 > dx2
+            || py1 < dy1
+            || py2 > dy2
+        {
+            edge_snapped = true;
+        }
+    }
+
+    PinDisplayPlacement {
+        display_count: displays.len(),
+        cross_display: intersecting >= 2,
+        edge_snapped,
+    }
+}
+
+/// Transition returned by [`StuckOverlayTracker::observe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StuckOverlayTransition {
+    /// Current number of consecutive positive probes.
+    pub consecutive_hits: u32,
+    /// `true` once `consecutive_hits >= threshold`.
+    pub is_stuck: bool,
+    /// `true` exactly once per stuck episode (the tick it crosses `threshold`),
+    /// preventing duplicate Sentry warning reports while the overlay persists.
+    pub should_report: bool,
+}
+
+/// Debounced detector for persistent `WindowManager` `Gesture Blocking Overlay`
+/// windows covering an active Smart Pin.
+#[derive(Debug, Clone, Copy)]
+pub struct StuckOverlayTracker {
+    threshold: u32,
+    consecutive_hits: u32,
+    reported_current_episode: bool,
+}
+
+impl Default for StuckOverlayTracker {
+    fn default() -> Self {
+        Self::new(STUCK_OVERLAY_CONSECUTIVE_THRESHOLD)
+    }
+}
+
+impl StuckOverlayTracker {
+    /// Creates a new tracker requiring `threshold` consecutive hits (>= 1).
+    #[must_use]
+    pub fn new(threshold: u32) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            consecutive_hits: 0,
+            reported_current_episode: false,
+        }
+    }
+
+    /// Feeds one probe observation (`overlay_blocking_pin == true` when an
+    /// on-screen `Gesture Blocking Overlay` intersects at least one active pin).
+    pub fn observe(&mut self, overlay_blocking_pin: bool) -> StuckOverlayTransition {
+        if !overlay_blocking_pin {
+            self.reset();
+            return StuckOverlayTransition {
+                consecutive_hits: 0,
+                is_stuck: false,
+                should_report: false,
+            };
+        }
+
+        self.consecutive_hits = self.consecutive_hits.saturating_add(1);
+        let is_stuck = self.consecutive_hits >= self.threshold;
+        let should_report = is_stuck && !self.reported_current_episode;
+        if should_report {
+            self.reported_current_episode = true;
+        }
+        StuckOverlayTransition {
+            consecutive_hits: self.consecutive_hits,
+            is_stuck,
+            should_report,
+        }
+    }
+
+    /// Resets the tracker (e.g. when no pins remain open or after user recovery).
+    pub fn reset(&mut self) {
+        self.consecutive_hits = 0;
+        self.reported_current_episode = false;
+    }
+
+    /// Returns whether the tracker currently considers pins stuck.
+    #[must_use]
+    pub const fn is_stuck(&self) -> bool {
+        self.consecutive_hits >= self.threshold
+    }
+}
+
+/// Clamps a candidate Smart Pin origin (in AppKit or top-left global screen
+/// coordinates — both are axis-aligned) against the set of active display
+/// frames so at least `min_visible_margin` points of the pin remain reachable
+/// on at least one display without blocking smooth cross-display drags.
+#[must_use]
+pub fn clamp_pin_origin_to_displays(
+    origin: LogicalPoint,
+    size: LogicalSize,
+    displays: &[LogicalRect],
+    min_visible_margin: f64,
+) -> LogicalPoint {
+    if displays.is_empty() || !origin.x.is_finite() || !origin.y.is_finite() {
+        return origin;
+    }
+    let margin_x = min_visible_margin.clamp(1.0, size.width.max(1.0));
+    let margin_y = min_visible_margin.clamp(1.0, size.height.max(1.0));
+    let candidate = LogicalRect::new(origin.x, origin.y, size.width, size.height);
+
+    // If at least `margin_x × margin_y` of the pin is already inside any
+    // display, leave the position completely untouched so cross-display drags
+    // glide freely across monitor boundaries.
+    for &d in displays {
+        let ix1 = candidate.x.max(d.x);
+        let iy1 = candidate.y.max(d.y);
+        let ix2 = (candidate.x + candidate.width).min(d.x + d.width);
+        let iy2 = (candidate.y + candidate.height).min(d.y + d.height);
+        if (ix2 - ix1) >= margin_x && (iy2 - iy1) >= margin_y {
+            return origin;
+        }
+    }
+
+    // Otherwise clamp onto the nearest display by center distance.
+    let cx = origin.x + size.width * 0.5;
+    let cy = origin.y + size.height * 0.5;
+    let mut best_origin = origin;
+    let mut best_dist_sq = f64::INFINITY;
+    for &d in displays {
+        let min_x = d.x + margin_x - size.width;
+        let max_x = d.x + d.width - margin_x;
+        let min_y = d.y + margin_y - size.height;
+        let max_y = d.y + d.height - margin_y;
+        let clamped_x = origin.x.clamp(min_x.min(max_x), min_x.max(max_x));
+        let clamped_y = origin.y.clamp(min_y.min(max_y), min_y.max(max_y));
+        let dcx = clamped_x + size.width * 0.5 - cx;
+        let dcy = clamped_y + size.height * 0.5 - cy;
+        let dist_sq = dcx * dcx + dcy * dcy;
+        if dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+            best_origin = LogicalPoint::new(clamped_x, clamped_y);
+        }
+    }
+    best_origin
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +490,86 @@ mod tests {
         // Screen position of relative point (0.25, 0.25) remains (150, 125).
         assert!(((next.x + next.width * 0.25) - 150.0).abs() < 1e-6);
         assert!(((next.y + next.height * 0.25) - 125.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stuck_overlay_tracker_debounces_and_reports_once_per_episode() {
+        let mut tracker = StuckOverlayTracker::default();
+        assert!(!tracker.is_stuck());
+
+        let t1 = tracker.observe(true);
+        assert_eq!(t1.consecutive_hits, 1);
+        assert!(!t1.is_stuck);
+        assert!(!t1.should_report);
+
+        let t2 = tracker.observe(true);
+        assert_eq!(t2.consecutive_hits, 2);
+        assert!(t2.is_stuck);
+        assert!(t2.should_report);
+
+        let t3 = tracker.observe(true);
+        assert_eq!(t3.consecutive_hits, 3);
+        assert!(t3.is_stuck);
+        assert!(!t3.should_report);
+
+        let cleared = tracker.observe(false);
+        assert_eq!(cleared.consecutive_hits, 0);
+        assert!(!cleared.is_stuck);
+        assert!(!cleared.should_report);
+
+        // Next episode should report again after hitting threshold.
+        assert!(!tracker.observe(true).should_report);
+        assert!(tracker.observe(true).should_report);
+    }
+
+    #[test]
+    fn classify_pin_placement_handles_secondary_above_primary_negative_y() {
+        let primary = LogicalRect::new(0.0, 0.0, 1512.0, 982.0);
+        let secondary_above = LogicalRect::new(-219.0, -1080.0, 1920.0, 1080.0);
+        let displays = [primary, secondary_above];
+
+        // Centered inside secondary display (negative Y).
+        let p_in = classify_pin_display_placement(
+            LogicalRect::new(200.0, -600.0, 300.0, 200.0),
+            &displays,
+        );
+        assert_eq!(p_in.display_count, 2);
+        assert!(!p_in.cross_display);
+        assert!(!p_in.edge_snapped);
+
+        // Spanning boundary between secondary_above (y=0) and primary (y=0).
+        let p_cross = classify_pin_display_placement(
+            LogicalRect::new(200.0, -100.0, 300.0, 200.0),
+            &displays,
+        );
+        assert!(p_cross.cross_display);
+        assert!(p_cross.edge_snapped);
+
+        // Snapped to left edge of secondary display at x=-219.
+        let p_edge = classify_pin_display_placement(
+            LogicalRect::new(-215.0, -500.0, 200.0, 150.0),
+            &displays,
+        );
+        assert!(!p_edge.cross_display);
+        assert!(p_edge.edge_snapped);
+    }
+
+    #[test]
+    fn clamp_pin_origin_allows_cross_display_and_keeps_margin_on_screen() {
+        let primary = LogicalRect::new(0.0, 0.0, 1512.0, 982.0);
+        let secondary_above = LogicalRect::new(-219.0, -1080.0, 1920.0, 1080.0);
+        let displays = [primary, secondary_above];
+        let size = LogicalSize::new(300.0, 200.0);
+
+        // Free glide across display seam (y = -100 spans both displays).
+        let seam =
+            clamp_pin_origin_to_displays(LogicalPoint::new(100.0, -100.0), size, &displays, 48.0);
+        assert_eq!(seam, LogicalPoint::new(100.0, -100.0));
+
+        // Dragged completely off top of secondary display -> clamped back with >= 48pt visible.
+        let off_top =
+            clamp_pin_origin_to_displays(LogicalPoint::new(100.0, -1500.0), size, &displays, 48.0);
+        assert_eq!(off_top.x, 100.0);
+        assert_eq!(off_top.y, -1080.0 + 48.0 - 200.0);
     }
 }

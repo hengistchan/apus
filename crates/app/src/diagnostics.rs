@@ -135,6 +135,89 @@ pub fn init(initial_enabled: bool) -> DiagnosticsGuard {
     }
 }
 
+/// Reports a persistent `WindowManager` `"Gesture Blocking Overlay"` covering
+/// one or more active Smart Pin windows to Sentry as a structured `Warning`
+/// event (no-op when diagnostics are disabled or DSN is absent).
+pub fn report_pin_stuck_overlay(probe: &captr_platform::StuckOverlayProbe, consecutive_hits: u32) {
+    if !DIAGNOSTICS_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut any_cross_display = false;
+    let mut any_edge_snapped = false;
+    for &(pin_id, rect) in &probe.pin_frames {
+        if !probe.affected_pin_ids.contains(&pin_id) {
+            continue;
+        }
+        let placement = captr_core::pin::classify_pin_display_placement(rect, &probe.displays);
+        any_cross_display |= placement.cross_display;
+        any_edge_snapped |= placement.edge_snapped;
+    }
+
+    let fmt_rect = |r: captr_core::coords::LogicalRect| {
+        format!("({:.0},{:.0} {:.0}x{:.0})", r.x, r.y, r.width, r.height)
+    };
+    let displays_summary = probe
+        .displays
+        .iter()
+        .map(|&r| fmt_rect(r))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let overlays_summary = probe
+        .blocking_overlay_frames
+        .iter()
+        .map(|&r| fmt_rect(r))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let pins_summary = probe
+        .pin_frames
+        .iter()
+        .map(|&(id, r)| format!("#{id}:{}", fmt_rect(r)))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    sentry::with_scope(
+        |scope| {
+            scope.set_tag("event_kind", "pin_stuck_overlay");
+            scope.set_tag(
+                "window_manager_present",
+                if probe.window_manager_present {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+            scope.set_tag("display_count", probe.displays.len().to_string());
+            scope.set_tag(
+                "pin_cross_display",
+                if any_cross_display { "true" } else { "false" },
+            );
+            scope.set_tag(
+                "pin_edge_snapped",
+                if any_edge_snapped { "true" } else { "false" },
+            );
+            scope.set_extra("os_version", probe.os_version.clone().into());
+            scope.set_extra("consecutive_hits", u64::from(consecutive_hits).into());
+            scope.set_extra("displays", displays_summary.into());
+            scope.set_extra("blocking_overlays", overlays_summary.into());
+            scope.set_extra("pin_frames", pins_summary.into());
+            scope.set_extra(
+                "affected_pin_ids",
+                probe
+                    .affected_pin_ids
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into(),
+            );
+        },
+        || {
+            sentry::capture_message("pin_stuck_overlay", sentry::Level::Warning);
+        },
+    );
+}
+
 /// Scrubs macOS/Unix home directory usernames (`/Users/<name>/` or `/home/<name>/`)
 /// so exported diagnostic logs and error reports never leak personal account names.
 #[must_use]
