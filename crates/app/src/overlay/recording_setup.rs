@@ -153,7 +153,7 @@ impl CaptureOverlayView {
         let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
-        let Some(source_image) = self.render_image.clone() else {
+        let Some(source_image) = self.textures.render_image.clone() else {
             return;
         };
         let frame_size = self.frame_size;
