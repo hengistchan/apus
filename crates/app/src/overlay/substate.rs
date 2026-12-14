@@ -208,7 +208,7 @@ impl AnnotationState {
         self.cached_vector_shapes = Arc::from(shapes);
     }
 
-    pub(super) fn numbered_badge_radius(&self) -> f64 {
+    fn numbered_badge_radius(&self) -> f64 {
         if self.style.stroke_width < 2.5 {
             11.0
         } else if self.style.stroke_width < 4.5 {

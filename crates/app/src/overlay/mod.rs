@@ -59,8 +59,8 @@ use self::canvas::{
 };
 use self::registry::OverlayWindowRegistry;
 use self::substate::{
-    AnnotationDrag, AnnotationState, BlurPreviewState, OcrOverlayState, TextEditState,
-    TextureCache, UiProbeState,
+    AnnotationDrag, AnnotationState, BlurPreviewState, BlurPreviewStats, OcrOverlayState,
+    TextEditState, TextureCache, UiProbeState,
 };
 use self::text_edit::ActiveTextEdit;
 use self::toast::OverlayToastView;
@@ -667,6 +667,7 @@ impl CaptureOverlayView {
 
         let mut shapes: Vec<AnnotationShape> = self
             .annotations
+            .stack
             .iter()
             .filter(|s| AnnotationState::is_mosaic_or_blur(s))
             .cloned()
@@ -695,7 +696,8 @@ impl CaptureOverlayView {
 
         let now = Instant::now();
         let since_last_request_ms = self
-            .blur_stats
+            .blur
+            .stats
             .last_request_at
             .map(|prev| now.duration_since(prev).as_secs_f64() * 1000.0);
         self.blur.stats.last_request_at = Some(now);
@@ -710,7 +712,8 @@ impl CaptureOverlayView {
         }
         if !force
             && self
-                .last_blur_preview_at
+                .blur
+                .last_at
                 .is_some_and(|prev| now.duration_since(prev) < BLUR_PREVIEW_THROTTLE)
         {
             self.blur.stats.throttled += 1;
@@ -722,7 +725,8 @@ impl CaptureOverlayView {
         self.blur.last_at = Some(now);
         self.blur.stats.spawned += 1;
         let in_flight_now = self
-            .blur_stats
+            .blur
+            .stats
             .in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
@@ -853,7 +857,7 @@ impl CaptureOverlayView {
                     drop(built);
                 } else {
                     if let Some((_, old_img)) = overlay.blur.preview.take() {
-                        overlay.textures.retired_images.push(old_img);
+                        overlay.textures.retire(old_img);
                     }
                     if let Some(next_img) = built {
                         overlay.blur.preview = Some((dirty_rect, next_img));
@@ -948,6 +952,7 @@ impl CaptureOverlayView {
         self.annotations.style.spotlight_dim = dim.clamp(0.15, 0.85);
         if self
             .annotations
+            .stack
             .set_all_spotlight_dim(self.annotations.style.spotlight_dim)
         {
             self.refresh_vector_shapes_cache();
@@ -1653,6 +1658,7 @@ impl CaptureOverlayView {
                 self.ocr.layer = None;
                 if self
                     .annotations
+                    .stack
                     .get(drag.index)
                     .is_some_and(AnnotationState::is_mosaic_or_blur)
                 {
@@ -1742,7 +1748,8 @@ impl CaptureOverlayView {
             // While an IME is actively composing marked text, let the OS IME
             // handle Space / Enter / Backspace / Esc / digits / arrows directly.
             if self
-                .active_text_edit
+                .text_edit
+                .active
                 .as_ref()
                 .is_some_and(|edit| edit.marked_range.is_some())
             {
@@ -2134,6 +2141,7 @@ impl Render for CaptureOverlayView {
         };
         let loupe_img = if show_loupe {
             let cached_hit = self
+                .textures
                 .cached_loupe
                 .as_ref()
                 .filter(|(pt, _)| *pt == cursor_phys)
@@ -2171,12 +2179,14 @@ impl Render for CaptureOverlayView {
 
         let all_shapes = Arc::clone(&self.annotations.cached_vector_shapes);
         let draft_for_canvas = self
+            .annotations
             .draft_shape
             .as_ref()
             .filter(|d| !AnnotationState::is_mosaic_or_blur(d))
             .cloned();
         let selected_shape_for_canvas = self
-            .selected_annotation
+            .annotations
+            .selected
             .and_then(|idx| self.annotations.stack.items().get(idx))
             .cloned();
         let ocr_for_canvas = if self.ocr.active {
@@ -2267,6 +2277,7 @@ impl Render for CaptureOverlayView {
 
         // Crisp system-font labels for Numbered step badges and Text annotations.
         for shape in self
+            .annotations
             .cached_vector_shapes
             .iter()
             .map(Arc::as_ref)
@@ -2515,7 +2526,8 @@ impl Render for CaptureOverlayView {
             let ocr_has_results = self.ocr.layer.as_ref().is_some_and(|l| !l.is_empty());
             let ocr_selected_count = self.ocr.layer.as_ref().map_or(0, |l| l.selected_count());
             let selected_shape = self
-                .selected_annotation
+                .annotations
+                .selected
                 .and_then(|idx| self.annotations.stack.get(idx));
             let selected_shape_tool = selected_shape.map(AnnotationShape::tool_kind);
             let toolbar_style = if self.annotations.active_tool == AnnotationTool::Select {
