@@ -12,6 +12,7 @@ pub mod error;
 pub mod export;
 pub mod services;
 pub mod traits;
+pub mod update;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -25,11 +26,12 @@ pub use services::{
 pub use traits::{
     ActiveRecording, CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec,
     ImageFilterBackend, InputActivityEvent, InputActivityMonitor, InputMonitorGuard,
-    LaunchAtLoginProvider, NativePinConfig, NativePinWindow, NativeVideoPlayer, OcrBlock,
-    OcrEngine, OverlayWindowMode, PermissionChecker, PermissionStatus, PreviewFrame,
-    RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder, TextRasterizer,
-    TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
+    LaunchAtLoginProvider, NativePinConfig, NativePinPalette, NativePinStrings, NativePinWindow,
+    NativeVideoPlayer, OcrBlock, OcrEngine, OverlayWindowMode, PermissionChecker, PermissionStatus,
+    PreviewFrame, RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder,
+    TextRasterizer, TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
 };
+pub use update::{StagedUpdate, UpdateProgress};
 
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
 ///
@@ -40,6 +42,22 @@ pub fn prefers_reduced_motion() -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::prefers_reduced_motion()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the user enabled the system "Reduce transparency" or
+/// "Increase contrast" accessibility preference.
+///
+/// Returns `false` on platforms without a backend and when called off the main thread.
+#[must_use]
+pub fn prefers_reduced_transparency() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::prefers_reduced_transparency()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -239,9 +257,9 @@ pub struct ReleaseUpdateInfo {
     pub html_url: String,
 }
 
-/// Queries the latest release for `repo` (e.g. `"hengistchan/captr"`) via
-/// `ungh.cc` (rate-limit-free edge cache) with automatic fallback to GitHub's
-/// REST API, returning `Ok(Some(info))` when a strictly newer version than
+/// Queries the latest release for `repo` (e.g. `"hengistchan/captr"`) by following
+/// the `/releases/latest` redirect, falling back to GitHub's REST API and then
+/// the `ungh.cc` edge cache, returning `Ok(Some(info))` when a strictly newer version than
 /// `current_version` is available, or `Ok(None)` when already up to date.
 ///
 /// Must be called off the UI thread.
@@ -302,20 +320,82 @@ fn fetch_latest_release_meta(
     repo: &str,
     proxy: Option<&str>,
 ) -> Result<(String, String), PlatformError> {
-    let ungh_url = format!("https://ungh.cc/repos/{repo}/releases/latest");
-    match curl_get_text(&ungh_url, "application/json", proxy) {
-        Ok(body) => {
-            if let Some(tag_name) = extract_ungh_release_tag(&body) {
-                let html_url = format!("https://github.com/{repo}/releases/tag/{tag_name}");
-                return Ok((tag_name, html_url));
-            }
-            tracing::debug!("ungh.cc response missing release.tag; falling back to api.github.com");
+    // 1. Follow `/releases/latest` (always fresh, not rate-limited).
+    match resolve_latest_tag_via_redirect(repo, proxy) {
+        Ok(tag_name) => {
+            let html_url = format!("https://github.com/{repo}/releases/tag/{tag_name}");
+            return Ok((tag_name, html_url));
         }
         Err(err) => {
-            tracing::debug!(error = %err, "ungh.cc update check failed; falling back to api.github.com");
+            tracing::debug!(error = %err, "release redirect lookup failed; trying api.github.com");
         }
     }
 
+    // 2. GitHub REST API; 3. `ungh.cc` edge cache as a last resort (may lag
+    // behind a fresh release, so it is never preferred).
+    match fetch_release_meta_from_api(repo, proxy) {
+        Ok(meta) => Ok(meta),
+        Err(api_err) => {
+            let ungh_url = format!("https://ungh.cc/repos/{repo}/releases/latest");
+            if let Ok(body) = curl_get_text(&ungh_url, "application/json", proxy)
+                && let Some(tag_name) = extract_ungh_release_tag(&body)
+            {
+                let html_url = format!("https://github.com/{repo}/releases/tag/{tag_name}");
+                return Ok((tag_name, html_url));
+            }
+            Err(api_err)
+        }
+    }
+}
+
+/// Extracts the tag from a resolved `https://github.com/<repo>/releases/tag/<tag>` URL.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn tag_from_release_url(url: &str) -> Option<String> {
+    let tag = url.trim().rsplit_once("/releases/tag/")?.1;
+    let tag = tag.split(['?', '#', '/']).next()?;
+    captr_core::update::SemVer::parse(tag)?;
+    Some(tag.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_latest_tag_via_redirect(
+    repo: &str,
+    proxy: Option<&str>,
+) -> Result<String, PlatformError> {
+    let mut cmd = std::process::Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sSL",
+        "--max-time",
+        "15",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{url_effective}",
+        "-A",
+        "Captr",
+    ]);
+    if let Some(proxy_url) = proxy {
+        cmd.args(["--proxy", proxy_url]);
+    }
+    let output = cmd
+        .arg(format!("https://github.com/{repo}/releases/latest"))
+        .output()
+        .map_err(|e| PlatformError::Backend(format!("update check failed to run curl: {e}")))?;
+    if !output.status.success() {
+        return Err(PlatformError::Backend(format!(
+            "update check HTTP error: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    tag_from_release_url(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| PlatformError::Backend("release redirect did not resolve to a tag".into()))
+}
+
+#[cfg(target_os = "macos")]
+fn fetch_release_meta_from_api(
+    repo: &str,
+    proxy: Option<&str>,
+) -> Result<(String, String), PlatformError> {
     let gh_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let body = curl_get_text(&gh_url, "application/vnd.github+json", proxy)?;
     let Some(tag_name) = extract_top_level_json_string(&body, "tag_name") else {
@@ -528,6 +608,63 @@ pub fn open_file_in_default_app(path: &std::path::Path) -> Result<(), PlatformEr
     }
 }
 
+/// Downloads, authenticates (Ed25519) and stages the update published under
+/// `tag`. Blocking; call off the UI thread. Setting `cancel` aborts the transfer.
+///
+/// # Errors
+/// Returns an error on network failure, cancellation, or failed verification.
+pub fn download_update(
+    repo: &str,
+    tag: &str,
+    on_progress: &mut dyn FnMut(UpdateProgress),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<StagedUpdate, PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        let proxy = detect_macos_system_proxy();
+        macos::updater::download_update(repo, tag, proxy.as_deref(), on_progress, cancel)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (repo, tag, on_progress, cancel);
+        Err(PlatformError::Unimplemented("in-app update"))
+    }
+}
+
+/// Starts the detached helper that swaps in `staged` and relaunches the app.
+/// The caller must quit the app right after this returns `Ok`.
+///
+/// # Errors
+/// Returns an error when the app folder is not writable or the app is not
+/// running from a bundle.
+pub fn install_update(staged: &StagedUpdate) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::updater::install_update(staged)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = staged;
+        Err(PlatformError::Unimplemented("in-app update"))
+    }
+}
+
+/// Relaunches the running app after this process exits (e.g. so a freshly
+/// granted Screen Recording permission takes effect).
+///
+/// # Errors
+/// Returns an error when the app is not running from a bundle.
+pub fn relaunch_app() -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::updater::relaunch_app()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(PlatformError::Unimplemented("relaunch"))
+    }
+}
+
 #[cfg(test)]
 mod update_tests {
     use super::*;
@@ -554,6 +691,23 @@ mod update_tests {
     fn ungh_release_tag_parses_nested_release_object_and_ignores_markdown() {
         let sample = r#"{"release":{"id":473292152,"tag":"v0.0.8","markdown":"Mentions \"tag\":\"v9.9.9\""}}"#;
         assert_eq!(extract_ungh_release_tag(sample).as_deref(), Some("v0.0.8"));
+    }
+
+    #[test]
+    fn release_redirect_url_yields_tag() {
+        assert_eq!(
+            tag_from_release_url("https://github.com/hengistchan/captr/releases/tag/v0.0.13\n")
+                .as_deref(),
+            Some("v0.0.13")
+        );
+        assert_eq!(
+            tag_from_release_url("https://github.com/hengistchan/captr/releases"),
+            None
+        );
+        assert_eq!(
+            tag_from_release_url("https://github.com/a/b/releases/tag/not-a-version"),
+            None
+        );
     }
 
     #[test]

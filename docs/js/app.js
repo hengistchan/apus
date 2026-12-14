@@ -5,6 +5,7 @@ const RELEASES_PAGE_URL = `https://github.com/${REPO}/releases/latest`;
 const ALL_RELEASES_URL = `https://github.com/${REPO}/releases`;
 const RELEASE_API_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
 const REPO_API_URL = `https://api.github.com/repos/${REPO}`;
+const UNGH_REPO_URL = `https://ungh.cc/repos/${REPO}`;
 
 const RELEASE_CACHE_KEY = 'captr-release-cache-v1';
 const REPO_CACHE_KEY = 'captr-repo-cache-v1';
@@ -203,6 +204,10 @@ async function fetchLatestRelease() {
     return;
   }
 
+  // The GitHub API is the only source of truth for download links. Edge caches
+  // (e.g. `ungh.cc`) can lag behind a fresh release and would point the buttons
+  // at an old version, so on failure we fall back to the always-correct
+  // `/releases/latest` page instead of guessing asset URLs.
   try {
     const res = await fetch(RELEASE_API_URL, {
       headers: { Accept: 'application/vnd.github+json' },
@@ -262,6 +267,25 @@ async function fetchRepoStars() {
     state.stars = cached.stargazers_count;
     renderStarCount();
     return;
+  }
+
+  // Prefer rate-limit-free `ungh.cc` edge cache first, falling back to `api.github.com`.
+  try {
+    const edgeRes = await fetch(UNGH_REPO_URL, {
+      headers: { Accept: 'application/json' },
+    });
+    if (edgeRes.ok) {
+      const edgeData = await edgeRes.json();
+      const stars = edgeData && edgeData.repo && edgeData.repo.stars;
+      if (typeof stars === 'number') {
+        writeSessionCache(REPO_CACHE_KEY, { stargazers_count: stars });
+        state.stars = stars;
+        renderStarCount();
+        return;
+      }
+    }
+  } catch (_) {
+    // Fall back to GitHub REST API below.
   }
 
   try {

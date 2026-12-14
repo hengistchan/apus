@@ -84,7 +84,18 @@ if command -v codesign >/dev/null 2>&1; then
         codesign --force --deep --sign - "$APP_DIR"
     else
         echo "==> Signing ${APP_DIR} with identity: ${SIGN_IDENTITY}..."
-        codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
+        if [ "${CAPTR_HARDENED_RUNTIME:-0}" = "1" ]; then
+            # Developer ID builds destined for notarization.
+            codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
+        else
+            # Self-signed identity: the stable certificate keeps the code
+            # signing requirement identical across releases so macOS privacy
+            # (TCC) grants survive updates. No hardened runtime (it would
+            # require extra entitlements, e.g. for the microphone).
+            codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+        fi
+        codesign --verify --deep --strict "$APP_DIR"
+        codesign -d -r- "$APP_DIR" 2>&1 | grep designated || true
     fi
 fi
 

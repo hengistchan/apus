@@ -708,10 +708,12 @@ impl Render for RecordingHudView {
         let theme = self.surface_theme;
         let audio = self.options.effective_audio();
 
+        let has_err = self.error_message.is_some();
+        let err_tooltip = self.error_message.clone();
         let status_label = if self.finalizing {
             t.rec_saving.to_string()
-        } else if self.error_message.is_some() {
-            "Error".to_string()
+        } else if let Some(err) = &self.error_message {
+            format!("{}: {err}", t.rec_error_prefix)
         } else {
             format!(
                 "{} · {} · {}fps",
@@ -721,24 +723,38 @@ impl Render for RecordingHudView {
             )
         };
 
+        let mut status_el = div()
+            .id("rec-hud-status")
+            .font_family("Menlo")
+            .text_xs()
+            .text_color(if has_err {
+                rgba(0xF87171FF)
+            } else {
+                rgba(theme.ink_primary)
+            })
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(status_label);
+        if let Some(tip) = err_tooltip {
+            status_el =
+                status_el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        }
+
         let mut left = div()
             .flex()
             .items_center()
             .gap(px(6.0))
+            .min_w_0()
+            .overflow_hidden()
             .child(
                 div()
+                    .flex_shrink_0()
                     .w(px(8.0))
                     .h(px(8.0))
                     .rounded_full()
                     .bg(rgba(0xEF4444FF)),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(theme.ink_primary))
-                    .whitespace_nowrap()
-                    .child(status_label),
-            );
+            .child(status_el);
 
         if audio.capture_system_audio {
             left = left.child(

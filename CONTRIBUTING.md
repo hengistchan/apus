@@ -25,3 +25,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo tree -p captr-core
 ```
+
+## Release signing (maintainers)
+
+Releases use a **stable self-signed code signing certificate** so the app's
+designated requirement is identical across versions; macOS Screen Recording and
+Accessibility grants therefore survive updates. In-app updates are additionally
+authenticated with an Ed25519 signature (`Captr-<tag>-macos-<arch>.zip.sig`)
+verified against `crates/platform/update_public_key.hex`.
+
+One-time setup (requires the `gh` CLI with access to the repository):
+
+```bash
+scripts/setup-release-signing.sh          # creates ~/.captr-signing and uploads CI secrets
+```
+
+Back up `~/.captr-signing`. Losing the certificate resets users' macOS
+permissions once; losing the update key stops existing installs from
+auto-updating. CI falls back to ad-hoc signing (with a warning) when the
+secrets are missing.

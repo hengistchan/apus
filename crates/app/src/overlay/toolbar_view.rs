@@ -5,7 +5,7 @@
 //! `CaptureOverlayView` canvas, backdrop, loupe, or text-editor rebuild.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use captr_core::annotation::{
     AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
@@ -21,6 +21,9 @@ use super::{CaptureOverlayView, OverlayMode};
 use crate::tokens::SurfaceTheme;
 
 const TOOLTIP_HOVER_DELAY_MS: u64 = 320;
+/// Grace window during which crossing the 2px gap between toolbar buttons skips
+/// both the 320ms open delay and the entrance fade animation.
+const TOOLTIP_WARM_HANDOFF_MS: u64 = 260;
 
 /// Value snapshot of all external inputs that affect the toolbar's layout or visuals.
 #[derive(Clone, PartialEq)]
@@ -41,6 +44,7 @@ pub(super) struct ToolbarSnapshot {
     pub toolbar_config: Arc<ToolbarConfig>,
     pub lang: ResolvedLanguage,
     pub theme: SurfaceTheme,
+    pub tool_switch_keyboard: bool,
 }
 
 /// Independent entity rendering the inline capture toolbar & detached subbar.
@@ -49,7 +53,10 @@ pub(super) struct OverlayToolbarView {
     snapshot: Option<ToolbarSnapshot>,
     hovered_btn: Option<&'static str>,
     hover_tip_visible: bool,
+    hover_tip_instant: bool,
     hover_tip_seq: u64,
+    last_tip_active_at: Option<Instant>,
+    subbar_was_open: bool,
 }
 
 impl OverlayToolbarView {
@@ -60,7 +67,10 @@ impl OverlayToolbarView {
             snapshot: None,
             hovered_btn: None,
             hover_tip_visible: false,
+            hover_tip_instant: false,
             hover_tip_seq: 0,
+            last_tip_active_at: None,
+            subbar_was_open: false,
         }
     }
 
@@ -72,6 +82,8 @@ impl OverlayToolbarView {
         }
         if next.is_none() {
             self.clear_tooltip();
+            self.last_tip_active_at = None;
+            self.subbar_was_open = false;
         }
         self.snapshot = next;
         cx.notify();
@@ -86,13 +98,19 @@ impl OverlayToolbarView {
         }
         if next.is_none() {
             self.clear_tooltip();
+            self.last_tip_active_at = None;
+            self.subbar_was_open = false;
         }
         self.snapshot = next;
     }
 
     pub(super) fn clear_tooltip(&mut self) {
+        if self.hover_tip_visible {
+            self.last_tip_active_at = Some(Instant::now());
+        }
         self.hovered_btn = None;
         self.hover_tip_visible = false;
+        self.hover_tip_instant = false;
         self.hover_tip_seq = self.hover_tip_seq.wrapping_add(1);
     }
 
@@ -106,12 +124,20 @@ impl OverlayToolbarView {
             if self.hovered_btn == Some(id) && self.hover_tip_visible {
                 return;
             }
+            let warm = self.hover_tip_visible
+                || self
+                    .last_tip_active_at
+                    .is_some_and(|t| t.elapsed() <= Duration::from_millis(TOOLTIP_WARM_HANDOFF_MS));
             self.hovered_btn = Some(id);
             self.hover_tip_seq = self.hover_tip_seq.wrapping_add(1);
-            if self.hover_tip_visible {
+            if warm {
+                self.hover_tip_visible = true;
+                self.hover_tip_instant = true;
+                self.last_tip_active_at = Some(Instant::now());
                 cx.notify();
                 return;
             }
+            self.hover_tip_instant = false;
             let seq = self.hover_tip_seq;
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -120,6 +146,8 @@ impl OverlayToolbarView {
                 let _ = this.update(cx, |tb, cx| {
                     if tb.hover_tip_seq == seq && tb.hovered_btn == Some(id) {
                         tb.hover_tip_visible = true;
+                        tb.hover_tip_instant = false;
+                        tb.last_tip_active_at = Some(Instant::now());
                         cx.notify();
                     }
                 });
@@ -225,9 +253,11 @@ impl OverlayToolbarView {
 impl Render for OverlayToolbarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(snap) = self.snapshot.clone() else {
+            self.subbar_was_open = false;
             return div().into_any_element();
         };
         if snap.mode == OverlayMode::Record {
+            self.subbar_was_open = false;
             return render_recording_setup_bar(
                 snap.selection,
                 snap.display_size,
@@ -239,6 +269,28 @@ impl Render for OverlayToolbarView {
             )
             .into_any_element();
         }
+        let subbar_tool = if snap.active_tool == AnnotationTool::Select {
+            snap.selected_shape_tool.unwrap_or(AnnotationTool::Select)
+        } else {
+            snap.active_tool
+        };
+        let has_subbar = !snap.ocr_active
+            && matches!(
+                subbar_tool,
+                AnnotationTool::Rectangle
+                    | AnnotationTool::Ellipse
+                    | AnnotationTool::Line
+                    | AnnotationTool::Arrow
+                    | AnnotationTool::Pen
+                    | AnnotationTool::Highlighter
+                    | AnnotationTool::Mosaic
+                    | AnnotationTool::Spotlight
+                    | AnnotationTool::Numbered
+                    | AnnotationTool::Text
+            );
+        let skip_subbar_anim = snap.tool_switch_keyboard || self.subbar_was_open;
+        self.subbar_was_open = has_subbar;
+
         let active_tooltip_id = self.hover_tip_visible.then_some(self.hovered_btn).flatten();
         render_inline_toolbar(
             snap.selection,
@@ -253,6 +305,8 @@ impl Render for OverlayToolbarView {
             snap.ocr_has_results,
             snap.ocr_selected_count,
             active_tooltip_id,
+            self.hover_tip_instant,
+            skip_subbar_anim,
             &snap.toolbar_config,
             snap.lang,
             snap.theme,

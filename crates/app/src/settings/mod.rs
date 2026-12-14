@@ -2,7 +2,7 @@
 //! (centered icon toolbar tabs + right-aligned two-column form grid + minimal footer).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use captr_core::settings::{
@@ -10,8 +10,8 @@ use captr_core::settings::{
     SaveLocation, ThemePreference, ToolbarToolId,
 };
 use captr_platform::{
-    PermissionStatus, PlatformServices, ReleaseUpdateInfo, check_for_update,
-    open_file_in_default_app,
+    PermissionStatus, PlatformServices, ReleaseUpdateInfo, UpdateProgress, check_for_update,
+    download_update, install_update, open_file_in_default_app, relaunch_app,
 };
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::kbd::Kbd;
@@ -24,13 +24,13 @@ use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, BoxShadow, ClickEvent, Context, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
-    Render, StatefulInteractiveElement, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowOptions, div, point, px, rems, rgba, size, svg,
+    Render, StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowOptions, div, point, px, rems, rgba, size, svg,
 };
 
 use crate::i18n::{
     Strings, fmt_hotkey_conflict, fmt_hotkey_failed, fmt_hotkey_updated, fmt_record_hotkey_updated,
-    fmt_save_updated, resolve_language, strings,
+    fmt_save_updated, fmt_update_available, resolve_language, strings,
 };
 
 /// Active top-toolbar tab in [`PreferencesView`].
@@ -65,6 +65,8 @@ pub struct SharedSettings {
     path: Option<PathBuf>,
     /// Monotonic revision of the latest requested write (latest-wins).
     revision: Arc<AtomicU64>,
+    /// Coalesces rapid bursts of setting mutations onto a single background writer.
+    writer_active: Arc<AtomicBool>,
     /// Serializes background writers so the file is never written concurrently.
     write_lock: Arc<Mutex<()>>,
 }
@@ -83,6 +85,7 @@ impl SharedSettings {
             inner: Arc::new(RwLock::new(settings)),
             path: None,
             revision: Arc::default(),
+            writer_active: Arc::default(),
             write_lock: Arc::default(),
         }
     }
@@ -101,6 +104,7 @@ impl SharedSettings {
             inner: Arc::new(RwLock::new(loaded)),
             path,
             revision: Arc::default(),
+            writer_active: Arc::default(),
             write_lock: Arc::default(),
         }
     }
@@ -126,23 +130,46 @@ impl SharedSettings {
             }
             Err(_) => return self.get(),
         };
-        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(path) = &self.path {
-            let contents = updated.to_config_string();
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        if let Some(path) = &self.path
+            && self
+                .writer_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let inner = Arc::clone(&self.inner);
             let latest = Arc::clone(&self.revision);
+            let active = Arc::clone(&self.writer_active);
             let lock = Arc::clone(&self.write_lock);
             let path = path.clone();
-            // Persist off the UI thread; superseded writes are skipped and the
-            // file is replaced atomically via a temp file + rename.
+            // Coalesced background writer: drains all concurrent setting mutations
+            // on a single worker thread and writes atomically via temp file + rename.
             std::thread::spawn(move || {
                 let _guard = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if latest.load(Ordering::SeqCst) != rev {
-                    return;
-                }
-                if let Err(err) = write_atomic(&path, &contents) {
-                    tracing::warn!(error = %err, path = %path.display(), "failed to persist Captr settings");
+                loop {
+                    let target_rev = latest.load(Ordering::SeqCst);
+                    let contents = inner
+                        .read()
+                        .map(|g| g.to_config_string())
+                        .unwrap_or_default();
+                    if !contents.is_empty()
+                        && let Err(err) = write_atomic(&path, &contents)
+                    {
+                        tracing::warn!(error = %err, path = %path.display(), "failed to persist Captr settings");
+                    }
+                    if latest.load(Ordering::SeqCst) == target_rev {
+                        active.store(false, Ordering::Release);
+                        // Guard against a mutation landing right before `active` cleared.
+                        if latest.load(Ordering::SeqCst) == target_rev
+                            || active
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             });
         }
@@ -432,6 +459,12 @@ enum UpdateCheckState {
     UpToDate,
     Available(ReleaseUpdateInfo),
     Failed(String),
+    /// Downloading and authenticating the signed update package.
+    Downloading(ReleaseUpdateInfo),
+    /// Handing the verified bundle to the install helper before quitting.
+    Installing(ReleaseUpdateInfo),
+    /// In-app install failed; the release page stays available as a fallback.
+    InstallFailed(ReleaseUpdateInfo, String),
 }
 
 /// Native macOS-style Preferences view (centered icon toolbar + two-column form + footer).
@@ -446,11 +479,14 @@ pub struct PreferencesView {
     hotkey_focus_handles: [FocusHandle; 2],
     status_note: Option<String>,
     update_state: UpdateCheckState,
+    update_cancel: Arc<AtomicBool>,
+    update_progress: Arc<Mutex<Option<UpdateProgress>>>,
     launch_at_login_enabled: bool,
     cached_settings: AppSettings,
     cached_settings_rev: u64,
     screen_recording_granted: bool,
     accessibility_granted: bool,
+    _appearance_sub: Subscription,
 }
 
 impl Drop for PreferencesView {
@@ -482,6 +518,14 @@ impl PreferencesView {
                 prefs.registry.clear();
             });
             true
+        });
+        let weak_appearance = cx.weak_entity();
+        let settings_for_appearance = settings.clone();
+        let appearance_sub = window.observe_window_appearance(move |win, cx| {
+            if settings_for_appearance.get().theme == ThemePreference::System {
+                apply_theme_preference(ThemePreference::System, Some(win), cx);
+                let _ = weak_appearance.update(cx, |_, cx| cx.notify());
+            }
         });
         let tab_focus_handles = [
             cx.focus_handle().tab_stop(true),
@@ -518,11 +562,14 @@ impl PreferencesView {
             hotkey_focus_handles,
             status_note: initial_note,
             update_state: UpdateCheckState::Idle,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_progress: Arc::new(Mutex::new(None)),
             launch_at_login_enabled,
             cached_settings,
             cached_settings_rev,
             screen_recording_granted,
             accessibility_granted,
+            _appearance_sub: appearance_sub,
         }
     }
 
@@ -593,6 +640,153 @@ impl PreferencesView {
             });
         })
         .detach();
+    }
+
+    /// Downloads, authenticates and installs `info`, then quits so the detached
+    /// helper can swap the bundle and relaunch. Any failure keeps the running
+    /// version untouched and exposes the release page as a manual fallback.
+    fn start_update_install(&mut self, info: ReleaseUpdateInfo, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateCheckState::Downloading(_) | UpdateCheckState::Installing(_)
+        ) {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Arc::clone(&cancel);
+        if let Ok(mut guard) = self.update_progress.lock() {
+            *guard = None;
+        }
+        self.update_state = UpdateCheckState::Downloading(info.clone());
+        cx.notify();
+
+        let progress = Arc::clone(&self.update_progress);
+        let progress_for_task = Arc::clone(&progress);
+        let tag = info.tag_name.clone();
+        let info_for_task = info.clone();
+
+        // Lightweight UI poller: repaints the progress readout while downloading.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        let active = matches!(view.update_state, UpdateCheckState::Downloading(_));
+                        if active {
+                            cx.notify();
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    download_update(
+                        "hengistchan/captr",
+                        &tag,
+                        &mut |p| {
+                            if let Ok(mut guard) = progress_for_task.lock() {
+                                *guard = Some(p);
+                            }
+                        },
+                        &cancel,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(staged) => {
+                    view.update_state = UpdateCheckState::Installing(info_for_task.clone());
+                    cx.notify();
+                    match install_update(&staged) {
+                        Ok(()) => cx.quit(),
+                        Err(err) => {
+                            view.update_state =
+                                UpdateCheckState::InstallFailed(info_for_task, err.to_string());
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    view.update_state =
+                        UpdateCheckState::InstallFailed(info_for_task, err.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_update_install(&mut self, cx: &mut Context<Self>) {
+        self.update_cancel.store(true, Ordering::Relaxed);
+        if let UpdateCheckState::Downloading(info) = &self.update_state {
+            self.update_state = UpdateCheckState::Available(info.clone());
+        }
+        cx.notify();
+    }
+
+    fn reset_permission_records(&mut self, cx: &mut Context<Self>) {
+        let lang = resolve_language(self.settings.get().language);
+        let t = strings(lang);
+        match self.services.permissions.reset_permission_records() {
+            Ok(()) => self.status_note = Some(t.perm_reset_done.to_string()),
+            Err(err) => self.status_note = Some(format!("{}: {err}", t.perm_reset_failed)),
+        }
+        self.refresh_permission_statuses();
+        cx.notify();
+    }
+
+    fn restart_app(&mut self, cx: &mut Context<Self>) {
+        match relaunch_app() {
+            Ok(()) => cx.quit(),
+            Err(_) => {
+                let lang = resolve_language(self.settings.get().language);
+                self.status_note = Some(strings(lang).restart_unavailable.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Moves keyboard focus and selection across the top Preferences tab bar
+    /// (`Left` / `Right` / `Home` / `End` composite navigation).
+    fn navigate_tab_by_key(
+        &mut self,
+        current_ix: usize,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const TABS: [PreferencesTab; 4] = [
+            PreferencesTab::General,
+            PreferencesTab::Toolbar,
+            PreferencesTab::Permissions,
+            PreferencesTab::Shortcuts,
+        ];
+        let next_ix = match key {
+            "left" => (current_ix + TABS.len() - 1) % TABS.len(),
+            "right" => (current_ix + 1) % TABS.len(),
+            "home" => 0,
+            "end" => TABS.len() - 1,
+            "enter" | "space" => current_ix,
+            _ => return false,
+        };
+        self.tab_focus_handles[next_ix].focus(window, cx);
+        self.select_tab(TABS[next_ix], cx);
+        true
+    }
+    /// Returns the currently active [`PreferencesTab`].
+    #[must_use]
+    pub const fn active_tab(&self) -> PreferencesTab {
+        self.active_tab
     }
 
     /// Switches the active toolbar tab.
@@ -1209,12 +1403,17 @@ impl PreferencesView {
         let theme = cx.theme();
         let mut row = div().flex().items_center().gap_2().flex_wrap();
         let checking = matches!(self.update_state, UpdateCheckState::Checking);
+        let busy = checking
+            || matches!(
+                self.update_state,
+                UpdateCheckState::Downloading(_) | UpdateCheckState::Installing(_)
+            );
         row = row.child(
             Button::new("check-updates-btn")
                 .small()
                 .outline()
                 .loading(checking)
-                .disabled(checking)
+                .disabled(busy)
                 .label(if checking {
                     t.updates_checking
                 } else {
@@ -1239,15 +1438,93 @@ impl PreferencesView {
                         )),
                 );
             }
+            UpdateCheckState::Downloading(info) | UpdateCheckState::Installing(info) => {
+                let installing = matches!(self.update_state, UpdateCheckState::Installing(_));
+                let snapshot = self.update_progress.lock().ok().and_then(|g| *g);
+                let label = if installing {
+                    t.updates_installing.to_string()
+                } else {
+                    match snapshot {
+                        Some(UpdateProgress {
+                            downloaded,
+                            total: Some(total),
+                        }) if total > 0 && downloaded < total => format!(
+                            "{} {} · {:.1} / {:.1} MB",
+                            t.updates_downloading,
+                            info.tag_name,
+                            downloaded as f64 / 1_048_576.0,
+                            total as f64 / 1_048_576.0
+                        ),
+                        Some(UpdateProgress { downloaded, total }) if total == Some(downloaded) => {
+                            t.updates_verifying.to_string()
+                        }
+                        _ => format!("{} {}", t.updates_downloading, info.tag_name),
+                    }
+                };
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .font_family("Menlo")
+                        .text_color(theme.info)
+                        .child(label),
+                );
+                if !installing {
+                    row = row.child(
+                        Button::new("cancel-update-btn")
+                            .small()
+                            .outline()
+                            .label(t.btn_cancel_update)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_update_install(cx);
+                            })),
+                    );
+                }
+            }
+            UpdateCheckState::InstallFailed(info, err) => {
+                let url = info.html_url.clone();
+                let retry_info = info.clone();
+                row = row
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(format!("{} ({err})", t.updates_failed_hint)),
+                    )
+                    .child(
+                        Button::new("retry-update-btn")
+                            .small()
+                            .outline()
+                            .label(t.btn_update_now)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_update_install(retry_info.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Link::new("open-release-url-link-failed")
+                            .href(url)
+                            .text_xs()
+                            .child(t.btn_open_release),
+                    );
+            }
             UpdateCheckState::Available(info) => {
                 let url = info.html_url.clone();
                 let copied_msg = t.updates_brew_copied;
+                let install_info = info.clone();
                 row = row
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.info)
                             .child(info.tag_name.clone()),
+                    )
+                    .child(
+                        Button::new("install-update-btn")
+                            .small()
+                            .primary()
+                            .label(t.btn_update_now)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_update_install(install_info.clone(), cx);
+                            })),
                     )
                     .child(
                         Button::new("copy-brew-upgrade-btn")
@@ -1415,6 +1692,50 @@ impl PreferencesView {
             ));
         }
 
+        let needs_help = !screen_ok || (current.ui_element_snap && !ax_ok);
+        if needs_help {
+            col = col.child(form_row(
+                "",
+                "",
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(t.perm_stale_hint),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("reset-permissions")
+                                    .small()
+                                    .outline()
+                                    .label(t.btn_reset_permissions)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_permission_records(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("restart-app")
+                                    .small()
+                                    .outline()
+                                    .label(t.btn_restart_app)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restart_app(cx);
+                                    })),
+                            ),
+                    ),
+                cx,
+            ));
+        }
+
         col
     }
 
@@ -1477,7 +1798,8 @@ impl PreferencesView {
                                     .xsmall()
                                     .ghost()
                                     .disabled(!can_up)
-                                    .label("↑")
+                                    .icon(Icon::empty().path("icons/chevron-up.svg"))
+                                    .tooltip(t.tip_move_up)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.move_toolbar_tool_up(tool, cx);
                                     })),
@@ -1487,7 +1809,8 @@ impl PreferencesView {
                                     .xsmall()
                                     .ghost()
                                     .disabled(!can_down)
-                                    .label("↓")
+                                    .icon(Icon::empty().path("icons/chevron-down.svg"))
+                                    .tooltip(t.tip_move_down)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.move_toolbar_tool_down(tool, cx);
                                     })),
@@ -1602,7 +1925,7 @@ impl PreferencesView {
                     .child(shortcut_item(t.sc_pin_opacity, &["⌘Scroll / [ ]"], cx))
                     .child(shortcut_item(t.sc_pin_reset, &["0"], cx))
                     .child(shortcut_item(t.sc_save, &["⌘", "S"], cx))
-                    .child(shortcut_item(t.sc_pin_menu, &["Right-click"], cx))
+                    .child(shortcut_item(t.sc_pin_menu, &[t.key_right_click], cx))
                     .child(shortcut_item(t.sc_exit, &["Esc"], cx)),
             )
     }
@@ -1658,9 +1981,9 @@ impl Render for PreferencesView {
                         cx.listener(|this, _, _, cx| {
                             this.select_tab(PreferencesTab::General, cx);
                         }),
-                        cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.select_tab(PreferencesTab::General, cx);
+                        cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if this.navigate_tab_by_key(0, event.keystroke.key.as_str(), window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         }),
@@ -1675,9 +1998,9 @@ impl Render for PreferencesView {
                         cx.listener(|this, _, _, cx| {
                             this.select_tab(PreferencesTab::Toolbar, cx);
                         }),
-                        cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.select_tab(PreferencesTab::Toolbar, cx);
+                        cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if this.navigate_tab_by_key(1, event.keystroke.key.as_str(), window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         }),
@@ -1692,9 +2015,9 @@ impl Render for PreferencesView {
                         cx.listener(|this, _, _, cx| {
                             this.select_tab(PreferencesTab::Permissions, cx);
                         }),
-                        cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.select_tab(PreferencesTab::Permissions, cx);
+                        cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if this.navigate_tab_by_key(2, event.keystroke.key.as_str(), window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         }),
@@ -1709,9 +2032,9 @@ impl Render for PreferencesView {
                         cx.listener(|this, _, _, cx| {
                             this.select_tab(PreferencesTab::Shortcuts, cx);
                         }),
-                        cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.select_tab(PreferencesTab::Shortcuts, cx);
+                        cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if this.navigate_tab_by_key(3, event.keystroke.key.as_str(), window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         }),
@@ -1747,7 +2070,46 @@ impl Render for PreferencesView {
                     .child(tab_content),
             );
 
-        // Minimal macOS-native footer status bar: optional left note + bottom-right version & status.
+        // Minimal macOS-native footer status bar: optional left note + bottom-right version & truth-reflective update status.
+        let mut version_status = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(format!("v{}", env!("CARGO_PKG_VERSION")));
+        match &self.update_state {
+            UpdateCheckState::Idle
+            | UpdateCheckState::Failed(_)
+            | UpdateCheckState::InstallFailed(..) => {}
+            UpdateCheckState::Downloading(_) => {
+                version_status = version_status.child("·").child(t.updates_downloading);
+            }
+            UpdateCheckState::Installing(_) => {
+                version_status = version_status.child("·").child(t.updates_installing);
+            }
+            UpdateCheckState::Checking => {
+                version_status = version_status.child("·").child(t.updates_checking);
+            }
+            UpdateCheckState::UpToDate => {
+                version_status = version_status
+                    .child(
+                        svg()
+                            .path("icons/circle-check.svg")
+                            .size_3()
+                            .text_color(theme.success),
+                    )
+                    .child(t.status_up_to_date);
+            }
+            UpdateCheckState::Available(info) => {
+                version_status = version_status.child(
+                    div()
+                        .text_color(theme.info)
+                        .child(fmt_update_available(lang, &info.tag_name)),
+                );
+            }
+        }
+
         let footer = div()
             .flex_shrink_0()
             .w_full()
@@ -1764,22 +2126,7 @@ impl Render for PreferencesView {
                     .text_color(theme.muted_foreground)
                     .child(self.status_note.clone().unwrap_or_default()),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .child(
-                        svg()
-                            .path("icons/circle-check.svg")
-                            .size_3()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(t.status_up_to_date),
-            );
+            .child(version_status);
 
         div()
             .id("captr-preferences-root")
@@ -1856,6 +2203,7 @@ fn toolbar_tab(
     };
     let hover_bg = theme.accent;
     let active_bg = theme.accent;
+    let press_bg = theme.secondary_active;
     let ring = theme.ring;
     div()
         .id(id)
@@ -1870,6 +2218,7 @@ fn toolbar_tab(
             gpui_kit::transparent_black()
         })
         .hover(move |s| if active { s } else { s.bg(hover_bg) })
+        .active(move |s| s.bg(press_bg))
         .focus_visible(move |s| {
             s.shadow(vec![BoxShadow {
                 color: ring,
@@ -1967,4 +2316,52 @@ fn shortcut_item(
                 .child(label),
         )
         .child(keycaps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesced_disk_persistence_writes_latest_revision_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "captr-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let path = dir.join("settings.conf");
+        let store = SharedSettings {
+            inner: Arc::new(RwLock::new(AppSettings::default())),
+            path: Some(path.clone()),
+            revision: Arc::default(),
+            writer_active: Arc::default(),
+            write_lock: Arc::default(),
+        };
+
+        for idx in 0..12 {
+            store.update(|s| {
+                s.ui_element_snap = idx % 2 == 0;
+                s.theme = if idx == 11 {
+                    ThemePreference::Light
+                } else {
+                    ThemePreference::Dark
+                };
+            });
+        }
+
+        for _ in 0..50 {
+            if !store.writer_active.load(Ordering::Acquire) && path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        let reloaded = AppSettings::from_config_string(&raw);
+        assert_eq!(reloaded.theme, ThemePreference::Light);
+        assert!(!reloaded.ui_element_snap);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

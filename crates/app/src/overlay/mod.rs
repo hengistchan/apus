@@ -338,6 +338,9 @@ pub struct CaptureOverlayView {
     pointer_seen: bool,
     hovered_selection_hit: SelectionHit,
     last_draft_cursor: Option<LogicalPoint>,
+    /// True when the most recent tool switch was initiated via single-key shortcut
+    /// (`V`/`A`/`R`/...), suppressing subbar entrance animation (`emil-design-eng`).
+    last_tool_switch_keyboard: bool,
     /// Isolated entity for the floating inline toolbar & delayed tooltips.
     toolbar_view: Entity<OverlayToolbarView>,
     /// Isolated entity for the floating status toast.
@@ -431,6 +434,7 @@ impl CaptureOverlayView {
             pointer_seen: false,
             hovered_selection_hit: SelectionHit::Outside,
             last_draft_cursor: None,
+            last_tool_switch_keyboard: false,
             toolbar_view,
             toast_view,
             mic_permission_pending: false,
@@ -550,6 +554,7 @@ impl CaptureOverlayView {
         self.pointer_seen = false;
         self.hovered_selection_hit = SelectionHit::Outside;
         self.last_draft_cursor = None;
+        self.last_tool_switch_keyboard = false;
         self.toolbar_view.update(cx, |tb, cx| tb.sync(None, cx));
         self.toast_view.update(cx, |t, cx| t.clear(cx));
         if notify {
@@ -648,10 +653,24 @@ impl CaptureOverlayView {
 
     /// Toggles an inline annotation tool on or off (returns to `Select` when clicked again).
     pub fn toggle_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
+        self.toggle_tool_inner(tool, false, cx);
+    }
+
+    fn toggle_tool_via_keyboard(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
+        self.toggle_tool_inner(tool, true, cx);
+    }
+
+    fn toggle_tool_inner(
+        &mut self,
+        tool: AnnotationTool,
+        via_keyboard: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_active_text_edit();
         self.selected_annotation = None;
         self.annotation_drag = None;
         self.hovered_annotation_hit = None;
+        self.last_tool_switch_keyboard = via_keyboard;
         if self.active_tool == tool {
             self.active_tool = AnnotationTool::Select;
         } else {
@@ -1317,6 +1336,7 @@ impl CaptureOverlayView {
         let services = self.services.clone();
         let text_rasterizer = Arc::clone(&self.services.text_rasterizer);
         let pin_registry = self.pin_registry.clone();
+        let settings = self.settings.clone();
         let lang = self.session_lang;
 
         self.close_session(cx);
@@ -1354,6 +1374,7 @@ impl CaptureOverlayView {
                     global_bounds,
                     services,
                     pin_registry,
+                    settings,
                     lang,
                     cx,
                 );
@@ -2087,6 +2108,7 @@ impl CaptureOverlayView {
             "v" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 if self.active_tool != AnnotationTool::Select || self.ocr_active {
                     self.active_tool = AnnotationTool::Select;
+                    self.last_tool_switch_keyboard = true;
                     self.ocr_active = false;
                     self.draft_origin = None;
                     self.draft_brush_points.clear();
@@ -2096,37 +2118,37 @@ impl CaptureOverlayView {
                 }
             }
             "a" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Arrow, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Arrow, cx);
             }
             "r" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Rectangle, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Rectangle, cx);
             }
             "e" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Ellipse, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Ellipse, cx);
             }
             "l" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Line, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Line, cx);
             }
             "d" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Pen, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Pen, cx);
             }
             "h" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Highlighter, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Highlighter, cx);
             }
             "m" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Mosaic, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Mosaic, cx);
             }
             "s" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Spotlight, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Spotlight, cx);
             }
             "g" if !cmd && self.session.phase() == CapturePhase::Selected => {
                 self.start_scroll_capture(cx);
             }
             "n" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Numbered, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Numbered, cx);
             }
             "t" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                self.toggle_tool(AnnotationTool::Text, cx);
+                self.toggle_tool_via_keyboard(AnnotationTool::Text, cx);
             }
             "o" if !cmd && self.session.phase() == CapturePhase::Selected => self.toggle_ocr(cx),
             "p" if !cmd && self.session.phase() == CapturePhase::Selected => {
@@ -2777,6 +2799,7 @@ impl Render for CaptureOverlayView {
                 toolbar_config: Arc::clone(&self.toolbar_config),
                 lang: self.session_lang,
                 theme: surface_theme,
+                tool_switch_keyboard: self.last_tool_switch_keyboard,
             })
         } else {
             None

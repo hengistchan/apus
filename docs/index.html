@@ -28,6 +28,8 @@
     })();
   </script>
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="modulepreload" href="./js/app.js" />
+  <link rel="modulepreload" href="./js/i18n.js" />
 </head>
 <body>
   <!-- Sticky Navigation -->
@@ -211,11 +213,11 @@ brew install --cask captr</pre>
                 <span data-i18n="features.recBadge">硬件加速录屏</span>
               </div>
               <h3 class="feature-title" data-i18n="features.recTitle">MP4 &amp; 高清 GIF 录屏，录完即裁</h3>
-              <p class="feature-desc" data-i18n="features.recDesc"></p>
+              <p class="feature-desc" data-i18n="features.recDesc">按下 ⌘⇧R 框选窗口或区域，在磨砂准备栏中直接选择参数开录。停止后弹出原生 AVPlayerLayer 60fps 预览窗，拖动时间轴手柄无损裁剪并一键保存或复制。</p>
               <ul class="feature-bullets">
-                <li data-i18n="features.recPoint1"></li>
-                <li data-i18n="features.recPoint2"></li>
-                <li data-i18n="features.recPoint3"></li>
+                <li data-i18n="features.recPoint1">MP4（H.264 / HEVC · 30/60fps）：ScreenCaptureKit 零拷贝硬件 Media Engine 编码。</li>
+                <li data-i18n="features.recPoint2">2-Pass Oklab / Wu 调色板高清小体积 GIF：支持后台预烘焙与 MP4/GIF 无缝切换。</li>
+                <li data-i18n="features.recPoint3">系统音频（自动排除自身回声）+ 麦克风 + 鼠标点击波纹与按键回显浮层。</li>
               </ul>
             </div>
             <div class="feature-visual">
@@ -254,7 +256,7 @@ brew install --cask captr</pre>
             <div class="feature-copy">
               <div class="feature-badge" data-i18n="features.snapBadge">多屏瞬时冻结</div>
               <h3 class="feature-title" data-i18n="features.snapTitle">120fps 智能吸附 &amp; 圆形像素放大镜</h3>
-              <p class="feature-desc" data-i18n="features.snapDesc"></p>
+              <p class="feature-desc" data-i18n="features.snapDesc">并行抓取每块显示器的物理像素画面，完美适配 1x / 2x 混合缩放。触发瞬间缓存窗口层级实现零延迟吸附，可选开启辅助功能实现控件级精准吸附；GPU 渲染抗锯齿圆形放大镜实时显示 #HEX 与坐标，按 C 一键复制色值。</p>
             </div>
             <div class="feature-visual">
               <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/smart-snap-loupe.png" data-lightbox-caption-i18n="features.snapTitle">
@@ -269,7 +271,7 @@ brew install --cask captr</pre>
             <div class="feature-copy">
               <div class="feature-badge" data-i18n="features.annoBadge">内联标注栏</div>
               <h3 class="feature-title" data-i18n="features.annoTitle">轻量毛玻璃胶囊条，绝不遮挡画面</h3>
-              <p class="feature-desc" data-i18n="features.annoDesc"></p>
+              <p class="feature-desc" data-i18n="features.annoDesc">选区下方直接浮现克制的毛玻璃工具栏，靠近屏幕边缘自动翻转，二级属性栏永远朝远离选区方向展开。内置箭头、矩形、椭圆、画笔、荧光笔、序号、中文输入法文字、聚光灯高亮，以及马赛克/高斯模糊 × 框选/涂抹四合一打码。</p>
             </div>
             <div class="feature-visual">
               <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/annotations-toolbar.png" data-lightbox-caption-i18n="features.annoTitle">
@@ -284,7 +286,7 @@ brew install --cask captr</pre>
             <div class="feature-copy">
               <div class="feature-badge" data-i18n="features.ocrBadge">离线原位 OCR</div>
               <h3 class="feature-title" data-i18n="features.ocrTitle">按 O 本地识字，直接划词复制</h3>
-              <p class="feature-desc" data-i18n="features.ocrDesc"></p>
+              <p class="feature-desc" data-i18n="features.ocrDesc">调用 macOS 原生 Apple Vision（VNRecognizeTextRequest），约 150 ms 完成中英文及代码识别。完全离线、不上传云端，在冻结选区或悬浮贴图上直接单击或拖框复制。</p>
             </div>
             <div class="feature-visual">
               <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/in-selection-ocr.png" data-lightbox-caption-i18n="features.ocrTitle">
@@ -299,12 +301,12 @@ brew install --cask captr</pre>
             <article class="bento-card">
               <div class="feature-badge" data-i18n="features.scrollBadge">双向滚动长截图</div>
               <h3 class="feature-title" data-i18n="features.scrollTitle">流式无缝拼接长网页与代码</h3>
-              <p class="feature-desc" data-i18n="features.scrollDesc"></p>
+              <p class="feature-desc" data-i18n="features.scrollDesc">基于 SCStream 后台采集与独立线程 ScrollStitcher（ZNCC + 动态遮罩 + 视口追踪），约 1.57 ms/帧自动完成向上与向下双向拼接，完成后直接保存、复制或贴图。</p>
             </article>
             <article class="bento-card">
               <div class="feature-badge" data-i18n="features.pinBadge">纯原生浮窗贴图</div>
               <h3 class="feature-title" data-i18n="features.pinTitle">按 P 钉在桌面，0.10 ms 丝滑缩放</h3>
-              <p class="feature-desc" data-i18n="features.pinDesc"></p>
+              <p class="feature-desc" data-i18n="features.pinDesc">采用纯原生 NSPanel + CALayer 无边框置顶浮窗，单张仅占 ~4–6 MB 内存。支持双指捏合与滚轮锚定光标 120fps 缩放、⌘+滚轮调透明度，以及贴图内直接按 O 识字。</p>
             </article>
           </div>
 
@@ -313,7 +315,7 @@ brew install --cask captr</pre>
             <div class="feature-copy">
               <div class="feature-badge" data-i18n="features.prefsBadge">macOS 原生偏好设置</div>
               <h3 class="feature-title" data-i18n="features.prefsTitle">双语自适应、登录自启与渐进式权限</h3>
-              <p class="feature-desc" data-i18n="features.prefsDesc"></p>
+              <p class="feature-desc" data-i18n="features.prefsDesc">自动跟随系统语言与深浅色主题，支持全局快捷键热切换、工具栏自定义、自定义保存目录、SMAppService 登录时启动、应用内检查更新与清晰的隐私权限状态引导。</p>
             </div>
             <div class="feature-visual">
               <div class="prefs-visual-grid">
@@ -365,7 +367,7 @@ brew install --cask captr</pre>
                   <span class="copy-label" data-i18n="hero.copyBtn">复制</span>
                 </button>
               </div>
-              <p class="code-card-note" data-i18n="install.brewInstallNote"></p>
+              <p class="code-card-note" data-i18n="install.brewInstallNote">Homebrew 7+ 首次添加第三方 Tap 需执行 brew trust，粘贴以下 3 行到终端即可：</p>
               <pre class="code-pre" id="install-brew-cmd">brew tap hengistchan/captr https://github.com/hengistchan/captr
 brew trust hengistchan/captr
 brew install --cask captr</pre>
@@ -472,11 +474,11 @@ cargo run -p captr-app</pre>
         <div class="install-callouts">
           <div class="callout-card">
             <h3 class="callout-title" data-i18n="install.permTitle">渐进式隐私权限，按需开启</h3>
-            <p class="callout-body" data-i18n="install.permBody"></p>
+            <p class="callout-body" data-i18n="install.permBody">首次截屏或录屏时仅请求「屏幕录制」权限；「辅助功能」（控件级智能吸附）与「麦克风」（录屏人声）默认关闭，仅在你主动开启对应功能时才弹窗授权，绝不越权打扰。</p>
           </div>
           <div class="callout-card">
             <h3 class="callout-title" data-i18n="install.updateTitle">应用内检查更新 ↔ 浏览器闭环</h3>
-            <p class="callout-body" data-i18n="install.updateBody"></p>
+            <p class="callout-body" data-i18n="install.updateBody">安装后可随时在 Captr 菜单栏点击「检查更新」（内置 macOS scutil --proxy 系统代理识别），自动检测 GitHub Releases 新版本，并通过浏览器下载 DMG 或终端执行 brew upgrade --cask captr 一键升级。</p>
           </div>
         </div>
       </div>
@@ -526,24 +528,24 @@ cargo run -p captr-app</pre>
         <div class="section-header">
           <div class="eyebrow" data-i18n="architecture.eyebrow">架构与开源共建</div>
           <h2 class="section-title" data-i18n="architecture.title">严格单向分层，为跨平台而生</h2>
-          <p class="section-subtitle" data-i18n="architecture.subtitle"></p>
+          <p class="section-subtitle" data-i18n="architecture.subtitle">采用清晰的 Rust Workspace 分层架构，所有系统能力收敛在统一 Trait 边界之后，核心逻辑 100% 脱离显示服务可单测。欢迎社区一起共建 Windows 与 Linux 后端。</p>
         </div>
 
         <div class="arch-layers">
           <div class="arch-card">
             <div class="arch-crate" data-i18n="architecture.layer1Name">captr-app</div>
             <div class="arch-role" data-i18n="architecture.layer1Role">GPUI 视图与编排层</div>
-            <p class="arch-desc" data-i18n="architecture.layer1Desc"></p>
+            <p class="arch-desc" data-i18n="architecture.layer1Desc">基于 gpui-kit 构建毛玻璃标注栏、选区交互、录屏预览与双语原生偏好设置。</p>
           </div>
           <div class="arch-card">
             <div class="arch-crate" data-i18n="architecture.layer2Name">captr-platform</div>
             <div class="arch-role" data-i18n="architecture.layer2Role">跨平台 OS Trait 与系统适配层</div>
-            <p class="arch-desc" data-i18n="architecture.layer2Desc"></p>
+            <p class="arch-desc" data-i18n="architecture.layer2Desc">所有系统调用收敛在 traits.rs；当前内置 macOS 15+ 实现（ScreenCaptureKit / SCRecordingOutput / objc2 / Vision），预留 Windows &amp; Linux 扩展位。</p>
           </div>
           <div class="arch-card">
             <div class="arch-crate" data-i18n="architecture.layer3Name">captr-core</div>
             <div class="arch-role" data-i18n="architecture.layer3Role">纯 Rust 领域层（零 OS/UI 依赖）</div>
-            <p class="arch-desc" data-i18n="architecture.layer3Desc"></p>
+            <p class="arch-desc" data-i18n="architecture.layer3Desc">坐标换算、智能吸附、矢量标注与打码算法、双向滚动拼接 ScrollStitcher、GIF 差分编码与 OCR/贴图状态机。</p>
           </div>
         </div>
 
@@ -564,8 +566,8 @@ cargo run -p captr-app</pre>
           <img class="brand-icon" src="./assets/icon-64.png" alt="Captr icon" width="24" height="24" />
           <span>Captr</span>
         </a>
-        <p class="footer-tagline" data-i18n="footer.tagline"></p>
-        <p class="footer-license" data-i18n="footer.license"></p>
+        <p class="footer-tagline" data-i18n="footer.tagline">开源、原生、GPU 加速的 macOS 15+ 截屏与录屏工具。</p>
+        <p class="footer-license" data-i18n="footer.license">采用 MIT OR Apache-2.0 双许可开源</p>
       </div>
       <div class="footer-links">
         <a href="https://github.com/hengistchan/captr" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksRepo">GitHub 仓库</a>

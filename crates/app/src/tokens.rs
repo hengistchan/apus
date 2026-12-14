@@ -112,16 +112,44 @@ impl SurfaceTheme {
         }
     }
 
-    /// Selects the dark or light palette directly from a boolean flag.
+    /// Selects the dark or light palette directly from a boolean flag, honoring
+    /// the system "Reduce transparency" / "Increase contrast" preference.
     #[must_use]
-    pub const fn from_is_dark(is_dark: bool) -> Self {
-        if is_dark { Self::dark() } else { Self::light() }
+    pub fn from_is_dark(is_dark: bool) -> Self {
+        let base = if is_dark { Self::dark() } else { Self::light() };
+        base.with_reduced_transparency(reduced_transparency_enabled())
     }
 
-    /// Resolves a [`ThemePreference`] against the current host OS appearance.
+    /// Returns a copy of this palette hardened for "Reduce transparency" /
+    /// "Increase contrast" (100% opaque backgrounds and higher-contrast borders).
+    #[must_use]
+    pub const fn with_reduced_transparency(mut self, reduce_transparency: bool) -> Self {
+        if !reduce_transparency {
+            return self;
+        }
+        if self.is_dark {
+            self.bg = 0x18181BFF;
+            self.bg_subtle = 0x222226FF;
+            self.hairline = 0xFFFFFF45;
+            self.hairline_active = 0xFFFFFF66;
+            self.divider = 0xFFFFFF33;
+            self.pin_border = 0xFFFFFF4D;
+        } else {
+            self.bg = 0xFFFFFFFF;
+            self.bg_subtle = 0xF4F4F5FF;
+            self.hairline = 0x0000003D;
+            self.hairline_active = 0x0000005C;
+            self.divider = 0x0000002E;
+            self.pin_border = 0x00000047;
+        }
+        self
+    }
+
+    /// Resolves a [`ThemePreference`] against the current host OS appearance
+    /// and accessibility transparency settings.
     #[must_use]
     pub fn resolve(pref: ThemePreference) -> Self {
-        match pref {
+        let base = match pref {
             ThemePreference::Dark => Self::dark(),
             ThemePreference::Light => Self::light(),
             ThemePreference::System => {
@@ -131,7 +159,8 @@ impl SurfaceTheme {
                     Self::light()
                 }
             }
-        }
+        };
+        base.with_reduced_transparency(reduced_transparency_enabled())
     }
 }
 
@@ -257,6 +286,13 @@ pub fn reduced_motion_enabled() -> bool {
     captr_platform::prefers_reduced_motion()
 }
 
+/// Returns `true` when the system "Reduce transparency" or "Increase contrast"
+/// accessibility preference is enabled.
+#[must_use]
+pub fn reduced_transparency_enabled() -> bool {
+    captr_platform::prefers_reduced_transparency()
+}
+
 /// Creates a oneshot fast-out GPUI [`Animation`] with the specified millisecond duration.
 #[must_use]
 pub fn fast_out_animation(duration_ms: u64) -> Animation {
@@ -267,4 +303,24 @@ pub fn fast_out_animation(duration_ms: u64) -> Animation {
         duration_ms
     };
     Animation::new(Duration::from_millis(duration_ms)).with_easing(fast_out_ease)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduced_transparency_enforces_opaque_backgrounds_and_stronger_borders() {
+        let dark_trans = SurfaceTheme::dark();
+        let dark_solid = dark_trans.with_reduced_transparency(true);
+        assert_eq!(dark_solid.bg & 0xFF, 0xFF);
+        assert_eq!(dark_solid.bg_subtle & 0xFF, 0xFF);
+        assert!((dark_solid.hairline & 0xFF) > (dark_trans.hairline & 0xFF));
+
+        let light_trans = SurfaceTheme::light();
+        let light_solid = light_trans.with_reduced_transparency(true);
+        assert_eq!(light_solid.bg & 0xFF, 0xFF);
+        assert_eq!(light_solid.bg_subtle & 0xFF, 0xFF);
+        assert!((light_solid.hairline & 0xFF) > (light_trans.hairline & 0xFF));
+    }
 }

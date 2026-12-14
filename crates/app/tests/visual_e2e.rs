@@ -40,10 +40,19 @@ use captr_app::settings::{
 struct MockClipboard {
     last_text: Mutex<Option<String>>,
     last_image: Mutex<Option<(PhysicalSize, Vec<u8>)>>,
+    fail_next_image: std::sync::atomic::AtomicBool,
 }
 
 impl ClipboardProvider for MockClipboard {
     fn write_image_rgba(&self, rgba: &[u8], size: PhysicalSize) -> Result<(), PlatformError> {
+        if self
+            .fail_next_image
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(PlatformError::Backend(
+                "simulated clipboard busy".to_string(),
+            ));
+        }
         *self.last_image.lock().unwrap() = Some((size, rgba.to_vec()));
         Ok(())
     }
@@ -373,6 +382,7 @@ fn main() {
         e2e_stage_c_spotlight_and_adaptive_theme();
         e2e_stage_d_performance_regressions();
         e2e_stage_e_screen_recording_flow();
+        e2e_recording_preview_and_scroll_hud_resilience();
         e2e_perf_memory_stability_multi_cycle();
     }
 }
@@ -772,6 +782,7 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
                     pin_size,
                     services.clone(),
                     pin_registry.clone(),
+                    settings.clone(),
                     ResolvedLanguage::En,
                     None,
                     window,
@@ -857,10 +868,23 @@ fn e2e_stage4_ocr_and_smart_pin_flows() {
     maybe_save_snapshot(&mut cx, prefs_win_dark, "09_preferences_dark.png");
 
     let prefs = prefs_entity.expect("prefs entity created");
-    cx.update_entity(&prefs, |view, cx| {
-        view.select_tab(PreferencesTab::Permissions, cx);
-    });
+    assert_eq!(
+        cx.read_entity(&prefs, |view, _| view.active_tab()),
+        PreferencesTab::General
+    );
+    // Verify Cmd+2 / Cmd+3 / Cmd+4 / Cmd+1 keyboard tab switching works cleanly.
+    cx.dispatch_keystroke(prefs_win_dark, Keystroke::parse("cmd-2").unwrap());
     cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&prefs, |view, _| view.active_tab()),
+        PreferencesTab::Toolbar
+    );
+    cx.dispatch_keystroke(prefs_win_dark, Keystroke::parse("cmd-3").unwrap());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&prefs, |view, _| view.active_tab()),
+        PreferencesTab::Permissions
+    );
     maybe_save_snapshot(&mut cx, prefs_win_dark, "10_preferences_permissions.png");
 }
 
@@ -1103,6 +1127,7 @@ fn e2e_stage_d_performance_regressions() {
                     LogicalSize::new(256.0, 192.0),
                     services.clone(),
                     PinWindowRegistry::default(),
+                    settings.clone(),
                     ResolvedLanguage::En,
                     None,
                     window,
@@ -1287,6 +1312,144 @@ fn e2e_stage_e_screen_recording_flow() {
 }
 
 #[cfg(target_os = "macos")]
+fn e2e_recording_preview_and_scroll_hud_resilience() {
+    use captr_app::recording::preview::RecordingPreviewView;
+    use captr_app::scroll::ScrollHudView;
+    use captr_core::coords::PhysicalRect;
+    use captr_core::image::RgbaImageData;
+    use captr_core::recording::RecordingFormat;
+
+    let platform = gpui_kit::platform::current_platform(false);
+    let mut cx = VisualTestAppContext::new(platform);
+    cx.update(gpui_kit::init);
+
+    // 1. RecordingPreviewView: keyboard scrubbing, `[`/`]` trim setting, and Escape cleanup.
+    let (services, clipboard) = mock_services();
+    let settings = SharedSettings::in_memory(AppSettings::default());
+    let temp_mp4 =
+        std::env::temp_dir().join(format!("captr-e2e-preview-{}.mp4", std::process::id()));
+    std::fs::write(&temp_mp4, vec![0_u8; 4096]).expect("write mock temp mp4");
+
+    let mut preview_entity = None;
+    let temp_for_view = temp_mp4.clone();
+    let services_for_preview = services.clone();
+    let settings_for_preview = settings.clone();
+    let preview_win: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(660.0), px(500.0)), |window, cx| {
+            apply_theme_preference(settings_for_preview.get().theme, Some(window), cx);
+            let view = cx.new(|cx| {
+                RecordingPreviewView::new(
+                    temp_for_view,
+                    RecordingFormat::Mp4,
+                    8,
+                    2.0,
+                    services_for_preview,
+                    settings_for_preview,
+                    ResolvedLanguage::En,
+                    window,
+                    cx,
+                )
+            });
+            preview_entity = Some(view.clone());
+            view
+        })
+        .expect("open offscreen RecordingPreviewView")
+        .into();
+    cx.run_until_parked();
+    let preview = preview_entity.expect("preview entity created");
+    assert_eq!(
+        cx.read_entity(&preview, |p, _| p.export_format()),
+        RecordingFormat::Mp4
+    );
+
+    // Step playhead forward 1,000ms (`Shift-Right`) and mark trim start (`[`),
+    // then step forward another 2,000ms and mark trim end (`]`).
+    cx.dispatch_keystroke(preview_win, Keystroke::parse("shift-right").unwrap());
+    cx.run_until_parked();
+    cx.dispatch_keystroke(preview_win, Keystroke::parse("[").unwrap());
+    cx.run_until_parked();
+    cx.dispatch_keystroke(preview_win, Keystroke::parse("shift-right").unwrap());
+    cx.dispatch_keystroke(preview_win, Keystroke::parse("shift-right").unwrap());
+    cx.run_until_parked();
+    cx.dispatch_keystroke(preview_win, Keystroke::parse("]").unwrap());
+    cx.run_until_parked();
+
+    let trim = cx.read_entity(&preview, |p, _| p.trim_range());
+    assert_eq!(trim.start_ms, 1_000);
+    assert_eq!(trim.end_ms, 3_000);
+    maybe_save_snapshot(&mut cx, preview_win, "15_recording_preview_trimmed.png");
+
+    // Pressing Escape discards the recording and removes the temp `.mp4`.
+    cx.dispatch_keystroke(preview_win, Keystroke::parse("escape").unwrap());
+    cx.run_until_parked();
+    drop(preview);
+    cx.run_until_parked();
+    let _ = std::fs::remove_file(&temp_mp4);
+
+    // 2. ScrollHudView: recoverable export error preserves the stitched image for retry.
+    let first_frame = RgbaImageData {
+        size: PhysicalSize::new(240, 180),
+        rgba: vec![180_u8; 240 * 180 * 4],
+    };
+    clipboard
+        .fail_next_image
+        .store(true, std::sync::atomic::Ordering::Release);
+    *clipboard.last_image.lock().unwrap() = None;
+
+    let mut hud_entity = None;
+    let hud_win: gpui_kit::AnyWindowHandle = cx
+        .open_offscreen_window(size(px(380.0), px(264.0)), |window, cx| {
+            let view = cx.new(|cx| {
+                ScrollHudView::new_with_sampling(
+                    first_frame,
+                    1,
+                    PhysicalRect::new(0, 0, 240, 180),
+                    2.0,
+                    LogicalPoint::new(100.0, 100.0),
+                    services,
+                    PinWindowRegistry::default(),
+                    settings,
+                    ResolvedLanguage::En,
+                    None,
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            hud_entity = Some(view.clone());
+            view
+        })
+        .expect("open offscreen ScrollHudView")
+        .into();
+    cx.run_until_parked();
+    let hud = hud_entity.expect("scroll hud entity");
+
+    // First Enter triggers simulated clipboard error -> HUD stays open, shows error, keeps stitcher!
+    cx.dispatch_keystroke(hud_win, Keystroke::parse("enter").unwrap());
+    cx.run_until_parked();
+    assert!(
+        cx.read_entity(&hud, |h, _| {
+            h.error_message()
+                .is_some_and(|m| m.contains("simulated clipboard busy"))
+        }),
+        "ScrollHudView should surface export error inline instead of silently dropping data"
+    );
+    assert!(clipboard.last_image.lock().unwrap().is_none());
+
+    // Second Enter retries and succeeds using the preserved stitched buffer!
+    cx.dispatch_keystroke(hud_win, Keystroke::parse("enter").unwrap());
+    cx.run_until_parked();
+    let (copied_sz, copied_rgba) = clipboard
+        .last_image
+        .lock()
+        .unwrap()
+        .take()
+        .expect("retry after failed scroll export should succeed");
+    assert_eq!(copied_sz, PhysicalSize::new(240, 180));
+    assert_eq!(copied_rgba.len(), 240 * 180 * 4);
+}
+
+#[cfg(target_os = "macos")]
 fn current_rss_kib() -> u64 {
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
@@ -1383,6 +1546,7 @@ fn e2e_perf_memory_stability_multi_cycle() {
                         LogicalSize::new(640.0, 400.0),
                         services.clone(),
                         pin_registry.clone(),
+                        settings.clone(),
                         ResolvedLanguage::En,
                         None,
                         window,

@@ -76,6 +76,10 @@ pub struct ScrollHudView {
     preview_size: PhysicalSize,
     /// Previous preview textures waiting for `window.drop_image`.
     retired_previews: Vec<Arc<RenderImage>>,
+    /// True while background Copy or Save is writing the stitched image.
+    exporting: bool,
+    /// Recoverable error shown inline if Copy or Save fails (without losing the stitcher).
+    error_message: Option<String>,
 }
 
 static ACTIVE_SCROLL_HUD: OnceLock<Mutex<Option<AnyWindowHandle>>> = OnceLock::new();
@@ -131,8 +135,9 @@ impl Render for ScrollGuideView {
 }
 
 impl ScrollHudView {
+    /// Constructs a new Scroll Capture HUD view (starts live background sampling when `start_sampling` is `true`).
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         first_frame: RgbaImageData,
         display_id: u32,
         phys_rect: PhysicalRect,
@@ -143,6 +148,40 @@ impl ScrollHudView {
         settings: SharedSettings,
         lang: ResolvedLanguage,
         guide_window: Option<AnyWindowHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_sampling(
+            first_frame,
+            display_id,
+            phys_rect,
+            scale_factor,
+            global_origin,
+            services,
+            pin_registry,
+            settings,
+            lang,
+            guide_window,
+            true,
+            window,
+            cx,
+        )
+    }
+
+    /// Constructs a new Scroll Capture HUD view with explicit control over background sampling (useful for deterministic UI integration tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_sampling(
+        first_frame: RgbaImageData,
+        display_id: u32,
+        phys_rect: PhysicalRect,
+        scale_factor: f64,
+        global_origin: LogicalPoint,
+        services: PlatformServices,
+        pin_registry: PinWindowRegistry,
+        settings: SharedSettings,
+        lang: ResolvedLanguage,
+        guide_window: Option<AnyWindowHandle>,
+        start_sampling: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -193,9 +232,19 @@ impl ScrollHudView {
             preview,
             preview_size,
             retired_previews: Vec::new(),
+            exporting: false,
+            error_message: None,
         };
-        view.start_sampling_loop(cx);
+        if start_sampling {
+            view.start_sampling_loop(cx);
+        }
         view
+    }
+
+    /// Returns any inline export failure message (for UI inspection & testing).
+    #[must_use]
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
     }
 
     fn start_sampling_loop(&self, cx: &mut Context<Self>) {
@@ -384,56 +433,135 @@ impl ScrollHudView {
     }
 
     fn copy_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        self.active.store(false, Ordering::SeqCst);
+        self.exporting = true;
+        self.error_message = None;
+        cx.notify();
+
         let stitcher = Arc::clone(&self.stitcher);
         let clipboard = Arc::clone(&self.services.clipboard);
-        self.close_guide_and_hud(window, cx);
-        cx.background_executor()
-            .spawn(async move {
-                let image = stitcher
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take())
-                    .map(ScrollStitcher::into_image);
-                if let Some(image) = image
-                    && let Err(err) = clipboard.write_image_rgba(&image.rgba, image.size)
-                {
-                    tracing::error!(error = %err, "failed to copy scroll capture to clipboard");
+        let win_handle = Window::window_handle(window);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(image) = stitcher
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .map(ScrollStitcher::into_image)
+                    else {
+                        return Ok(());
+                    };
+                    if let Err(err) = clipboard.write_image_rgba(&image.rgba, image.size) {
+                        // Restore the stitched image into `stitcher` so the user can retry or Save!
+                        if let Ok(mut guard) = stitcher.lock() {
+                            *guard = Some(ScrollStitcher::new(&image));
+                        }
+                        return Err(err.to_string());
+                    }
+                    Ok(())
+                })
+                .await;
+            match res {
+                Ok(()) => {
+                    let _ = win_handle.update(cx, |_, win, cx| {
+                        let _ = weak.update(cx, |hud, cx| {
+                            hud.exporting = false;
+                            hud.close_guide_and_hud(win, cx);
+                        });
+                    });
                 }
-            })
-            .detach();
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to copy scroll capture to clipboard");
+                    let _ = weak.update(cx, |hud, cx| {
+                        hud.exporting = false;
+                        hud.error_message =
+                            Some(format!("{}: {err}", strings(hud.lang).scroll_export_failed));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        self.active.store(false, Ordering::SeqCst);
+        self.exporting = true;
+        self.error_message = None;
+        cx.notify();
+
         let stitcher = Arc::clone(&self.stitcher);
         let path = default_save_path(&self.settings);
-        self.close_guide_and_hud(window, cx);
-        cx.background_executor()
-            .spawn(async move {
-                let image = stitcher
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take())
-                    .map(ScrollStitcher::into_image);
-                if let Some(image) = image
-                    && let Err(err) = save_rgba_as_png(&image.rgba, image.size, &path)
-                {
+        let win_handle = Window::window_handle(window);
+        cx.spawn(async move |weak, cx| {
+            let path_bg = path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(image) = stitcher
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .map(ScrollStitcher::into_image)
+                    else {
+                        return Ok(());
+                    };
+                    if let Err(err) = save_rgba_as_png(&image.rgba, image.size, &path_bg) {
+                        // Restore the stitched image into `stitcher` so the capture is never lost!
+                        if let Ok(mut guard) = stitcher.lock() {
+                            *guard = Some(ScrollStitcher::new(&image));
+                        }
+                        return Err(err.to_string());
+                    }
+                    Ok(())
+                })
+                .await;
+            match res {
+                Ok(()) => {
+                    let _ = win_handle.update(cx, |_, win, cx| {
+                        let _ = weak.update(cx, |hud, cx| {
+                            hud.exporting = false;
+                            hud.close_guide_and_hud(win, cx);
+                        });
+                    });
+                }
+                Err(err) => {
                     tracing::error!(
                         error = %err,
                         path = %path.display(),
                         "failed to save scroll capture PNG"
                     );
+                    let _ = weak.update(cx, |hud, cx| {
+                        hud.exporting = false;
+                        hud.error_message =
+                            Some(format!("{}: {err}", strings(hud.lang).scroll_export_failed));
+                        cx.notify();
+                    });
                 }
-            })
-            .detach();
+            }
+        })
+        .detach();
     }
 
     fn pin_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
         let stitcher = Arc::clone(&self.stitcher);
         let display_id = self.display_id;
         let scale = self.scale_factor.max(1.0);
         let global_origin = self.global_origin;
         let services = self.services.clone();
         let pin_registry = self.pin_registry.clone();
+        let settings = self.settings.clone();
         let lang = self.lang;
         self.close_guide_and_hud(window, cx);
 
@@ -473,6 +601,7 @@ impl ScrollHudView {
                 bounds,
                 services,
                 pin_registry,
+                settings,
                 lang,
                 cx,
             );
@@ -508,11 +637,20 @@ impl Render for ScrollHudView {
         let t = strings(self.lang);
         let theme = self.surface_theme;
         let sz = self.stitched_size;
-        let mut status = format!("{} × {} px · {}", sz.width, sz.height, self.frame_count);
-        if self.last_mismatch {
-            status.push_str(" · ");
-            status.push_str(t.scroll_too_fast);
-        }
+        let has_err = self.error_message.is_some();
+        let status = if let Some(err) = &self.error_message {
+            err.clone()
+        } else if self.exporting {
+            t.rec_saving.to_string()
+        } else {
+            let mut s = format!("{} × {} px · {}", sz.width, sz.height, self.frame_count);
+            if self.last_mismatch {
+                s.push_str(" · ");
+                s.push_str(t.scroll_too_fast);
+            }
+            s
+        };
+        let status_tooltip = self.error_message.clone();
         let preview = self.preview.clone();
         let fitted = fitted_logical_size(
             self.preview_size,
@@ -570,14 +708,26 @@ impl Render for ScrollHudView {
                                     .rounded_full()
                                     .bg(rgba(0xEF4444FF)),
                             )
-                            .child(
-                                div()
+                            .child({
+                                let mut label = div()
+                                    .id("scroll-status-label")
+                                    .font_family("Menlo")
                                     .text_xs()
-                                    .text_color(rgba(theme.ink_primary))
+                                    .text_color(if has_err {
+                                        rgba(0xF87171FF)
+                                    } else {
+                                        rgba(theme.ink_primary)
+                                    })
                                     .whitespace_nowrap()
                                     .overflow_hidden()
-                                    .child(status),
-                            ),
+                                    .child(status);
+                                if let Some(err_tip) = status_tooltip {
+                                    label = label.tooltip(move |window, cx| {
+                                        Tooltip::new(err_tip.clone()).build(window, cx)
+                                    });
+                                }
+                                label
+                            }),
                     )
                     .child(
                         div()

@@ -5,9 +5,14 @@
 
 use std::time::Duration;
 
-use gpui_kit::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgba};
+use gpui_kit::{
+    AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window,
+    div, px, rgba,
+};
 
-use crate::tokens::{SurfaceTheme, floating_capsule_shadow_for};
+use crate::tokens::{
+    SurfaceTheme, fast_out_animation, floating_capsule_shadow_for, motion, reduced_motion_enabled,
+};
 
 const TOAST_AUTO_DISMISS_MS: u64 = 1800;
 
@@ -85,6 +90,30 @@ impl Render for OverlayToastView {
             return div();
         };
         let theme = self.theme;
+        let reduced = reduced_motion_enabled();
+        let pill = div()
+            .id(("captr-overlay-toast", self.seq as usize))
+            .px(px(14.0))
+            .py(px(6.0))
+            .rounded(px(999.0))
+            .bg(rgba(theme.bg))
+            .border_1()
+            .border_color(rgba(theme.hairline))
+            .text_color(rgba(theme.ink_primary))
+            .text_sm()
+            .shadow(floating_capsule_shadow_for(theme.is_dark))
+            .child(message.clone())
+            .with_animation(
+                ("captr-toast-enter", self.seq as usize),
+                fast_out_animation(motion::SUBBAR_ENTER_MS),
+                move |el, delta| {
+                    if reduced {
+                        el
+                    } else {
+                        el.opacity(0.2 + 0.8 * delta)
+                    }
+                },
+            );
         div()
             .absolute()
             .top(px(18.0 + self.top_inset))
@@ -92,18 +121,6 @@ impl Render for OverlayToastView {
             .right_0()
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .px(px(14.0))
-                    .py(px(6.0))
-                    .rounded(px(999.0))
-                    .bg(rgba(theme.bg))
-                    .border_1()
-                    .border_color(rgba(theme.hairline))
-                    .text_color(rgba(theme.ink_primary))
-                    .text_sm()
-                    .shadow(floating_capsule_shadow_for(theme.is_dark))
-                    .child(message.clone()),
-            )
+            .child(pill)
     }
 }
