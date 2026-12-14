@@ -430,7 +430,6 @@ impl CaptureOverlayView {
 
     fn refresh_vector_shapes_cache(&mut self) {
         self.annotations
-            .stack
             .refresh_vector_shapes_cache(self.text_edit.editing_index());
     }
 
