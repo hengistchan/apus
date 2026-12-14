@@ -8,7 +8,7 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::{Context, InteractiveElement, IntoElement, ParentElement, Styled, div};
 
-use crate::i18n::Strings;
+use crate::i18n::{Strings, resolve_language, strings};
 
 use super::PreferencesView;
 use super::widgets::{caption_text, form_row, shortcut_item, status_dot_row};
