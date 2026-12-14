@@ -132,16 +132,19 @@ struct BlurPreviewBounds {
 
 /// Trims the convolution padding from a composited BGRA8 preview buffer so only
 /// the tight visible blur/mosaic region is uploaded and painted on screen.
+///
+/// Returns `None` if `visible_logical` has no non-empty pixel intersection with
+/// `image` (preventing fallback to painting the untrimmed convolution buffer).
 fn trim_bgra_to_visible_rect(
     image: captr_core::image::RgbaImageData,
     dirty_logical: LogicalRect,
     visible_logical: LogicalRect,
     effective_scale: f64,
-) -> (LogicalRect, captr_core::image::RgbaImageData) {
+) -> Option<(LogicalRect, captr_core::image::RgbaImageData)> {
     let w = image.size.width as i32;
     let h = image.size.height as i32;
     if w <= 0 || h <= 0 || !effective_scale.is_finite() || effective_scale <= 0.0 {
-        return (dirty_logical, image);
+        return None;
     }
 
     let tx1 =
@@ -153,8 +156,11 @@ fn trim_bgra_to_visible_rect(
     let ty2 = (((visible_logical.max_y() - dirty_logical.y) * effective_scale).ceil() as i32)
         .clamp(ty1, h);
 
-    if tx2 <= tx1 || ty2 <= ty1 || (tx1 == 0 && ty1 == 0 && tx2 == w && ty2 == h) {
-        return (dirty_logical, image);
+    if tx2 <= tx1 || ty2 <= ty1 {
+        return None;
+    }
+    if tx1 == 0 && ty1 == 0 && tx2 == w && ty2 == h {
+        return Some((dirty_logical, image));
     }
 
     let tw = (tx2 - tx1) as usize;
@@ -174,7 +180,7 @@ fn trim_bgra_to_visible_rect(
         }
     }
     if trimmed.len() != dst_row_bytes.saturating_mul(th) {
-        return (dirty_logical, image);
+        return None;
     }
 
     let trimmed_logical = LogicalRect::new(
@@ -183,13 +189,13 @@ fn trim_bgra_to_visible_rect(
         f64::from(tx2 - tx1) / effective_scale,
         f64::from(ty2 - ty1) / effective_scale,
     );
-    (
+    Some((
         trimmed_logical,
         captr_core::image::RgbaImageData {
             size: PhysicalSize::new(tw as u32, th as u32),
             rgba: trimmed,
         },
-    )
+    ))
 }
 
 impl CaptureOverlayView {
@@ -208,17 +214,28 @@ impl CaptureOverlayView {
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
         let mut grid_align_phys = 1_i32;
-        let brush_aa_pad = 1.0 / scale_factor.max(1.0);
+        // >= 1 buffer pixel even when interactive half-res downsampling is active.
+        let brush_aa_pad = 2.0 / scale_factor.max(1.0);
+        // Compositors clamp physical brush radius to >= 4.0 px; cover the half-res case too.
+        let min_half_res_radius_logical = 4.0 / (scale_factor * 0.5).max(0.5);
 
         for shape in shapes {
             if let Some(bb) = shape.bounding_box() {
-                let extra = if matches!(
-                    shape,
-                    AnnotationShape::MosaicBrush { .. } | AnnotationShape::BlurBrush { .. }
-                ) {
-                    brush_aa_pad
-                } else {
-                    0.0
+                let extra = match shape {
+                    AnnotationShape::BlurBrush { radius, .. } => {
+                        let min_r_extra =
+                            (min_half_res_radius_logical - (*radius).max(4.0)).max(0.0);
+                        brush_aa_pad + min_r_extra
+                    }
+                    AnnotationShape::MosaicBrush {
+                        block_size, radius, ..
+                    } => {
+                        let min_r_extra =
+                            (min_half_res_radius_logical - (*radius).max(4.0)).max(0.0);
+                        // CPU fallback snaps mosaic brush tiles to `block_size` grid multiples.
+                        (brush_aa_pad + min_r_extra).max(f64::from(*block_size))
+                    }
+                    _ => 0.0,
                 };
                 min_x = min_x.min(bb.x - extra);
                 min_y = min_y.min(bb.y - extra);
@@ -452,7 +469,7 @@ impl CaptureOverlayView {
                         dirty_rect,
                         visible_rect,
                         effective_scale,
-                    );
+                    )?;
                     let image = build_render_image_owned_bgra(trimmed.rgba, trimmed.size);
                     let image_ms = image_started.elapsed().as_secs_f64() * 1000.0;
                     let total = started.elapsed();
@@ -583,7 +600,10 @@ mod tests {
             rgba,
         };
 
-        let (trimmed_rect, trimmed_img) = trim_bgra_to_visible_rect(img, dirty, visible, 1.0);
+        let Some((trimmed_rect, trimmed_img)) = trim_bgra_to_visible_rect(img, dirty, visible, 1.0)
+        else {
+            panic!("expected trimmed preview image");
+        };
         assert_eq!(trimmed_rect, visible);
         assert_eq!(trimmed_img.size, PhysicalSize::new(20, 10));
         // Top-left pixel of trimmed buffer must come from (45, 45) of the dirty buffer.
@@ -591,5 +611,45 @@ mod tests {
         // Bottom-right pixel must come from (64, 54).
         let last = trimmed_img.rgba.len() - 4;
         assert_eq!(&trimmed_img.rgba[last..last + 4], &[64, 54, 200, 255]);
+    }
+
+    #[test]
+    fn mosaic_brush_visible_rect_covers_block_grid_and_half_res_aa() {
+        let sel_rect = LogicalRect::new(0.0, 0.0, 800.0, 600.0);
+        let sel_phys = PhysicalRect::new(0, 0, 800, 600);
+        let shapes = [AnnotationShape::MosaicBrush {
+            points: vec![LogicalPoint::new(200.0, 200.0)],
+            block_size: 14,
+            radius: 10.0,
+        }];
+
+        let Some(bounds) =
+            CaptureOverlayView::blur_preview_dirty_rect(sel_rect, sel_phys, 1.0, &shapes)
+        else {
+            panic!("expected valid mosaic brush bounds");
+        };
+        // `bounding_box()` covers [190..210]; MosaicBrush expands by at least block_size (14).
+        assert!((bounds.visible_logical.x - 176.0).abs() < 1e-6);
+        assert!((bounds.visible_logical.max_x() - 224.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trim_bgra_returns_none_on_empty_intersection_and_fast_paths_full_match() {
+        let dirty = LogicalRect::new(10.0, 20.0, 40.0, 30.0);
+        let make_img = || captr_core::image::RgbaImageData {
+            size: PhysicalSize::new(40, 30),
+            rgba: vec![255_u8; 40 * 30 * 4],
+        };
+
+        // Disjoint visible rect -> None (never falls back to untrimmed buffer).
+        let disjoint = LogicalRect::new(200.0, 200.0, 20.0, 20.0);
+        assert!(trim_bgra_to_visible_rect(make_img(), dirty, disjoint, 1.0).is_none());
+
+        // Exact full match -> zero-copy fast path preserves dirty rect and size.
+        let Some((rect, img)) = trim_bgra_to_visible_rect(make_img(), dirty, dirty, 1.0) else {
+            panic!("expected fast-path full image");
+        };
+        assert_eq!(rect, dirty);
+        assert_eq!(img.size, PhysicalSize::new(40, 30));
     }
 }
