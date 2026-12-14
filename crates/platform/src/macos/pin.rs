@@ -13,8 +13,8 @@
 //!   over the pinned image with hover highlights, click toggle, drag-marquee
 //!   multi-select, `⌘A` select-all, `⌘C` text copy, and live resize/zoom
 //!   reprojection.
-//! - Double-click left mouse to close; 3px threshold drag for smooth native
-//!   window movement (`performWindowDragWithEvent:`).
+//! - Double-click left mouse to close; 3px threshold custom screen-space
+//!   drag (`setFrameOrigin:`) bypassing `WindowManager` drag server.
 //! - Cursor-anchored scroll & trackpad pinch zoom (`25%..=400%`), `⌘+Scroll` /
 //!   `⌥+Scroll` / `[` / `]` opacity control, full keyboard shortcuts, and
 //!   bottom-left localized status toasts.
@@ -31,13 +31,11 @@ use captr_core::coords::{
     top_left_rect_to_appkit,
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
-use captr_core::pin::{PinState, rect_intersects};
+use captr_core::pin::{PinState, clamp_pin_origin_to_displays, rect_intersects};
 use captr_core::settings::{ResolvedLanguage, ThemePreference};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
-use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
-};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCursor, NSEvent,
     NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightMedium,
@@ -71,6 +69,7 @@ const PIN_BAR_BTN_GAP: f64 = 2.0;
 const PIN_TRIGGER_SIZE: f64 = 26.0;
 const PIN_CHROME_INSET: f64 = 6.0;
 const WINDOW_DRAG_THRESHOLD_PX: f64 = 3.0;
+const MIN_VISIBLE_DRAG_MARGIN_PT: f64 = 48.0;
 const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
 const ZOOM_SYNC_GRACE: Duration = Duration::from_millis(250);
 const ZOOM_LOG_SETTLE_MS: i64 = 260;
@@ -163,6 +162,14 @@ impl NativePinPanel {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActivePinDrag {
+    start_mouse_screen: NSPoint,
+    start_window_origin: NSPoint,
+    start_bounds_top_left: LogicalRect,
+    started_at: Instant,
+}
+
 struct NativePinViewIvars {
     pin_id: u64,
     state: RefCell<PinState>,
@@ -184,7 +191,8 @@ struct NativePinViewIvars {
     ocr_loading: Cell<bool>,
     ocr_seq: Cell<u64>,
     ocr_dragging: Cell<bool>,
-    drag_pending: RefCell<Option<(LogicalPoint, Retained<NSEvent>)>>,
+    drag_pending: RefCell<Option<LogicalPoint>>,
+    active_drag: RefCell<Option<ActivePinDrag>>,
     hovered: Cell<bool>,
     menu_open: Cell<bool>,
     hovered_chrome: Cell<Option<ChromeHit>>,
@@ -399,13 +407,18 @@ define_class!(
                 return;
             }
 
+            if self.is_dragging() {
+                self.finish_active_drag("interrupted");
+            }
+
             if event.clickCount() >= 2 {
                 *ivars.drag_pending.borrow_mut() = None;
+        *ivars.active_drag.borrow_mut() = None;
                 self.close_internal("double_click");
                 return;
             }
 
-            *ivars.drag_pending.borrow_mut() = Some((pos, event.retain()));
+            *ivars.drag_pending.borrow_mut() = Some(pos);
         }
 
         // SAFETY: Overrides `-[NSResponder mouseDragged:]`.
@@ -423,18 +436,19 @@ define_class!(
                 return;
             }
 
-            let pending_origin = ivars.drag_pending.borrow().as_ref().map(|(origin, _)| *origin);
-            if let Some(origin) = pending_origin {
+            if ivars.active_drag.borrow().is_none()
+                && let Some(origin) = *ivars.drag_pending.borrow()
+            {
                 let dist = ((pos.x - origin.x).powi(2) + (pos.y - origin.y).powi(2)).sqrt();
                 if dist >= WINDOW_DRAG_THRESHOLD_PX {
-                    let down_event = ivars.drag_pending.borrow_mut().take().map(|(_, ev)| ev);
-                    if let (Some(window), Some(down_event)) = (self.window(), down_event) {
-                        let pin_id = ivars.pin_id;
+                    *ivars.drag_pending.borrow_mut() = None;
+                    if let Some(window) = self.window() {
                         let start_bounds = current_window_top_left_bounds(&window);
                         let mouse_screen = NSEvent::mouseLocation();
+                        let win_frame = window.frame();
                         tracing::info!(
                             target: "captr::pin",
-                            pin_id,
+                            pin_id = ivars.pin_id,
                             frame_x = start_bounds.x,
                             frame_y = start_bounds.y,
                             frame_w = start_bounds.width,
@@ -443,28 +457,37 @@ define_class!(
                             mouse_y = mouse_screen.y,
                             "pin_drag_started"
                         );
-                        let drag_started = Instant::now();
-                        // AppKit requires the initiating `NSLeftMouseDown` event
-                        // (not `NSLeftMouseDragged`) for `performWindowDragWithEvent:`.
-                        window.performWindowDragWithEvent(&down_event);
-                        let duration_ms = drag_started.elapsed().as_secs_f64() * 1000.0;
-                        let end_bounds = current_window_top_left_bounds(&window);
-                        let frame_changed = (end_bounds.x - start_bounds.x).abs() > 0.5
-                            || (end_bounds.y - start_bounds.y).abs() > 0.5;
-                        tracing::info!(
-                            target: "captr::pin",
-                            pin_id,
-                            duration_ms,
-                            frame_changed,
-                            start_x = start_bounds.x,
-                            start_y = start_bounds.y,
-                            end_x = end_bounds.x,
-                            end_y = end_bounds.y,
-                            "pin_drag_ended"
-                        );
-                        self.sync_hover_from_mouse_location();
+                        *ivars.active_drag.borrow_mut() = Some(ActivePinDrag {
+                            start_mouse_screen: mouse_screen,
+                            start_window_origin: win_frame.origin,
+                            start_bounds_top_left: start_bounds,
+                            started_at: Instant::now(),
+                        });
                     }
                 }
+            }
+
+            if let Some(drag) = *ivars.active_drag.borrow()
+                && let Some(window) = self.window()
+            {
+                let cur_mouse = NSEvent::mouseLocation();
+                let dx = cur_mouse.x - drag.start_mouse_screen.x;
+                let dy = cur_mouse.y - drag.start_mouse_screen.y;
+                let candidate = LogicalPoint::new(
+                    drag.start_window_origin.x + dx,
+                    drag.start_window_origin.y + dy,
+                );
+                let win_size = window.frame().size;
+                let displays = appkit_display_frames();
+                let clamped = clamp_pin_origin_to_displays(
+                    candidate,
+                    LogicalSize::new(win_size.width, win_size.height),
+                    &displays,
+                    MIN_VISIBLE_DRAG_MARGIN_PT,
+                );
+                // Move origin directly without `invalidateShadow()` during drag
+                // to keep per-frame cost minimal; shadow is invalidated once on mouseUp.
+                window.setFrameOrigin(NSPoint::new(clamped.x, clamped.y));
             }
         }
 
@@ -473,6 +496,9 @@ define_class!(
         fn mouse_up(&self, event: &NSEvent) {
             let ivars = self.ivars();
             *ivars.drag_pending.borrow_mut() = None;
+            if self.is_dragging() {
+                self.finish_active_drag("mouse_up");
+            }
             if ivars.pressed_chrome.take().is_some() {
                 self.setNeedsDisplay(true);
             }
@@ -491,6 +517,9 @@ define_class!(
         // `SmartPinView::on_right_mouse_down`, toggling the inline micro-toolbar.
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
+            if self.is_dragging() {
+                return;
+            }
             let ivars = self.ivars();
             ivars.menu_open.set(!ivars.menu_open.get());
             let pos = self.local_point_from_event(event);
@@ -501,6 +530,9 @@ define_class!(
         // SAFETY: Overrides `-[NSResponder scrollWheel:]`.
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
+            if self.is_dragging() {
+                return;
+            }
             let raw_dy = event.scrollingDeltaY();
             if raw_dy.abs() < 1e-4 {
                 return;
@@ -527,6 +559,9 @@ define_class!(
         // SAFETY: Overrides `-[NSResponder magnifyWithEvent:]` for trackpad pinch.
         #[unsafe(method(magnifyWithEvent:))]
         fn magnify_with_event(&self, event: &NSEvent) {
+            if self.is_dragging() {
+                return;
+            }
             let delta = event.magnification();
             if delta.abs() < 1e-4 {
                 return;
@@ -538,6 +573,9 @@ define_class!(
         // SAFETY: Overrides `-[NSResponder keyDown:]`.
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            if self.is_dragging() {
+                return;
+            }
             let key_code = event.keyCode();
             let mods = event.modifierFlags();
             let cmd = mods.contains(NSEventModifierFlags::Command);
@@ -587,6 +625,39 @@ impl NativePinView {
         let this = mtm.alloc::<Self>().set_ivars(ivars);
         // SAFETY: Calls designated initializer `-[NSView initWithFrame:]` on main thread.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.ivars().active_drag.borrow().is_some()
+    }
+
+    fn finish_active_drag(&self, end_reason: &'static str) {
+        let ivars = self.ivars();
+        let Some(drag) = ivars.active_drag.borrow_mut().take() else {
+            return;
+        };
+        let duration_ms = drag.started_at.elapsed().as_secs_f64() * 1000.0;
+        let end_bounds = if let Some(window) = self.window() {
+            window.invalidateShadow();
+            current_window_top_left_bounds(&window)
+        } else {
+            drag.start_bounds_top_left
+        };
+        let frame_changed = (end_bounds.x - drag.start_bounds_top_left.x).abs() > 0.5
+            || (end_bounds.y - drag.start_bounds_top_left.y).abs() > 0.5;
+        tracing::info!(
+            target: "captr::pin",
+            pin_id = ivars.pin_id,
+            end_reason,
+            duration_ms,
+            frame_changed,
+            start_x = drag.start_bounds_top_left.x,
+            start_y = drag.start_bounds_top_left.y,
+            end_x = end_bounds.x,
+            end_y = end_bounds.y,
+            "pin_drag_ended"
+        );
+        self.sync_hover_from_mouse_location();
     }
 
     fn local_point_from_event(&self, event: &NSEvent) -> LogicalPoint {
@@ -735,6 +806,9 @@ impl NativePinView {
         mutate: impl FnOnce(&mut PinState) -> LogicalSize,
         anchor: Option<LogicalPoint>,
     ) {
+        if self.is_dragging() {
+            return;
+        }
         let Some(window) = self.window() else {
             return;
         };
@@ -795,6 +869,9 @@ impl NativePinView {
     }
 
     fn adjust_opacity(&self, delta: f64) {
+        if self.is_dragging() {
+            return;
+        }
         let ivars = self.ivars();
         let (opacity, pct) = {
             let mut state = ivars.state.borrow_mut();
@@ -855,6 +932,9 @@ impl NativePinView {
     }
 
     fn toggle_ocr(&self) {
+        if self.is_dragging() {
+            return;
+        }
         let ivars = self.ivars();
         if ivars.state.borrow().is_ocr_active() {
             ivars.state.borrow_mut().set_ocr_active(false);
@@ -1530,6 +1610,7 @@ pub fn spawn_native_pin_window(
             ocr_seq: Cell::new(0),
             ocr_dragging: Cell::new(false),
             drag_pending: RefCell::new(None),
+            active_drag: RefCell::new(None),
             hovered: Cell::new(false),
             menu_open: Cell::new(false),
             hovered_chrome: Cell::new(None),
@@ -1682,6 +1763,27 @@ fn macos_version_string() -> String {
             }
         })
         .clone()
+}
+
+/// Returns all active macOS display frames in raw AppKit screen coordinates
+/// (bottom-left origin relative to the primary display) for direct screen-space
+/// drag clamping without coordinate-flip drift.
+fn appkit_display_frames() -> Vec<LogicalRect> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+    let screens = NSScreen::screens(mtm);
+    let mut out = Vec::with_capacity(screens.count());
+    for screen in screens {
+        let f = screen.frame();
+        out.push(LogicalRect::new(
+            f.origin.x,
+            f.origin.y,
+            f.size.width,
+            f.size.height,
+        ));
+    }
+    out
 }
 
 /// Returns all active macOS display frames in global top-left logical
