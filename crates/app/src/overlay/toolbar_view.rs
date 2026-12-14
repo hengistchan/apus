@@ -258,16 +258,7 @@ impl Render for OverlayToolbarView {
         };
         if snap.mode == OverlayMode::Record {
             self.subbar_was_open = false;
-            return render_recording_setup_bar(
-                snap.selection,
-                snap.display_size,
-                snap.safe_area,
-                snap.recording_options,
-                snap.lang,
-                snap.theme,
-                cx,
-            )
-            .into_any_element();
+            return render_recording_setup_bar(&snap, cx).into_any_element();
         }
         let subbar_tool = if snap.active_tool == AnnotationTool::Select {
             snap.selected_shape_tool.unwrap_or(AnnotationTool::Select)
@@ -293,23 +284,10 @@ impl Render for OverlayToolbarView {
 
         let active_tooltip_id = self.hover_tip_visible.then_some(self.hovered_btn).flatten();
         render_inline_toolbar(
-            snap.selection,
-            snap.display_size,
-            snap.safe_area,
-            snap.active_tool,
-            snap.selected_shape_tool,
-            snap.style,
-            snap.can_undo,
-            snap.can_redo,
-            snap.ocr_active,
-            snap.ocr_has_results,
-            snap.ocr_selected_count,
+            &snap,
             active_tooltip_id,
             self.hover_tip_instant,
             skip_subbar_anim,
-            &snap.toolbar_config,
-            snap.lang,
-            snap.theme,
             cx,
         )
         .into_any_element()
