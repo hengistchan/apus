@@ -53,6 +53,11 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           VERSION="${TAG#v}"
+          CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "$CARGO_VERSION" != "$VERSION" ]; then
+            echo "::error::Release tag ${TAG} does not match Cargo.toml version ${CARGO_VERSION}."
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 

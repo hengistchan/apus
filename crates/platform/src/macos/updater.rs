@@ -5,9 +5,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use captr_core::update::{UpdateArch, update_package_urls};
+use captr_core::update::{SemVer, UpdateArch, is_newer_version, update_package_urls};
 
 use crate::error::PlatformError;
 use crate::update::{StagedUpdate, UPDATE_PUBLIC_KEY_HEX, UpdateProgress, verify_update_signature};
@@ -15,16 +15,24 @@ use crate::update::{StagedUpdate, UPDATE_PUBLIC_KEY_HEX, UpdateProgress, verify_
 /// Bundle identifier every published update must carry.
 pub const BUNDLE_ID: &str = "com.captr.app";
 
+/// Prefix for staging directories created under the system temp directory.
+const STAGING_DIR_PREFIX: &str = "captr-update-";
+
 /// Upper bound for a single package download.
 const DOWNLOAD_TIMEOUT_SECS: &str = "900";
 
 /// Swaps the app bundle once the running process has exited, restoring the
-/// previous bundle if the move fails, then relaunches. Arguments are passed
-/// positionally so paths are never interpolated into the script.
+/// previous bundle if the move fails, then relaunches. Aborts cleanly without
+/// touching the running app if the old process does not exit within 15s.
+/// Arguments are passed positionally so paths are never interpolated into the script.
 const INSTALL_SCRIPT: &str = r#"
-pid="$1"; new="$2"; target="$3"
+pid="$1"; new="$2"; target="$3"; work="$4"
 i=0
 while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do sleep 0.1; i=$((i+1)); done
+if kill -0 "$pid" 2>/dev/null; then
+  rm -rf "$work"
+  exit 1
+fi
 bak="$target.captr-old"
 rm -rf "$bak"
 if mv "$target" "$bak"; then
@@ -35,7 +43,7 @@ if mv "$target" "$bak"; then
   fi
 fi
 /usr/bin/open "$target"
-rm -rf "$(dirname "$new")"
+rm -rf "$work"
 "#;
 
 /// Relaunches the app after the current process exits.
@@ -61,6 +69,18 @@ pub fn current_app_bundle() -> Result<PathBuf, PlatformError> {
 
 fn backend(msg: impl Into<String>) -> PlatformError {
     PlatformError::Backend(msg.into())
+}
+
+fn staging_root(app_path: &Path) -> Option<&Path> {
+    let root = app_path.parent()?.parent()?;
+    let name = root.file_name()?.to_str()?;
+    name.starts_with(STAGING_DIR_PREFIX).then_some(root)
+}
+
+fn cleanup_staging_dir(app_path: &Path) {
+    if let Some(root) = staging_root(app_path) {
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 fn curl_command(proxy: Option<&str>) -> Command {
@@ -96,7 +116,7 @@ fn remote_content_length(url: &str, proxy: Option<&str>) -> Option<u64> {
 ///
 /// # Errors
 /// Fails on network errors, cancellation, a missing/invalid signature, or a
-/// bundle that does not pass `codesign --verify` and the identifier check.
+/// bundle that does not pass `codesign --verify`, version, and identifier checks.
 pub fn download_update(
     repo: &str,
     tag: &str,
@@ -107,8 +127,13 @@ pub fn download_update(
     let (zip_url, sig_url) = update_package_urls(repo, tag, UpdateArch::current())
         .ok_or_else(|| backend("invalid release repository or tag"))?;
 
-    let work_dir = std::env::temp_dir().join(format!("captr-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work_dir);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let work_dir = std::env::temp_dir().join(format!(
+        "{STAGING_DIR_PREFIX}{}-{nonce}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&work_dir)
         .map_err(|e| backend(format!("cannot create staging dir: {e}")))?;
     let result = stage_update(
@@ -213,7 +238,7 @@ fn stage_update(
         return Err(backend("cannot extract update package"));
     }
     let app_path = extract_dir.join("Captr.app");
-    verify_bundle(&app_path)?;
+    verify_bundle(&app_path, tag, env!("CARGO_PKG_VERSION"))?;
     let _ = std::fs::remove_file(&zip_path);
 
     Ok(StagedUpdate {
@@ -222,18 +247,45 @@ fn stage_update(
     })
 }
 
-fn verify_bundle(app: &Path) -> Result<(), PlatformError> {
+fn verify_bundle(
+    app: &Path,
+    expected_tag: &str,
+    current_version: &str,
+) -> Result<(), PlatformError> {
     if !app.is_dir() {
         return Err(backend("update package does not contain Captr.app"));
     }
+    let plist = app.join("Contents/Info.plist");
     let id = Command::new("/usr/libexec/PlistBuddy")
         .args(["-c", "Print :CFBundleIdentifier"])
-        .arg(app.join("Contents/Info.plist"))
+        .arg(&plist)
         .output()
         .map_err(|e| backend(format!("cannot read bundle identifier: {e}")))?;
     if String::from_utf8_lossy(&id.stdout).trim() != BUNDLE_ID {
         return Err(backend("update bundle identifier mismatch"));
     }
+
+    let ver_out = Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :CFBundleShortVersionString"])
+        .arg(&plist)
+        .output()
+        .map_err(|e| backend(format!("cannot read bundle version: {e}")))?;
+    let bundle_ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+    let expected_semver =
+        SemVer::parse(expected_tag).ok_or_else(|| backend("invalid expected update tag"))?;
+    let bundle_semver = SemVer::parse(&bundle_ver)
+        .ok_or_else(|| backend("update bundle has invalid CFBundleShortVersionString"))?;
+    if bundle_semver != expected_semver {
+        return Err(backend(format!(
+            "update bundle version mismatch (expected {expected_tag}, found {bundle_ver})"
+        )));
+    }
+    if !is_newer_version(current_version, &bundle_ver) {
+        return Err(backend(format!(
+            "update bundle version {bundle_ver} is not newer than current {current_version}"
+        )));
+    }
+
     let verify = Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict"])
         .arg(app)
@@ -274,16 +326,27 @@ fn spawn_detached(script: &str, args: &[&Path]) -> Result<(), PlatformError> {
 /// Hands the staged bundle to a detached helper that replaces the running app
 /// after this process exits and relaunches it. The caller must quit promptly.
 ///
+/// Cleans up the staging directory automatically if pre-flight checks fail.
+///
 /// # Errors
 /// Fails when the app is not in a bundle or its folder is not writable.
 pub fn install_update(staged: &StagedUpdate) -> Result<(), PlatformError> {
-    let target = current_app_bundle()?;
-    let parent = target
-        .parent()
-        .ok_or_else(|| backend("application bundle has no parent folder"))?;
-    ensure_writable(parent)?;
-    verify_bundle(&staged.app_path)?;
-    spawn_detached(INSTALL_SCRIPT, &[&staged.app_path, &target])
+    let result = (|| {
+        let target = current_app_bundle()?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| backend("application bundle has no parent folder"))?;
+        ensure_writable(parent)?;
+        verify_bundle(&staged.app_path, &staged.tag, env!("CARGO_PKG_VERSION"))?;
+        let work_dir = staging_root(&staged.app_path)
+            .or_else(|| staged.app_path.parent())
+            .ok_or_else(|| backend("staged update has no parent folder"))?;
+        spawn_detached(INSTALL_SCRIPT, &[&staged.app_path, &target, work_dir])
+    })();
+    if result.is_err() {
+        cleanup_staging_dir(&staged.app_path);
+    }
+    result
 }
 
 /// Relaunches the running app bundle once this process exits.
@@ -306,7 +369,12 @@ mod tests {
     }
 
     /// Builds an ad-hoc signed `Captr.app`, zips it and writes a detached signature.
-    fn make_package(dir: &Path, bundle_id: &str, key: &SigningKey) -> (String, String) {
+    fn make_package(
+        dir: &Path,
+        bundle_id: &str,
+        version: &str,
+        key: &SigningKey,
+    ) -> (String, String) {
         let app = dir.join("src/Captr.app/Contents");
         std::fs::create_dir_all(app.join("MacOS")).unwrap();
         std::fs::write(
@@ -314,6 +382,7 @@ mod tests {
             format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
                  <key>CFBundleIdentifier</key><string>{bundle_id}</string>\
+                 <key>CFBundleShortVersionString</key><string>{version}</string>\
                  <key>CFBundleExecutable</key><string>Captr</string>\
                  <key>CFBundlePackageType</key><string>APPL</string></dict></plist>"
             ),
@@ -351,18 +420,20 @@ mod tests {
         )
     }
 
-    fn run_stage(
+    fn run_stage_for_tag(
         dir: &Path,
+        tag: &str,
         public_key: &str,
         zip: &str,
         sig: &str,
     ) -> Result<StagedUpdate, PlatformError> {
         let work = dir.join("work");
+        let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).unwrap();
         stage_update(
             &work,
             public_key,
-            "v9.9.9",
+            tag,
             zip,
             sig,
             None,
@@ -378,22 +449,32 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let key = SigningKey::from_bytes(&[3_u8; 32]);
         let pk = hex(key.verifying_key().as_bytes());
-        let (zip, sig) = make_package(&dir, BUNDLE_ID, &key);
+        let (zip, sig) = make_package(&dir, BUNDLE_ID, "9.9.9", &key);
 
-        let staged = run_stage(&dir, &pk, &zip, &sig).expect("authentic package stages");
+        let staged =
+            run_stage_for_tag(&dir, "v9.9.9", &pk, &zip, &sig).expect("authentic package stages");
         assert!(staged.app_path.join("Contents/Info.plist").is_file());
 
         // Wrong key: signature must be rejected before extraction.
         let other = hex(SigningKey::from_bytes(&[4_u8; 32])
             .verifying_key()
             .as_bytes());
-        assert!(run_stage(&dir, &other, &zip, &sig).is_err());
+        assert!(run_stage_for_tag(&dir, "v9.9.9", &other, &zip, &sig).is_err());
+
+        // Mismatched tag vs Info.plist version is rejected even with a valid signature.
+        assert!(run_stage_for_tag(&dir, "v9.9.8", &pk, &zip, &sig).is_err());
+
+        // Downgrade/replay to an older signed version is rejected.
+        let dir_old = dir.join("downgrade");
+        std::fs::create_dir_all(&dir_old).unwrap();
+        let (zip_old, sig_old) = make_package(&dir_old, BUNDLE_ID, "0.0.1", &key);
+        assert!(run_stage_for_tag(&dir_old, "v0.0.1", &pk, &zip_old, &sig_old).is_err());
 
         // Foreign bundle identifier is rejected even with a valid signature.
         let dir2 = dir.join("foreign");
         std::fs::create_dir_all(&dir2).unwrap();
-        let (zip2, sig2) = make_package(&dir2, "com.evil.app", &key);
-        assert!(run_stage(&dir2, &pk, &zip2, &sig2).is_err());
+        let (zip2, sig2) = make_package(&dir2, "com.evil.app", "9.9.9", &key);
+        assert!(run_stage_for_tag(&dir2, "v9.9.9", &pk, &zip2, &sig2).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
