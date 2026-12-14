@@ -134,7 +134,7 @@ impl EntityInputHandler for CaptureOverlayView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let edit = self.active_text_edit.as_ref()?;
+        let edit = self.text_edit.active.as_ref()?;
         let range = edit.range_from_utf16(&range_utf16);
         actual_range.replace(edit.range_to_utf16(&range));
         Some(edit.text[range].to_string())
@@ -146,7 +146,7 @@ impl EntityInputHandler for CaptureOverlayView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let edit = self.active_text_edit.as_ref()?;
+        let edit = self.text_edit.active.as_ref()?;
         Some(UTF16Selection {
             range: edit.range_to_utf16(&edit.selected_range),
             reversed: false,
@@ -158,14 +158,14 @@ impl EntityInputHandler for CaptureOverlayView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        let edit = self.active_text_edit.as_ref()?;
+        let edit = self.text_edit.active.as_ref()?;
         edit.marked_range
             .as_ref()
             .map(|range| edit.range_to_utf16(range))
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(edit) = &mut self.active_text_edit {
+        if let Some(edit) = &mut self.text_edit.active {
             edit.marked_range = None;
             cx.notify();
         }
@@ -178,7 +178,7 @@ impl EntityInputHandler for CaptureOverlayView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(edit) = &mut self.active_text_edit else {
+        let Some(edit) = &mut self.text_edit.active else {
             return;
         };
         let range = range_utf16
@@ -203,7 +203,7 @@ impl EntityInputHandler for CaptureOverlayView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(edit) = &mut self.active_text_edit else {
+        let Some(edit) = &mut self.text_edit.active else {
             return;
         };
         let range = range_utf16
@@ -256,7 +256,7 @@ impl EntityInputHandler for CaptureOverlayView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let edit = self.active_text_edit.as_ref()?;
+        let edit = self.text_edit.active.as_ref()?;
         Some(edit.offset_to_utf16(edit.selected_range.end))
     }
 }

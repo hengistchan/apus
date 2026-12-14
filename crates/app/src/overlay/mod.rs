@@ -16,6 +16,7 @@
 pub mod canvas;
 mod recording_setup;
 pub mod registry;
+mod substate;
 mod text_edit;
 mod toast;
 mod toolbar;
@@ -26,14 +27,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::annotation::{
-    AnnotationHandle, AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool,
-    MosaicDrawMode, MosaicStyle, ShapeFillMode, composite_annotations,
-    compute_loupe_layout_with_insets, contrasting_ink, simplify_polyline,
+    AnnotationHandle, AnnotationShape, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
+    composite_annotations, compute_loupe_layout_with_insets, contrasting_ink, simplify_polyline,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{
-    DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize,
-    SafeAreaInsets,
+    DisplayInfo, LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize, SafeAreaInsets,
 };
 use captr_core::image::{
     PixelFormat, RgbaColor, crop_to_bgra, crop_to_rgba, extract_loupe_grid_with_format,
@@ -59,6 +58,10 @@ use self::canvas::{
     paint_spotlight_cutouts,
 };
 use self::registry::OverlayWindowRegistry;
+use self::substate::{
+    AnnotationDrag, AnnotationState, BlurPreviewState, OcrOverlayState, TextEditState,
+    TextureCache, UiProbeState,
+};
 use self::text_edit::ActiveTextEdit;
 use self::toast::OverlayToastView;
 use self::toolbar_view::{OverlayToolbarView, ToolbarSnapshot};
@@ -107,46 +110,7 @@ impl Drop for SlowScope {
     }
 }
 
-/// Counters and timers for diagnosing live Mosaic / Blur preview stalls.
-///
-/// Enable with `RUST_LOG=captr::blur=debug` (per-job lines + 1s summaries);
-/// slow jobs (>16 ms) always log at `warn` under the same target.
-struct BlurPreviewStats {
-    window_start: Instant,
-    last_request_at: Option<Instant>,
-    requested: u32,
-    throttled: u32,
-    spawned: u32,
-    applied: u32,
-    stale: u32,
-    /// Background preview jobs currently running or queued.
-    in_flight: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl Default for BlurPreviewStats {
-    fn default() -> Self {
-        Self {
-            window_start: Instant::now(),
-            last_request_at: None,
-            requested: 0,
-            throttled: 0,
-            spawned: 0,
-            applied: 0,
-            stale: 0,
-            in_flight: Arc::default(),
-        }
-    }
-}
 const ANNOTATION_HIT_TOLERANCE: f64 = 7.0;
-
-/// Active drag state when moving a selected annotation or one of its endpoints.
-#[derive(Debug, Clone, Copy)]
-struct AnnotationDrag {
-    index: usize,
-    handle: AnnotationHandle,
-    last_pos: LogicalPoint,
-    snapshot_taken: bool,
-}
 
 /// Active capture overlay mode: static screenshot or screen recording selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -270,77 +234,29 @@ pub struct CaptureOverlayView {
     recording_options: RecordingOptions,
     display: DisplayInfo,
     frame_size: PhysicalSize,
-    /// Single full-display lossless BGRA8 pixel buffer shared between Metal
-    /// rendering, pixel sampling, loupe extraction, and selection export.
-    /// Set to `None` while the window is hidden in the reusable overlay pool.
-    render_image: Option<Arc<RenderImage>>,
-    /// Optional GPU-bounded backdrop (`<= 3840px` per edge) used only on 5K/6K
-    /// displays so GPUI's Metal Texture Atlas never overflows while `render_image`
-    /// keeps 100% lossless full-resolution BGRA8 pixels for export/loupe/OCR.
-    display_backdrop: Option<Arc<RenderImage>>,
+    textures: TextureCache,
     window_snapshot: Arc<WindowSnapshot>,
     services: PlatformServices,
     own_pid: i32,
     session: CaptureSessionState,
-    active_tool: AnnotationTool,
-    style: AnnotationStyle,
-    annotations: AnnotationStack,
-    /// Immutable snapshot of committed + draft vector shapes (`Arrow` /
-    /// `Rectangle`) rebuilt only when annotations change (zero per-frame clones).
-    /// Cached non-mosaic committed vector shapes (`Arc` pointer-shared with
-    /// `AnnotationStack`, zero deep clones when dragging a live draft stroke).
-    cached_vector_shapes: Arc<[Arc<AnnotationShape>]>,
-    draft_origin: Option<LogicalPoint>,
-    draft_brush_points: Vec<LogicalPoint>,
-    draft_shape: Option<AnnotationShape>,
-    selected_annotation: Option<usize>,
-    annotation_drag: Option<AnnotationDrag>,
-    hovered_annotation_hit: Option<(usize, AnnotationHandle)>,
-    active_text_edit: Option<ActiveTextEdit>,
+    annotations: AnnotationState,
+    text_edit: TextEditState,
     raw_handle: Option<RawWindowHandle>,
-    text_input_mode_active: bool,
-    blur_preview: Option<(LogicalRect, Arc<RenderImage>)>,
-    blur_preview_seq: u64,
-    last_blur_preview_at: Option<Instant>,
-    blur_preview_running: bool,
-    blur_preview_pending: bool,
-    blur_preview_pending_force: bool,
-    /// Diagnostics for live Mosaic / Blur preview (see `captr::blur` log target).
-    blur_stats: BlurPreviewStats,
-    /// Cached circular loupe texture keyed by `cursor_physical` so identical
-    /// pixel positions reuse the texture, and replaced textures are explicitly
-    /// evicted via `window.drop_image` (zero Metal Texture Atlas growth).
-    cached_loupe: Option<(PhysicalPoint, Arc<RenderImage>)>,
-    /// Replaced textures queued for explicit `window.drop_image` eviction on
-    /// the next paint/clear pass so Metal Texture Atlas memory stays bounded.
-    retired_images: Vec<Arc<RenderImage>>,
-    ocr_active: bool,
-    ocr_loading: bool,
-    ocr_seq: u64,
-    ocr_layer: Option<Arc<OcrLayerState>>,
+    blur: BlurPreviewState,
+    ocr: OcrOverlayState,
     focus_handle: FocusHandle,
     registry: OverlayWindowRegistry,
     pin_registry: PinWindowRegistry,
     settings: SharedSettings,
-    /// Per-session cached language & UI-element snap flag (avoids `RwLock`
-    /// acquisition and `AppSettings` cloning on 120Hz mouse moves / renders).
+    /// Per-session cached language (avoids `RwLock` acquisition and
+    /// `AppSettings` cloning on 120Hz mouse moves / renders).
     session_lang: ResolvedLanguage,
     surface_theme: SurfaceTheme,
     toolbar_config: Arc<ToolbarConfig>,
     safe_area_top: f64,
-    ui_element_snap_enabled: bool,
-    last_ui_probe: Option<Instant>,
-    last_ui_probe_window_id: Option<u32>,
-    last_ui_probe_pos: Option<LogicalPoint>,
-    cached_ui_rect: Option<LogicalRect>,
-    ui_probe_in_flight: bool,
-    ui_probe_seq: u64,
+    ui_probe: UiProbeState,
     pointer_seen: bool,
     hovered_selection_hit: SelectionHit,
-    last_draft_cursor: Option<LogicalPoint>,
-    /// True when the most recent tool switch was initiated via single-key shortcut
-    /// (`V`/`A`/`R`/...), suppressing subbar entrance animation (`emil-design-eng`).
-    last_tool_switch_keyboard: bool,
     /// Isolated entity for the floating inline toolbar & delayed tooltips.
     toolbar_view: Entity<OverlayToolbarView>,
     /// Isolated entity for the floating status toast.
@@ -384,38 +300,16 @@ impl CaptureOverlayView {
             recording_options: RecordingOptions::default(),
             display,
             frame_size,
-            render_image: Some(render_image),
-            display_backdrop: None,
+            textures: TextureCache::new(render_image),
             window_snapshot,
             services,
             own_pid: std::process::id() as i32,
             session,
-            active_tool: AnnotationTool::Select,
-            style: cfg.annotation_style,
-            annotations: AnnotationStack::new(),
-            cached_vector_shapes: Arc::from([]),
-            draft_origin: None,
-            draft_brush_points: Vec::new(),
-            draft_shape: None,
-            selected_annotation: None,
-            annotation_drag: None,
-            hovered_annotation_hit: None,
-            active_text_edit: None,
+            annotations: AnnotationState::new(cfg.annotation_style),
+            text_edit: TextEditState::default(),
             raw_handle,
-            text_input_mode_active: false,
-            blur_preview: None,
-            blur_preview_seq: 0,
-            last_blur_preview_at: None,
-            blur_preview_running: false,
-            blur_preview_pending: false,
-            blur_preview_pending_force: false,
-            blur_stats: BlurPreviewStats::default(),
-            cached_loupe: None,
-            retired_images: Vec::new(),
-            ocr_active: false,
-            ocr_loading: false,
-            ocr_seq: 0,
-            ocr_layer: None,
+            blur: BlurPreviewState::default(),
+            ocr: OcrOverlayState::default(),
             focus_handle,
             registry,
             pin_registry,
@@ -424,17 +318,9 @@ impl CaptureOverlayView {
             surface_theme,
             toolbar_config: Arc::new(cfg.toolbar),
             safe_area_top,
-            ui_element_snap_enabled: cfg.ui_element_snap,
-            last_ui_probe: None,
-            last_ui_probe_window_id: None,
-            last_ui_probe_pos: None,
-            cached_ui_rect: None,
-            ui_probe_in_flight: false,
-            ui_probe_seq: 0,
+            ui_probe: UiProbeState::new(cfg.ui_element_snap),
             pointer_seen: false,
             hovered_selection_hit: SelectionHit::Outside,
-            last_draft_cursor: None,
-            last_tool_switch_keyboard: false,
             toolbar_view,
             toast_view,
             mic_permission_pending: false,
@@ -443,7 +329,7 @@ impl CaptureOverlayView {
 
     /// Assigns an off-thread pre-bounded GPU backdrop (`<= 3840px`) for 5K/6K displays.
     pub fn set_display_backdrop(&mut self, backdrop: Option<Arc<RenderImage>>) {
-        self.display_backdrop = backdrop;
+        self.textures.set_display_backdrop(backdrop);
     }
 
     /// Switches the overlay between [`OverlayMode::Screenshot`] and [`OverlayMode::Record`].
@@ -480,13 +366,13 @@ impl CaptureOverlayView {
         self.toolbar_config = Arc::new(cfg.toolbar.clone());
         self.display = display;
         self.frame_size = frame_size;
-        self.display_backdrop = display_backdrop;
-        self.render_image = Some(render_image);
+        self.textures.display_backdrop = display_backdrop;
+        self.textures.render_image = Some(render_image);
         self.window_snapshot = window_snapshot;
         self.session = CaptureSessionState::new(display);
-        self.style = cfg.annotation_style;
+        self.annotations.style = cfg.annotation_style;
         self.session_lang = resolve_language(cfg.language);
-        self.ui_element_snap_enabled = cfg.ui_element_snap;
+        self.ui_probe.enabled = cfg.ui_element_snap;
         self.safe_area_top = self
             .raw_handle
             .map_or(0.0, |h| self.services.overlay.window_safe_area_top(h));
@@ -509,52 +395,18 @@ impl CaptureOverlayView {
         notify: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(old) = self.render_image.take() {
-            let _ = window.drop_image(old);
-        }
-        if let Some(old_disp) = self.display_backdrop.take() {
-            let _ = window.drop_image(old_disp);
-        }
-        if let Some((_, old_blur)) = self.blur_preview.take() {
-            let _ = window.drop_image(old_blur);
-        }
-        if let Some((_, old_loupe)) = self.cached_loupe.take() {
-            let _ = window.drop_image(old_loupe);
-        }
-        self.flush_retired_images(window);
+        let old_blur = self.blur.reset();
+        self.textures.evict_all(old_blur, window);
 
         self.window_snapshot = Arc::default();
-        self.active_tool = AnnotationTool::Select;
-        self.annotations = AnnotationStack::new();
-        self.cached_vector_shapes = Arc::from([]);
-        self.draft_origin = None;
-        self.draft_brush_points.clear();
-        self.draft_shape = None;
-        self.selected_annotation = None;
-        self.annotation_drag = None;
-        self.hovered_annotation_hit = None;
-        self.active_text_edit = None;
+        self.annotations.reset_session();
+        self.text_edit.active = None;
         self.exit_text_input_mode(false);
-        self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
-        self.last_blur_preview_at = None;
-        self.blur_preview_running = false;
-        self.blur_preview_pending = false;
-        self.blur_preview_pending_force = false;
-        self.ocr_active = false;
-        self.ocr_loading = false;
+        self.ocr.reset();
         self.mic_permission_pending = false;
-        self.ocr_seq = self.ocr_seq.wrapping_add(1);
-        self.ocr_layer = None;
-        self.last_ui_probe = None;
-        self.last_ui_probe_window_id = None;
-        self.last_ui_probe_pos = None;
-        self.cached_ui_rect = None;
-        self.ui_probe_in_flight = false;
-        self.ui_probe_seq = self.ui_probe_seq.wrapping_add(1);
+        self.ui_probe.reset();
         self.pointer_seen = false;
         self.hovered_selection_hit = SelectionHit::Outside;
-        self.last_draft_cursor = None;
-        self.last_tool_switch_keyboard = false;
         self.toolbar_view.update(cx, |tb, cx| tb.sync(None, cx));
         self.toast_view.update(cx, |t, cx| t.clear(cx));
         if notify {
@@ -563,89 +415,77 @@ impl CaptureOverlayView {
     }
 
     fn flush_retired_images(&mut self, window: &mut Window) {
-        for image in self.retired_images.drain(..) {
-            let _ = window.drop_image(image);
-        }
+        self.textures.flush_retired(window);
     }
 
     fn retire_blur_preview(&mut self) {
-        self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
-        self.blur_preview_pending = false;
-        self.blur_preview_pending_force = false;
-        if let Some((_, old_img)) = self.blur_preview.take() {
-            self.retired_images.push(old_img);
+        if let Some(old_img) = self.blur.retire() {
+            self.textures.retire(old_img);
         }
     }
 
     fn frame_bgra_bytes(&self) -> Option<&[u8]> {
-        self.render_image.as_ref().and_then(|img| img.as_bytes(0))
+        self.textures.frame_bgra_bytes()
     }
 
     fn refresh_vector_shapes_cache(&mut self) {
-        let editing_index = self.active_text_edit.as_ref().and_then(|e| e.editing_index);
-        let shapes: Vec<Arc<AnnotationShape>> = self
-            .annotations
-            .items()
-            .iter()
-            .enumerate()
-            .filter(|(idx, s)| !Self::is_mosaic_or_blur(s) && editing_index != Some(*idx))
-            .map(|(_, s)| Arc::clone(s))
-            .collect();
-        self.cached_vector_shapes = Arc::from(shapes);
+        self.annotations
+            .stack
+            .refresh_vector_shapes_cache(self.text_edit.editing_index());
     }
 
     fn enter_text_input_mode(&mut self, cx: &mut Context<Self>) {
-        if !self.text_input_mode_active {
+        if !self.text_edit.input_mode_active {
             if let Some(raw) = self.raw_handle {
                 let _ = self.services.overlay.set_text_input_mode(raw, true);
             }
             let _ = self.services.overlay.set_capture_escape_enabled(false);
-            self.text_input_mode_active = true;
+            self.text_edit.input_mode_active = true;
         }
         cx.activate(true);
     }
 
     fn exit_text_input_mode(&mut self, restore_escape_hotkey: bool) {
-        if self.text_input_mode_active {
+        if self.text_edit.input_mode_active {
             if let Some(raw) = self.raw_handle {
                 let _ = self.services.overlay.set_text_input_mode(raw, false);
             }
             if restore_escape_hotkey {
                 let _ = self.services.overlay.set_capture_escape_enabled(true);
             }
-            self.text_input_mode_active = false;
+            self.text_edit.input_mode_active = false;
         }
     }
 
     fn commit_active_text_edit(&mut self) -> bool {
-        let Some(edit) = self.active_text_edit.take() else {
+        let Some(edit) = self.text_edit.active.take() else {
             return false;
         };
         self.exit_text_input_mode(true);
         if let Some(idx) = edit.editing_index {
             if edit.text.trim().is_empty() {
-                self.annotations.remove(idx);
+                self.annotations.stack.remove(idx);
             } else {
-                self.annotations.snapshot_for_edit();
-                if let Some(slot) = self.annotations.get_mut(idx) {
+                self.annotations.stack.snapshot_for_edit();
+                if let Some(slot) = self.annotations.stack.get_mut(idx) {
                     *slot = AnnotationShape::Text {
                         position: edit.position,
                         text: edit.text,
-                        color: self.style.color,
-                        font_size: self.style.font_size,
+                        color: self.annotations.style.color,
+                        font_size: self.annotations.style.font_size,
                     };
                 }
             }
-            self.ocr_layer = None;
+            self.ocr.layer = None;
             self.refresh_vector_shapes_cache();
         } else if !edit.text.trim().is_empty() {
-            self.annotations.push(AnnotationShape::Text {
+            self.annotations.stack.push(AnnotationShape::Text {
                 position: edit.position,
                 text: edit.text,
-                color: self.style.color,
-                font_size: self.style.font_size,
+                color: self.annotations.style.color,
+                font_size: self.annotations.style.font_size,
             });
-            self.ocr_layer = None;
+            self.ocr.layer = None;
             self.refresh_vector_shapes_cache();
         }
         true
@@ -667,25 +507,25 @@ impl CaptureOverlayView {
         cx: &mut Context<Self>,
     ) {
         self.commit_active_text_edit();
-        self.selected_annotation = None;
-        self.annotation_drag = None;
-        self.hovered_annotation_hit = None;
-        self.last_tool_switch_keyboard = via_keyboard;
-        if self.active_tool == tool {
-            self.active_tool = AnnotationTool::Select;
+        self.annotations.selected = None;
+        self.annotations.drag = None;
+        self.annotations.hovered_hit = None;
+        self.annotations.last_tool_switch_keyboard = via_keyboard;
+        if self.annotations.active_tool == tool {
+            self.annotations.active_tool = AnnotationTool::Select;
         } else {
-            self.active_tool = tool;
-            self.ocr_active = false;
+            self.annotations.active_tool = tool;
+            self.ocr.active = false;
         }
-        self.draft_origin = None;
-        self.draft_brush_points.clear();
-        self.draft_shape = None;
+        self.annotations.draft_origin = None;
+        self.annotations.draft_brush_points.clear();
+        self.annotations.draft_shape = None;
         self.refresh_vector_shapes_cache();
         cx.notify();
     }
 
     fn persist_annotation_style(&self) {
-        let style = self.style;
+        let style = self.annotations.style;
         let _ = self.settings.update(|cfg| {
             cfg.annotation_style = style;
         });
@@ -696,10 +536,10 @@ impl CaptureOverlayView {
     }
 
     pub(super) fn set_mosaic_style(&mut self, mosaic_style: MosaicStyle, cx: &mut Context<Self>) {
-        self.style.mosaic_style = mosaic_style;
-        self.draft_origin = None;
-        self.draft_brush_points.clear();
-        self.draft_shape = None;
+        self.annotations.style.mosaic_style = mosaic_style;
+        self.annotations.draft_origin = None;
+        self.annotations.draft_brush_points.clear();
+        self.annotations.draft_shape = None;
         self.persist_annotation_style();
         cx.notify();
     }
@@ -709,25 +549,25 @@ impl CaptureOverlayView {
         draw_mode: MosaicDrawMode,
         cx: &mut Context<Self>,
     ) {
-        self.style.mosaic_draw_mode = draw_mode;
-        self.draft_origin = None;
-        self.draft_brush_points.clear();
-        self.draft_shape = None;
+        self.annotations.style.mosaic_draw_mode = draw_mode;
+        self.annotations.draft_origin = None;
+        self.annotations.draft_brush_points.clear();
+        self.annotations.draft_shape = None;
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_mosaic_size_tier(&mut self, tier: usize, cx: &mut Context<Self>) {
-        match self.style.mosaic_draw_mode {
+        match self.annotations.style.mosaic_draw_mode {
             MosaicDrawMode::Area => {
-                self.style.mosaic_block_size = match tier {
+                self.annotations.style.mosaic_block_size = match tier {
                     0 => 10,
                     1 => 14,
                     _ => 20,
                 };
             }
             MosaicDrawMode::Brush => {
-                self.style.brush_radius = match tier {
+                self.annotations.style.brush_radius = match tier {
                     0 => 11.0,
                     1 => 16.0,
                     _ => 24.0,
@@ -808,16 +648,6 @@ impl CaptureOverlayView {
         Some((dirty_logical, dirty_phys))
     }
 
-    fn is_mosaic_or_blur(shape: &AnnotationShape) -> bool {
-        matches!(
-            shape,
-            AnnotationShape::Mosaic { .. }
-                | AnnotationShape::MosaicBrush { .. }
-                | AnnotationShape::BlurRect { .. }
-                | AnnotationShape::BlurBrush { .. }
-        )
-    }
-
     /// Rebuilds the lossless RGBA-composited selection preview for Pixelate /
     /// Gaussian Blur annotations off the main thread so live editing stays
     /// 120fps and matches exported PNGs pixel-for-pixel.
@@ -830,7 +660,7 @@ impl CaptureOverlayView {
             self.retire_blur_preview();
             return;
         };
-        let Some(source_image) = self.render_image.clone() else {
+        let Some(source_image) = self.textures.render_image.clone() else {
             self.retire_blur_preview();
             return;
         };
@@ -838,11 +668,11 @@ impl CaptureOverlayView {
         let mut shapes: Vec<AnnotationShape> = self
             .annotations
             .iter()
-            .filter(|s| Self::is_mosaic_or_blur(s))
+            .filter(|s| AnnotationState::is_mosaic_or_blur(s))
             .cloned()
             .collect();
-        if let Some(draft) = &self.draft_shape
-            && Self::is_mosaic_or_blur(draft)
+        if let Some(draft) = &self.annotations.draft_shape
+            && AnnotationState::is_mosaic_or_blur(draft)
         {
             shapes.push(draft.clone());
         }
@@ -858,7 +688,7 @@ impl CaptureOverlayView {
         let Some((dirty_rect, dirty_phys)) =
             Self::blur_preview_dirty_rect(sel_rect, phys_rect, scale_factor, &shapes)
         else {
-            self.blur_preview_running = false;
+            self.blur.running = false;
             self.retire_blur_preview();
             return;
         };
@@ -868,14 +698,14 @@ impl CaptureOverlayView {
             .blur_stats
             .last_request_at
             .map(|prev| now.duration_since(prev).as_secs_f64() * 1000.0);
-        self.blur_stats.last_request_at = Some(now);
-        self.blur_stats.requested += 1;
-        if self.blur_preview_running {
+        self.blur.stats.last_request_at = Some(now);
+        self.blur.stats.requested += 1;
+        if self.blur.running {
             // Coalesce while a job is in flight; `force` upgrades the pending
             // request so mouse-up always gets an up-to-date frame.
-            self.blur_preview_pending = true;
-            self.blur_preview_pending_force |= force;
-            self.blur_stats.throttled += 1;
+            self.blur.pending = true;
+            self.blur.pending_force |= force;
+            self.blur.stats.throttled += 1;
             return;
         }
         if !force
@@ -883,28 +713,28 @@ impl CaptureOverlayView {
                 .last_blur_preview_at
                 .is_some_and(|prev| now.duration_since(prev) < BLUR_PREVIEW_THROTTLE)
         {
-            self.blur_stats.throttled += 1;
+            self.blur.stats.throttled += 1;
             return;
         }
-        self.blur_preview_running = true;
-        self.blur_preview_pending = false;
-        self.blur_preview_pending_force = false;
-        self.last_blur_preview_at = Some(now);
-        self.blur_stats.spawned += 1;
+        self.blur.running = true;
+        self.blur.pending = false;
+        self.blur.pending_force = false;
+        self.blur.last_at = Some(now);
+        self.blur.stats.spawned += 1;
         let in_flight_now = self
             .blur_stats
             .in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        let in_flight = Arc::clone(&self.blur_stats.in_flight);
+        let in_flight = Arc::clone(&self.blur.stats.in_flight);
         let shape_count = shapes.len();
-        let draft_points = self.draft_brush_points.len();
+        let draft_points = self.annotations.draft_brush_points.len();
         let phys_w = dirty_phys.width;
         let phys_h = dirty_phys.height;
         if tracing::enabled!(target: "captr::blur", tracing::Level::DEBUG) {
             tracing::debug!(
                 target: "captr::blur",
-                seq = self.blur_preview_seq.wrapping_add(1),
+                seq = self.blur.seq.wrapping_add(1),
                 force,
                 shapes = shape_count,
                 draft_points,
@@ -914,8 +744,8 @@ impl CaptureOverlayView {
                 "blur preview job queued"
             );
         }
-        if now.duration_since(self.blur_stats.window_start) >= Duration::from_secs(1) {
-            let st = &self.blur_stats;
+        if now.duration_since(self.blur.stats.window_start) >= Duration::from_secs(1) {
+            let st = &self.blur.stats;
             tracing::debug!(
                 target: "captr::blur",
                 requested = st.requested,
@@ -926,14 +756,14 @@ impl CaptureOverlayView {
                 in_flight = in_flight_now,
                 "blur preview 1s summary"
             );
-            let in_flight_keep = Arc::clone(&self.blur_stats.in_flight);
-            self.blur_stats = BlurPreviewStats {
+            let in_flight_keep = Arc::clone(&self.blur.stats.in_flight);
+            self.blur.stats = BlurPreviewStats {
                 in_flight: in_flight_keep,
                 ..BlurPreviewStats::default()
             };
         }
-        self.blur_preview_seq = self.blur_preview_seq.wrapping_add(1);
-        let seq = self.blur_preview_seq;
+        self.blur.seq = self.blur.seq.wrapping_add(1);
+        let seq = self.blur.seq;
 
         let queued_at = Instant::now();
         cx.spawn(async move |this, cx| {
@@ -1007,14 +837,14 @@ impl CaptureOverlayView {
             in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 
             let _ = this.update(cx, |overlay, cx| {
-                overlay.blur_preview_running = false;
+                overlay.blur.running = false;
                 let apply_latency_ms = queued_at.elapsed().as_secs_f64() * 1000.0;
-                if overlay.blur_preview_seq != seq {
-                    overlay.blur_stats.stale += 1;
+                if overlay.blur.seq != seq {
+                    overlay.blur.stats.stale += 1;
                     tracing::debug!(
                         target: "captr::blur",
                         seq,
-                        latest_seq = overlay.blur_preview_seq,
+                        latest_seq = overlay.blur.seq,
                         apply_latency_ms,
                         "discarded stale blur preview"
                     );
@@ -1022,27 +852,27 @@ impl CaptureOverlayView {
                     // drop it directly rather than retaining it in `retired_images`.
                     drop(built);
                 } else {
-                    if let Some((_, old_img)) = overlay.blur_preview.take() {
-                        overlay.retired_images.push(old_img);
+                    if let Some((_, old_img)) = overlay.blur.preview.take() {
+                        overlay.textures.retired_images.push(old_img);
                     }
                     if let Some(next_img) = built {
-                        overlay.blur_preview = Some((dirty_rect, next_img));
+                        overlay.blur.preview = Some((dirty_rect, next_img));
                     }
-                    overlay.blur_stats.applied += 1;
+                    overlay.blur.stats.applied += 1;
                     tracing::debug!(
                         target: "captr::blur",
                         seq,
                         apply_latency_ms,
-                        retired_images = overlay.retired_images.len(),
+                        retired_images = overlay.textures.retired_images.len(),
                         "applied blur preview"
                     );
                     cx.notify();
                 }
 
-                if overlay.blur_preview_pending {
-                    let pending_force = overlay.blur_preview_pending_force;
-                    overlay.blur_preview_pending = false;
-                    overlay.blur_preview_pending_force = false;
+                if overlay.blur.pending {
+                    let pending_force = overlay.blur.pending_force;
+                    overlay.blur.pending = false;
+                    overlay.blur.pending_force = false;
                     overlay.rebuild_blur_preview(pending_force, cx);
                 }
             });
@@ -1055,24 +885,24 @@ impl CaptureOverlayView {
         f: impl FnOnce(&mut AnnotationShape) -> bool,
         cx: &mut Context<Self>,
     ) {
-        if self.active_tool != AnnotationTool::Select {
+        if self.annotations.active_tool != AnnotationTool::Select {
             return;
         }
-        let Some(idx) = self.selected_annotation else {
+        let Some(idx) = self.annotations.selected else {
             return;
         };
-        let Some(mut updated) = self.annotations.get(idx).cloned() else {
+        let Some(mut updated) = self.annotations.stack.get(idx).cloned() else {
             return;
         };
         if !f(&mut updated) {
             return;
         }
-        let is_mosaic = Self::is_mosaic_or_blur(&updated);
-        self.annotations.snapshot_for_edit();
-        if let Some(slot) = self.annotations.get_mut(idx) {
+        let is_mosaic = AnnotationState::is_mosaic_or_blur(&updated);
+        self.annotations.stack.snapshot_for_edit();
+        if let Some(slot) = self.annotations.stack.get_mut(idx) {
             *slot = updated;
         }
-        self.ocr_layer = None;
+        self.ocr.layer = None;
         self.refresh_vector_shapes_cache();
         if is_mosaic {
             self.rebuild_blur_preview(true, cx);
@@ -1080,45 +910,45 @@ impl CaptureOverlayView {
     }
 
     pub(super) fn set_color(&mut self, color: RgbaColor, cx: &mut Context<Self>) {
-        self.style.color = color;
+        self.annotations.style.color = color;
         self.mutate_selected_annotation(|s| s.set_color(color), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_stroke_width(&mut self, width: f64, cx: &mut Context<Self>) {
-        self.style.stroke_width = width;
+        self.annotations.style.stroke_width = width;
         self.mutate_selected_annotation(|s| s.set_stroke_width(width), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_highlighter_width(&mut self, width: f64, cx: &mut Context<Self>) {
-        self.style.highlighter_width = width;
+        self.annotations.style.highlighter_width = width;
         self.mutate_selected_annotation(|s| s.set_highlighter_width(width), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_font_size(&mut self, font_size: f64, cx: &mut Context<Self>) {
-        self.style.font_size = font_size;
+        self.annotations.style.font_size = font_size;
         self.mutate_selected_annotation(|s| s.set_font_size(font_size), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_fill_mode(&mut self, mode: ShapeFillMode, cx: &mut Context<Self>) {
-        self.style.fill_mode = mode;
+        self.annotations.style.fill_mode = mode;
         self.mutate_selected_annotation(|s| s.set_fill_mode(mode), cx);
         self.persist_annotation_style();
         cx.notify();
     }
 
     pub(super) fn set_spotlight_dim(&mut self, dim: f64, cx: &mut Context<Self>) {
-        self.style.spotlight_dim = dim.clamp(0.15, 0.85);
+        self.annotations.style.spotlight_dim = dim.clamp(0.15, 0.85);
         if self
             .annotations
-            .set_all_spotlight_dim(self.style.spotlight_dim)
+            .set_all_spotlight_dim(self.annotations.style.spotlight_dim)
         {
             self.refresh_vector_shapes_cache();
         }
@@ -1127,11 +957,11 @@ impl CaptureOverlayView {
     }
 
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
-        if self.annotations.undo() {
-            self.selected_annotation = None;
-            self.annotation_drag = None;
-            self.hovered_annotation_hit = None;
-            self.ocr_layer = None;
+        if self.annotations.stack.undo() {
+            self.annotations.selected = None;
+            self.annotations.drag = None;
+            self.annotations.hovered_hit = None;
+            self.ocr.layer = None;
             self.refresh_vector_shapes_cache();
             self.rebuild_blur_preview(true, cx);
             cx.notify();
@@ -1139,11 +969,11 @@ impl CaptureOverlayView {
     }
 
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
-        if self.annotations.redo() {
-            self.selected_annotation = None;
-            self.annotation_drag = None;
-            self.hovered_annotation_hit = None;
-            self.ocr_layer = None;
+        if self.annotations.stack.redo() {
+            self.annotations.selected = None;
+            self.annotations.drag = None;
+            self.annotations.hovered_hit = None;
+            self.ocr.layer = None;
             self.refresh_vector_shapes_cache();
             self.rebuild_blur_preview(true, cx);
             cx.notify();
@@ -1152,11 +982,11 @@ impl CaptureOverlayView {
 
     /// Toggles in-selection offline Apple Vision OCR text recognition.
     pub fn toggle_ocr(&mut self, cx: &mut Context<Self>) {
-        if self.ocr_active {
-            self.ocr_active = false;
-            self.ocr_loading = false;
-            self.ocr_seq = self.ocr_seq.wrapping_add(1);
-            if let Some(layer) = &mut self.ocr_layer {
+        if self.ocr.active {
+            self.ocr.active = false;
+            self.ocr.loading = false;
+            self.ocr.seq = self.ocr.seq.wrapping_add(1);
+            if let Some(layer) = &mut self.ocr.layer {
                 Arc::make_mut(layer).clear_selection();
             }
             self.clear_toast(cx);
@@ -1170,39 +1000,39 @@ impl CaptureOverlayView {
         let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
-        let Some(source_image) = self.render_image.clone() else {
+        let Some(source_image) = self.textures.render_image.clone() else {
             return;
         };
 
-        self.active_tool = AnnotationTool::Select;
-        self.selected_annotation = None;
-        self.annotation_drag = None;
-        self.hovered_annotation_hit = None;
-        self.draft_origin = None;
-        self.draft_shape = None;
+        self.annotations.active_tool = AnnotationTool::Select;
+        self.annotations.selected = None;
+        self.annotations.drag = None;
+        self.annotations.hovered_hit = None;
+        self.annotations.draft_origin = None;
+        self.annotations.draft_shape = None;
         self.refresh_vector_shapes_cache();
 
-        if let Some(layer) = &mut self.ocr_layer {
+        if let Some(layer) = &mut self.ocr.layer {
             let layer_mut = Arc::make_mut(layer);
             layer_mut.reproject(sel.rect());
             let count = layer_mut.len();
-            self.ocr_active = true;
+            self.ocr.active = true;
             self.show_toast(fmt_ocr_ready(self.session_lang, count), cx);
             return;
         }
 
-        if self.ocr_loading {
+        if self.ocr.loading {
             return;
         }
 
-        self.ocr_active = true;
-        self.ocr_loading = true;
-        self.ocr_seq = self.ocr_seq.wrapping_add(1);
-        let ocr_seq = self.ocr_seq;
+        self.ocr.active = true;
+        self.ocr.loading = true;
+        self.ocr.seq = self.ocr.seq.wrapping_add(1);
+        let ocr_seq = self.ocr.seq;
         self.show_persistent_toast(strings(self.session_lang).toast_recognizing, cx);
 
         let frame_size = self.frame_size;
-        let annotations = self.annotations.shared_items();
+        let annotations = self.annotations.stack.shared_items();
         let selection_rect = sel.rect();
         let selection_origin = LogicalPoint::new(selection_rect.x, selection_rect.y);
         let scale_factor = self.display.scale_factor;
@@ -1233,15 +1063,15 @@ impl CaptureOverlayView {
                 .await;
 
             let _ = this.update(cx, |overlay, cx| {
-                if overlay.ocr_seq != ocr_seq || !overlay.ocr_active {
+                if overlay.ocr.seq != ocr_seq || !overlay.ocr.active {
                     return;
                 }
-                overlay.ocr_loading = false;
+                overlay.ocr.loading = false;
                 let lang = overlay.session_lang;
                 let t = strings(lang);
                 match result {
                     Ok(blocks) if blocks.is_empty() => {
-                        overlay.ocr_active = false;
+                        overlay.ocr.active = false;
                         overlay.show_toast(t.toast_no_text, cx);
                     }
                     Ok(blocks) => {
@@ -1259,7 +1089,7 @@ impl CaptureOverlayView {
                             .map_or(selection_rect, |s| s.rect());
                         let layer = OcrLayerState::from_blocks(&normalized, container);
                         let count = layer.len();
-                        overlay.ocr_layer = Some(Arc::new(layer));
+                        overlay.ocr.layer = Some(Arc::new(layer));
                         tracing::info!(
                             blocks = count,
                             elapsed_ms = started.elapsed().as_millis(),
@@ -1269,7 +1099,7 @@ impl CaptureOverlayView {
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "in-selection Vision OCR failed");
-                        overlay.ocr_active = false;
+                        overlay.ocr.active = false;
                         overlay.show_toast(t.toast_ocr_failed, cx);
                     }
                 }
@@ -1279,7 +1109,7 @@ impl CaptureOverlayView {
     }
 
     pub(super) fn copy_ocr_text(&mut self, close_after: bool, cx: &mut Context<Self>) {
-        let Some(layer) = &self.ocr_layer else {
+        let Some(layer) = &self.ocr.layer else {
             return;
         };
         let text = layer.copy_text();
@@ -1317,12 +1147,12 @@ impl CaptureOverlayView {
         let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
-        let Some(source_image) = self.render_image.clone() else {
+        let Some(source_image) = self.textures.render_image.clone() else {
             return;
         };
 
         let frame_size = self.frame_size;
-        let annotations = self.annotations.shared_items();
+        let annotations = self.annotations.stack.shared_items();
         let sel_rect = sel.rect();
         let selection_origin = LogicalPoint::new(sel_rect.x, sel_rect.y);
         let scale_factor = self.display.scale_factor;
@@ -1398,118 +1228,6 @@ impl CaptureOverlayView {
         self.toast_view.update(cx, |t, cx| t.clear(cx));
     }
 
-    fn numbered_badge_radius(&self) -> f64 {
-        if self.style.stroke_width < 2.5 {
-            11.0
-        } else if self.style.stroke_width < 4.5 {
-            13.0
-        } else {
-            16.0
-        }
-    }
-
-    fn build_brush_shape(&self, points: Vec<LogicalPoint>) -> Option<AnnotationShape> {
-        match self.active_tool {
-            AnnotationTool::Pen => Some(AnnotationShape::Freehand {
-                points,
-                color: self.style.color,
-                stroke_width: self.style.stroke_width,
-            }),
-            AnnotationTool::Highlighter => Some(AnnotationShape::Highlighter {
-                points,
-                color: self.style.color,
-                stroke_width: self.style.highlighter_width,
-            }),
-            AnnotationTool::Mosaic => Some(match self.style.mosaic_style {
-                MosaicStyle::Pixelate => AnnotationShape::MosaicBrush {
-                    points,
-                    block_size: self.style.mosaic_block_size,
-                    radius: self.style.brush_radius,
-                },
-                MosaicStyle::GaussianBlur => AnnotationShape::BlurBrush {
-                    points,
-                    radius: self.style.brush_radius,
-                },
-            }),
-            _ => None,
-        }
-    }
-
-    fn build_draft(&self, start: LogicalPoint, end: LogicalPoint) -> Option<AnnotationShape> {
-        match self.active_tool {
-            AnnotationTool::Select
-            | AnnotationTool::Pen
-            | AnnotationTool::Highlighter
-            | AnnotationTool::Text => None,
-            AnnotationTool::Spotlight => {
-                let rect = LogicalRect::from_points(start, end);
-                (!rect.is_empty()).then_some(AnnotationShape::Spotlight {
-                    rect,
-                    dim_opacity: self.style.spotlight_dim,
-                })
-            }
-            AnnotationTool::Arrow => Some(AnnotationShape::Arrow {
-                start,
-                end,
-                color: self.style.color,
-                stroke_width: self.style.stroke_width,
-            }),
-            AnnotationTool::Line => Some(AnnotationShape::Line {
-                start,
-                end,
-                color: self.style.color,
-                stroke_width: self.style.stroke_width,
-            }),
-            AnnotationTool::Rectangle => {
-                let rect = LogicalRect::from_points(start, end);
-                (!rect.is_empty()).then_some(AnnotationShape::Rectangle {
-                    rect,
-                    color: self.style.color,
-                    stroke_width: self.style.stroke_width,
-                    fill_mode: self.style.fill_mode,
-                })
-            }
-            AnnotationTool::Ellipse => {
-                let rect = LogicalRect::from_points(start, end);
-                (!rect.is_empty()).then_some(AnnotationShape::Ellipse {
-                    rect,
-                    color: self.style.color,
-                    stroke_width: self.style.stroke_width,
-                    fill_mode: self.style.fill_mode,
-                })
-            }
-            AnnotationTool::Numbered => {
-                let radius = self.numbered_badge_radius();
-                let dist = ((end.x - start.x).powi(2) + (end.y - start.y).powi(2)).sqrt();
-                let target = (dist >= radius + 6.0).then_some(end);
-                Some(AnnotationShape::Numbered {
-                    center: start,
-                    target,
-                    number: self.annotations.next_number(),
-                    color: self.style.color,
-                    radius,
-                })
-            }
-            AnnotationTool::Mosaic => {
-                let rect = LogicalRect::from_points(start, end);
-                if rect.is_empty() {
-                    None
-                } else {
-                    match self.style.mosaic_style {
-                        MosaicStyle::Pixelate => Some(AnnotationShape::Mosaic {
-                            rect,
-                            block_size: self.style.mosaic_block_size,
-                        }),
-                        MosaicStyle::GaussianBlur => Some(AnnotationShape::BlurRect {
-                            rect,
-                            blur_radius: self.style.mosaic_block_size,
-                        }),
-                    }
-                }
-            }
-        }
-    }
-
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -1532,8 +1250,8 @@ impl CaptureOverlayView {
             });
         }
 
-        if self.ocr_active
-            && let Some(layer) = &mut self.ocr_layer
+        if self.ocr.active
+            && let Some(layer) = &mut self.ocr.layer
         {
             if Arc::make_mut(layer).on_pointer_move(pos) {
                 cx.notify();
@@ -1541,26 +1259,26 @@ impl CaptureOverlayView {
             return;
         }
 
-        if let Some(mut drag) = self.annotation_drag {
+        if let Some(mut drag) = self.annotations.drag {
             let dx = pos.x - drag.last_pos.x;
             let dy = pos.y - drag.last_pos.y;
             if dx.abs() > 0.01 || dy.abs() > 0.01 {
                 if !drag.snapshot_taken {
-                    self.annotations.snapshot_for_edit();
+                    self.annotations.stack.snapshot_for_edit();
                     drag.snapshot_taken = true;
                 }
                 drag.last_pos = pos;
                 let mut is_mosaic = false;
-                if let Some(shape) = self.annotations.get_mut(drag.index) {
+                if let Some(shape) = self.annotations.stack.get_mut(drag.index) {
                     match drag.handle {
                         AnnotationHandle::Body => shape.translate(dx, dy),
                         AnnotationHandle::Start | AnnotationHandle::End => {
                             shape.set_endpoint(drag.handle, pos);
                         }
                     }
-                    is_mosaic = Self::is_mosaic_or_blur(shape);
+                    is_mosaic = AnnotationState::is_mosaic_or_blur(shape);
                 }
-                self.annotation_drag = Some(drag);
+                self.annotations.drag = Some(drag);
                 if is_mosaic {
                     self.rebuild_blur_preview(false, cx);
                 } else {
@@ -1571,18 +1289,21 @@ impl CaptureOverlayView {
             return;
         }
 
-        if !self.draft_brush_points.is_empty() {
-            if let Some(last) = self.draft_brush_points.last() {
+        if !self.annotations.draft_brush_points.is_empty() {
+            if let Some(last) = self.annotations.draft_brush_points.last() {
                 let dist = ((pos.x - last.x).powi(2) + (pos.y - last.y).powi(2)).sqrt();
-                let min_step = if self.active_tool == AnnotationTool::Mosaic {
+                let min_step = if self.annotations.active_tool == AnnotationTool::Mosaic {
                     3.0
                 } else {
                     2.0
                 };
                 if dist >= min_step {
-                    self.draft_brush_points.push(pos);
-                    self.draft_shape = self.build_brush_shape(self.draft_brush_points.clone());
-                    if self.active_tool == AnnotationTool::Mosaic {
+                    self.annotations.draft_brush_points.push(pos);
+                    let next = self
+                        .annotations
+                        .build_brush_shape(self.annotations.draft_brush_points.clone());
+                    self.annotations.draft_shape = next;
+                    if self.annotations.active_tool == AnnotationTool::Mosaic {
                         self.rebuild_blur_preview(false, cx);
                     }
                     cx.notify();
@@ -1591,16 +1312,17 @@ impl CaptureOverlayView {
             return;
         }
 
-        if let Some(origin) = self.draft_origin {
-            if let Some(prev) = self.last_draft_cursor
+        if let Some(origin) = self.annotations.draft_origin {
+            if let Some(prev) = self.annotations.last_draft_cursor
                 && (pos.x - prev.x).abs() < 0.5
                 && (pos.y - prev.y).abs() < 0.5
             {
                 return;
             }
-            self.last_draft_cursor = Some(pos);
-            self.draft_shape = self.build_draft(origin, pos);
-            if self.active_tool == AnnotationTool::Mosaic {
+            self.annotations.last_draft_cursor = Some(pos);
+            let next = self.annotations.build_draft(origin, pos);
+            self.annotations.draft_shape = next;
+            if self.annotations.active_tool == AnnotationTool::Mosaic {
                 self.rebuild_blur_preview(false, cx);
             }
             cx.notify();
@@ -1621,8 +1343,11 @@ impl CaptureOverlayView {
         // selection region changes to update the cursor.
         if self.session.phase() == CapturePhase::Selected {
             let (next_ann_hit, next_hit) =
-                if self.active_tool == AnnotationTool::Select && !self.ocr_active {
-                    let ann_hit = self.annotations.hit_test(pos, ANNOTATION_HIT_TOLERANCE);
+                if self.annotations.active_tool == AnnotationTool::Select && !self.ocr.active {
+                    let ann_hit = self
+                        .annotations
+                        .stack
+                        .hit_test(pos, ANNOTATION_HIT_TOLERANCE);
                     let sel_hit = self
                         .session
                         .selection()
@@ -1633,10 +1358,11 @@ impl CaptureOverlayView {
                 } else {
                     (None, SelectionHit::Outside)
                 };
-            if next_hit != self.hovered_selection_hit || next_ann_hit != self.hovered_annotation_hit
+            if next_hit != self.hovered_selection_hit
+                || next_ann_hit != self.annotations.hovered_hit
             {
                 self.hovered_selection_hit = next_hit;
-                self.hovered_annotation_hit = next_ann_hit;
+                self.annotations.hovered_hit = next_ann_hit;
                 cx.notify();
             }
             return;
@@ -1647,7 +1373,7 @@ impl CaptureOverlayView {
         let prev_sel = self.session.selection();
 
         let ui_element_rect =
-            if self.session.phase() == CapturePhase::HoverSnap && self.ui_element_snap_enabled {
+            if self.session.phase() == CapturePhase::HoverSnap && self.ui_probe.enabled {
                 // Resolve the target window from the pre-overlay Z-ordered snapshot
                 // so AXUIElement queries the target app directly instead of striking
                 // Captr's own full-screen overlay window. Skip AX probing for Captr's
@@ -1660,33 +1386,33 @@ impl CaptureOverlayView {
 
                 // Invalidate stale cached UI rect and any in-flight probe immediately
                 // when crossing into a different window or empty desktop.
-                if hit_window_id != self.last_ui_probe_window_id {
-                    self.last_ui_probe_window_id = hit_window_id;
-                    self.cached_ui_rect = None;
-                    self.last_ui_probe = None;
-                    self.last_ui_probe_pos = None;
-                    self.ui_probe_seq = self.ui_probe_seq.wrapping_add(1);
+                if hit_window_id != self.ui_probe.last_window_id {
+                    self.ui_probe.last_window_id = hit_window_id;
+                    self.ui_probe.cached_rect = None;
+                    self.ui_probe.last_probe = None;
+                    self.ui_probe.last_pos = None;
+                    self.ui_probe.seq = self.ui_probe.seq.wrapping_add(1);
                 }
 
                 if target_pid.is_none() {
-                    self.cached_ui_rect = None;
+                    self.ui_probe.cached_rect = None;
                     None
                 } else {
-                    let moved_enough = self.last_ui_probe_pos.is_none_or(|prev| {
+                    let moved_enough = self.ui_probe.last_pos.is_none_or(|prev| {
                         (pos.x - prev.x).abs() >= 2.0 || (pos.y - prev.y).abs() >= 2.0
                     });
                     let now = Instant::now();
-                    let should_probe = !self.ui_probe_in_flight
+                    let should_probe = !self.ui_probe.in_flight
                         && moved_enough
-                        && self.last_ui_probe.is_none_or(|prev| {
+                        && self.ui_probe.last_probe.is_none_or(|prev| {
                             now.duration_since(prev) >= UI_ELEMENT_PROBE_INTERVAL
                         });
                     if should_probe {
-                        self.last_ui_probe = Some(now);
-                        self.last_ui_probe_pos = Some(pos);
-                        self.ui_probe_in_flight = true;
-                        self.ui_probe_seq = self.ui_probe_seq.wrapping_add(1);
-                        let seq = self.ui_probe_seq;
+                        self.ui_probe.last_probe = Some(now);
+                        self.ui_probe.last_pos = Some(pos);
+                        self.ui_probe.in_flight = true;
+                        self.ui_probe.seq = self.ui_probe.seq.wrapping_add(1);
+                        let seq = self.ui_probe.seq;
                         let ui_elements = Arc::clone(&self.services.ui_elements);
                         let disp_x = self.display.bounds.x;
                         let disp_y = self.display.bounds.y;
@@ -1712,14 +1438,14 @@ impl CaptureOverlayView {
                                 })
                                 .await;
                             let _ = weak.update(cx, |view, cx| {
-                                view.ui_probe_in_flight = false;
-                                if view.ui_probe_seq != seq
+                                view.ui_probe.in_flight = false;
+                                if view.ui_probe.seq != seq
                                     || view.session.phase() != CapturePhase::HoverSnap
                                 {
                                     return;
                                 }
-                                if view.cached_ui_rect != local_rect {
-                                    view.cached_ui_rect = local_rect;
+                                if view.ui_probe.cached_rect != local_rect {
+                                    view.ui_probe.cached_rect = local_rect;
                                     let prev_snap = view.session.hovered_snap();
                                     let cursor = view.session.cursor();
                                     view.session.on_pointer_move(
@@ -1736,7 +1462,7 @@ impl CaptureOverlayView {
                         })
                         .detach();
                     }
-                    self.cached_ui_rect
+                    self.ui_probe.cached_rect
                 }
             } else {
                 None
@@ -1795,12 +1521,12 @@ impl CaptureOverlayView {
         );
 
         if self.session.phase() == CapturePhase::Selected
-            && self.ocr_active
+            && self.ocr.active
             && self
                 .session
                 .selection()
                 .is_some_and(|sel| sel.rect().contains_point(pos))
-            && let Some(layer) = &mut self.ocr_layer
+            && let Some(layer) = &mut self.ocr.layer
         {
             Arc::make_mut(layer).on_pointer_down(pos);
             cx.notify();
@@ -1808,37 +1534,41 @@ impl CaptureOverlayView {
         }
 
         if self.session.phase() == CapturePhase::Selected
-            && self.active_tool != AnnotationTool::Select
+            && self.annotations.active_tool != AnnotationTool::Select
         {
-            if self.active_tool == AnnotationTool::Text {
+            if self.annotations.active_tool == AnnotationTool::Text {
                 self.commit_active_text_edit();
-                self.active_text_edit = Some(ActiveTextEdit::new(pos));
+                self.text_edit.active = Some(ActiveTextEdit::new(pos));
                 self.enter_text_input_mode(cx);
                 cx.notify();
                 return;
             }
             let is_freehand = matches!(
-                self.active_tool,
+                self.annotations.active_tool,
                 AnnotationTool::Pen | AnnotationTool::Highlighter
-            ) || (self.active_tool == AnnotationTool::Mosaic
-                && self.style.mosaic_draw_mode == MosaicDrawMode::Brush);
+            ) || (self.annotations.active_tool == AnnotationTool::Mosaic
+                && self.annotations.style.mosaic_draw_mode == MosaicDrawMode::Brush);
             if is_freehand {
-                self.draft_brush_points.clear();
-                self.draft_brush_points.push(pos);
-                self.draft_shape = self.build_brush_shape(self.draft_brush_points.clone());
-                if self.active_tool == AnnotationTool::Mosaic {
+                self.annotations.draft_brush_points.clear();
+                self.annotations.draft_brush_points.push(pos);
+                let next = self
+                    .annotations
+                    .build_brush_shape(self.annotations.draft_brush_points.clone());
+                self.annotations.draft_shape = next;
+                if self.annotations.active_tool == AnnotationTool::Mosaic {
                     self.rebuild_blur_preview(true, cx);
                 } else {
                     self.refresh_vector_shapes_cache();
                 }
             } else {
-                self.draft_origin = Some(pos);
-                self.draft_shape = if self.active_tool == AnnotationTool::Numbered {
-                    self.build_draft(pos, pos)
-                } else {
-                    None
-                };
-                if self.draft_shape.is_some() {
+                self.annotations.draft_origin = Some(pos);
+                self.annotations.draft_shape =
+                    if self.annotations.active_tool == AnnotationTool::Numbered {
+                        self.annotations.build_draft(pos, pos)
+                    } else {
+                        None
+                    };
+                if self.annotations.draft_shape.is_some() {
                     self.refresh_vector_shapes_cache();
                 }
             }
@@ -1847,37 +1577,41 @@ impl CaptureOverlayView {
         }
 
         if self.session.phase() == CapturePhase::Selected
-            && self.active_tool == AnnotationTool::Select
-            && !self.ocr_active
+            && self.annotations.active_tool == AnnotationTool::Select
+            && !self.ocr.active
         {
-            if self.active_text_edit.is_some() {
+            if self.text_edit.active.is_some() {
                 self.commit_active_text_edit();
                 cx.notify();
                 return;
             }
-            if let Some((idx, handle)) = self.annotations.hit_test(pos, ANNOTATION_HIT_TOLERANCE) {
+            if let Some((idx, handle)) = self
+                .annotations
+                .stack
+                .hit_test(pos, ANNOTATION_HIT_TOLERANCE)
+            {
                 if event.click_count >= 2
                     && let Some(AnnotationShape::Text {
                         position,
                         text,
                         color,
                         font_size,
-                    }) = self.annotations.get(idx).cloned()
+                    }) = self.annotations.stack.get(idx).cloned()
                 {
-                    self.style.color = color;
-                    self.style.font_size = font_size;
-                    self.selected_annotation = None;
-                    self.annotation_drag = None;
-                    self.hovered_annotation_hit = None;
-                    self.active_text_edit =
+                    self.annotations.style.color = color;
+                    self.annotations.style.font_size = font_size;
+                    self.annotations.selected = None;
+                    self.annotations.drag = None;
+                    self.annotations.hovered_hit = None;
+                    self.text_edit.active =
                         Some(ActiveTextEdit::edit_existing(idx, position, text));
                     self.refresh_vector_shapes_cache();
                     self.enter_text_input_mode(cx);
                     cx.notify();
                     return;
                 }
-                self.selected_annotation = Some(idx);
-                self.annotation_drag = Some(AnnotationDrag {
+                self.annotations.selected = Some(idx);
+                self.annotations.drag = Some(AnnotationDrag {
                     index: idx,
                     handle,
                     last_pos: pos,
@@ -1886,12 +1620,12 @@ impl CaptureOverlayView {
                 cx.notify();
                 return;
             }
-            self.selected_annotation = None;
-            self.annotation_drag = None;
+            self.annotations.selected = None;
+            self.annotations.drag = None;
         }
 
-        self.ocr_layer = None;
-        self.ocr_active = false;
+        self.ocr.layer = None;
+        self.ocr.active = false;
         self.retire_blur_preview();
         self.session.on_pointer_down(pos);
         cx.notify();
@@ -1906,21 +1640,21 @@ impl CaptureOverlayView {
             f64::from(f32::from(event.position.y)),
         );
 
-        if self.ocr_active
-            && let Some(layer) = &mut self.ocr_layer
+        if self.ocr.active
+            && let Some(layer) = &mut self.ocr.layer
             && Arc::make_mut(layer).on_pointer_up(pos)
         {
             cx.notify();
             return;
         }
 
-        if let Some(drag) = self.annotation_drag.take() {
+        if let Some(drag) = self.annotations.drag.take() {
             if drag.snapshot_taken {
-                self.ocr_layer = None;
+                self.ocr.layer = None;
                 if self
                     .annotations
                     .get(drag.index)
-                    .is_some_and(Self::is_mosaic_or_blur)
+                    .is_some_and(AnnotationState::is_mosaic_or_blur)
                 {
                     self.rebuild_blur_preview(true, cx);
                 }
@@ -1929,28 +1663,28 @@ impl CaptureOverlayView {
             return;
         }
 
-        if !self.draft_brush_points.is_empty() {
-            let raw_points = std::mem::take(&mut self.draft_brush_points);
+        if !self.annotations.draft_brush_points.is_empty() {
+            let raw_points = std::mem::take(&mut self.annotations.draft_brush_points);
             let points = simplify_polyline(&raw_points, 0.75);
-            if let Some(shape) = self.build_brush_shape(points) {
-                self.annotations.push(shape);
-                self.ocr_layer = None;
+            if let Some(shape) = self.annotations.build_brush_shape(points) {
+                self.annotations.stack.push(shape);
+                self.ocr.layer = None;
             }
-            self.draft_shape = None;
+            self.annotations.draft_shape = None;
             self.refresh_vector_shapes_cache();
-            if self.active_tool == AnnotationTool::Mosaic {
+            if self.annotations.active_tool == AnnotationTool::Mosaic {
                 self.rebuild_blur_preview(true, cx);
             }
             cx.notify();
             return;
         }
 
-        if let Some(origin) = self.draft_origin.take() {
-            if let Some(shape) = self.build_draft(origin, pos) {
-                self.annotations.push(shape);
-                self.ocr_layer = None;
+        if let Some(origin) = self.annotations.draft_origin.take() {
+            if let Some(shape) = self.annotations.build_draft(origin, pos) {
+                self.annotations.stack.push(shape);
+                self.ocr.layer = None;
             }
-            self.draft_shape = None;
+            self.annotations.draft_shape = None;
             self.refresh_vector_shapes_cache();
             self.rebuild_blur_preview(true, cx);
             cx.notify();
@@ -1978,19 +1712,19 @@ impl CaptureOverlayView {
             cx.notify();
             return true;
         }
-        if self.selected_annotation.take().is_some() {
-            self.annotation_drag = None;
+        if self.annotations.selected.take().is_some() {
+            self.annotations.drag = None;
             cx.notify();
             return true;
         }
-        if self.ocr_active {
+        if self.ocr.active {
             self.toggle_ocr(cx);
             return true;
         }
-        if self.active_tool != AnnotationTool::Select {
-            self.active_tool = AnnotationTool::Select;
-            self.draft_origin = None;
-            self.draft_shape = None;
+        if self.annotations.active_tool != AnnotationTool::Select {
+            self.annotations.active_tool = AnnotationTool::Select;
+            self.annotations.draft_origin = None;
+            self.annotations.draft_shape = None;
             self.refresh_vector_shapes_cache();
             cx.notify();
             return true;
@@ -2004,7 +1738,7 @@ impl CaptureOverlayView {
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
 
-        if self.active_text_edit.is_some() {
+        if self.text_edit.active.is_some() {
             // While an IME is actively composing marked text, let the OS IME
             // handle Space / Enter / Backspace / Esc / digits / arrows directly.
             if self
@@ -2022,7 +1756,7 @@ impl CaptureOverlayView {
                 }
                 "enter" if shift => {
                     cx.stop_propagation();
-                    if let Some(edit) = &mut self.active_text_edit {
+                    if let Some(edit) = &mut self.text_edit.active {
                         edit.insert_text("\n");
                     }
                     cx.notify();
@@ -2034,14 +1768,14 @@ impl CaptureOverlayView {
                 }
                 "backspace" => {
                     cx.stop_propagation();
-                    if let Some(edit) = &mut self.active_text_edit {
+                    if let Some(edit) = &mut self.text_edit.active {
                         edit.delete_backward();
                     }
                     cx.notify();
                 }
                 "left" if !cmd && !ctrl => {
                     cx.stop_propagation();
-                    if let Some(edit) = &mut self.active_text_edit {
+                    if let Some(edit) = &mut self.text_edit.active {
                         let next = edit.prev_char_boundary(edit.selected_range.start);
                         edit.selected_range = next..next;
                     }
@@ -2049,7 +1783,7 @@ impl CaptureOverlayView {
                 }
                 "right" if !cmd && !ctrl => {
                     cx.stop_propagation();
-                    if let Some(edit) = &mut self.active_text_edit {
+                    if let Some(edit) = &mut self.text_edit.active {
                         let next = edit.next_char_boundary(edit.selected_range.end);
                         edit.selected_range = next..next;
                     }
@@ -2058,7 +1792,7 @@ impl CaptureOverlayView {
                 "v" if cmd => {
                     cx.stop_propagation();
                     if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text())
-                        && let Some(edit) = &mut self.active_text_edit
+                        && let Some(edit) = &mut self.text_edit.active
                     {
                         edit.insert_text(&pasted);
                         cx.notify();
@@ -2083,14 +1817,14 @@ impl CaptureOverlayView {
                 self.start_recording_and_close(cx);
             }
             _ if self.mode == OverlayMode::Record => {}
-            "backspace" | "delete" if self.selected_annotation.is_some() => {
-                if let Some(idx) = self.selected_annotation.take() {
-                    self.annotation_drag = None;
-                    self.hovered_annotation_hit = None;
-                    if let Some(removed) = self.annotations.remove(idx) {
-                        self.ocr_layer = None;
+            "backspace" | "delete" if self.annotations.selected.is_some() => {
+                if let Some(idx) = self.annotations.selected.take() {
+                    self.annotations.drag = None;
+                    self.annotations.hovered_hit = None;
+                    if let Some(removed) = self.annotations.stack.remove(idx) {
+                        self.ocr.layer = None;
                         self.refresh_vector_shapes_cache();
-                        if Self::is_mosaic_or_blur(&removed) {
+                        if AnnotationState::is_mosaic_or_blur(&removed) {
                             self.rebuild_blur_preview(true, cx);
                         }
                         cx.notify();
@@ -2099,20 +1833,20 @@ impl CaptureOverlayView {
             }
             "z" if cmd && shift => self.redo(cx),
             "z" if cmd => self.undo(cx),
-            "a" if cmd && self.ocr_active => {
-                if let Some(layer) = &mut self.ocr_layer {
+            "a" if cmd && self.ocr.active => {
+                if let Some(layer) = &mut self.ocr.layer {
                     Arc::make_mut(layer).select_all();
                     cx.notify();
                 }
             }
             "v" if !cmd && self.session.phase() == CapturePhase::Selected => {
-                if self.active_tool != AnnotationTool::Select || self.ocr_active {
-                    self.active_tool = AnnotationTool::Select;
-                    self.last_tool_switch_keyboard = true;
-                    self.ocr_active = false;
-                    self.draft_origin = None;
-                    self.draft_brush_points.clear();
-                    self.draft_shape = None;
+                if self.annotations.active_tool != AnnotationTool::Select || self.ocr.active {
+                    self.annotations.active_tool = AnnotationTool::Select;
+                    self.annotations.last_tool_switch_keyboard = true;
+                    self.ocr.active = false;
+                    self.annotations.draft_origin = None;
+                    self.annotations.draft_brush_points.clear();
+                    self.annotations.draft_shape = None;
                     self.refresh_vector_shapes_cache();
                     cx.notify();
                 }
@@ -2155,14 +1889,14 @@ impl CaptureOverlayView {
                 self.pin_selection_and_close(cx);
             }
             "enter" => {
-                if self.ocr_active && self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty()) {
+                if self.ocr.active && self.ocr.layer.as_ref().is_some_and(|l| !l.is_empty()) {
                     self.copy_ocr_text(true, cx);
                 } else {
                     self.copy_selection_and_close(cx);
                 }
             }
             "c" if cmd => {
-                if self.ocr_active && self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty()) {
+                if self.ocr.active && self.ocr.layer.as_ref().is_some_and(|l| !l.is_empty()) {
                     self.copy_ocr_text(false, cx);
                 } else {
                     self.copy_selection_and_close(cx);
@@ -2200,12 +1934,12 @@ impl CaptureOverlayView {
         let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
-        let Some(source_image) = self.render_image.clone() else {
+        let Some(source_image) = self.textures.render_image.clone() else {
             return;
         };
 
         let frame_size = self.frame_size;
-        let annotations = self.annotations.shared_items();
+        let annotations = self.annotations.stack.shared_items();
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
         let scale_factor = self.display.scale_factor;
         let clipboard = Arc::clone(&self.services.clipboard);
@@ -2266,12 +2000,12 @@ impl CaptureOverlayView {
         let Some(phys_rect) = self.session.selection_physical_rect() else {
             return;
         };
-        let Some(source_image) = self.render_image.clone() else {
+        let Some(source_image) = self.textures.render_image.clone() else {
             return;
         };
 
         let frame_size = self.frame_size;
-        let annotations = self.annotations.shared_items();
+        let annotations = self.annotations.stack.shared_items();
         let selection_origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
         let scale_factor = self.display.scale_factor;
         let path = default_save_path(&self.settings);
@@ -2337,7 +2071,7 @@ impl Render for CaptureOverlayView {
         // Evict any replaced blur-preview textures from Metal's sprite atlas.
         self.flush_retired_images(window);
 
-        let Some(backdrop_image) = self.render_image.clone() else {
+        let Some(backdrop_image) = self.textures.render_image.clone() else {
             // Window is currently parked off-screen in the reusable overlay pool.
             return div().id("captr-overlay-root").size_full();
         };
@@ -2379,8 +2113,9 @@ impl Render for CaptureOverlayView {
             } else {
                 None
             };
-        let show_handles =
-            is_selected && self.active_tool == AnnotationTool::Select && !self.ocr_active;
+        let show_handles = is_selected
+            && self.annotations.active_tool == AnnotationTool::Select
+            && !self.ocr.active;
 
         // Only render the circular pixel loupe on the single monitor currently
         // under the cursor (never on idle secondary displays).
@@ -2417,8 +2152,10 @@ impl Render for CaptureOverlayView {
                     None
                 } else {
                     let next = build_loupe_render_image(&grid);
-                    if let Some((_, old)) =
-                        self.cached_loupe.replace((cursor_phys, Arc::clone(&next)))
+                    if let Some((_, old)) = self
+                        .textures
+                        .cached_loupe
+                        .replace((cursor_phys, Arc::clone(&next)))
                     {
                         let _ = window.drop_image(old);
                     }
@@ -2426,31 +2163,31 @@ impl Render for CaptureOverlayView {
                 }
             }
         } else {
-            if let Some((_, old)) = self.cached_loupe.take() {
+            if let Some((_, old)) = self.textures.cached_loupe.take() {
                 let _ = window.drop_image(old);
             }
             None
         };
 
-        let all_shapes = Arc::clone(&self.cached_vector_shapes);
+        let all_shapes = Arc::clone(&self.annotations.cached_vector_shapes);
         let draft_for_canvas = self
             .draft_shape
             .as_ref()
-            .filter(|d| !Self::is_mosaic_or_blur(d))
+            .filter(|d| !AnnotationState::is_mosaic_or_blur(d))
             .cloned();
         let selected_shape_for_canvas = self
             .selected_annotation
-            .and_then(|idx| self.annotations.items().get(idx))
+            .and_then(|idx| self.annotations.stack.items().get(idx))
             .cloned();
-        let ocr_for_canvas = if self.ocr_active {
-            self.ocr_layer.clone()
+        let ocr_for_canvas = if self.ocr.active {
+            self.ocr.layer.clone()
         } else {
             None
         };
 
-        let active_spotlight_dim = (self.active_tool == AnnotationTool::Spotlight
-            && !self.ocr_active)
-            .then_some(self.style.spotlight_dim);
+        let active_spotlight_dim = (self.annotations.active_tool == AnnotationTool::Spotlight
+            && !self.ocr.active)
+            .then_some(self.annotations.style.spotlight_dim);
         let overlay_canvas = gpui_canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -2481,12 +2218,12 @@ impl Render for CaptureOverlayView {
         .size_full();
 
         let cursor_style = resolve_overlay_cursor(
-            self.ocr_active,
+            self.ocr.active,
             self.session.phase(),
-            self.active_tool,
+            self.annotations.active_tool,
             self.hovered_selection_hit,
-            self.annotation_drag.map(|d| d.handle),
-            self.hovered_annotation_hit.map(|(_, h)| h),
+            self.annotations.drag.map(|d| d.handle),
+            self.annotations.hovered_hit.map(|(_, h)| h),
         );
         let mut root = div()
             .id("captr-overlay-root")
@@ -2496,7 +2233,11 @@ impl Render for CaptureOverlayView {
             .h(px(display_h))
             .overflow_hidden()
             .cursor(cursor_style);
-        let paint_backdrop = self.display_backdrop.clone().unwrap_or(backdrop_image);
+        let paint_backdrop = self
+            .textures
+            .display_backdrop
+            .clone()
+            .unwrap_or(backdrop_image);
         root = root
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -2511,7 +2252,7 @@ impl Render for CaptureOverlayView {
                     .h(px(display_h)),
             );
 
-        if let Some((blur_rect, blur_img)) = &self.blur_preview {
+        if let Some((blur_rect, blur_img)) = &self.blur.preview {
             root = root.child(
                 img(blur_img.clone())
                     .absolute()
@@ -2529,7 +2270,7 @@ impl Render for CaptureOverlayView {
             .cached_vector_shapes
             .iter()
             .map(Arc::as_ref)
-            .chain(self.draft_shape.as_ref())
+            .chain(self.annotations.draft_shape.as_ref())
         {
             match shape {
                 AnnotationShape::Numbered {
@@ -2586,13 +2327,13 @@ impl Render for CaptureOverlayView {
 
         // Active inline text editing box with GPUI IME input handler, marked-text
         // underline, visible caret, and placeholder.
-        if let Some(edit) = &self.active_text_edit {
+        if let Some(edit) = &self.text_edit.active {
             let t = strings(self.session_lang);
             let is_empty = edit.text.is_empty();
             let text_col = if is_empty {
                 rgba(surface_theme.ink_muted)
             } else {
-                rgba(pack_rgba(self.style.color))
+                rgba(pack_rgba(self.annotations.style.color))
             };
             let ime_focus = self.focus_handle.clone();
             let ime_entity = cx.entity();
@@ -2621,7 +2362,7 @@ impl Render for CaptureOverlayView {
                 .border_1()
                 .border_color(rgba(0x38BDF8CC))
                 .text_color(text_col)
-                .text_size(px(self.style.font_size as f32))
+                .text_size(px(self.annotations.style.font_size as f32))
                 .whitespace_nowrap()
                 .child(ime_bridge);
 
@@ -2771,16 +2512,18 @@ impl Render for CaptureOverlayView {
         let toolbar_snapshot = if self.session.phase() == CapturePhase::Selected
             && let Some(sel) = self.session.selection()
         {
-            let ocr_has_results = self.ocr_layer.as_ref().is_some_and(|l| !l.is_empty());
-            let ocr_selected_count = self.ocr_layer.as_ref().map_or(0, |l| l.selected_count());
+            let ocr_has_results = self.ocr.layer.as_ref().is_some_and(|l| !l.is_empty());
+            let ocr_selected_count = self.ocr.layer.as_ref().map_or(0, |l| l.selected_count());
             let selected_shape = self
                 .selected_annotation
-                .and_then(|idx| self.annotations.get(idx));
+                .and_then(|idx| self.annotations.stack.get(idx));
             let selected_shape_tool = selected_shape.map(AnnotationShape::tool_kind);
-            let toolbar_style = if self.active_tool == AnnotationTool::Select {
-                selected_shape.map_or(self.style, |s| s.overlay_style(self.style))
+            let toolbar_style = if self.annotations.active_tool == AnnotationTool::Select {
+                selected_shape.map_or(self.annotations.style, |s| {
+                    s.overlay_style(self.annotations.style)
+                })
             } else {
-                self.style
+                self.annotations.style
             };
             Some(ToolbarSnapshot {
                 mode: self.mode,
@@ -2788,18 +2531,18 @@ impl Render for CaptureOverlayView {
                 selection: sel.rect(),
                 display_size,
                 safe_area,
-                active_tool: self.active_tool,
+                active_tool: self.annotations.active_tool,
                 selected_shape_tool,
                 style: toolbar_style,
-                can_undo: self.annotations.can_undo(),
-                can_redo: self.annotations.can_redo(),
-                ocr_active: self.ocr_active,
+                can_undo: self.annotations.stack.can_undo(),
+                can_redo: self.annotations.stack.can_redo(),
+                ocr_active: self.ocr.active,
                 ocr_has_results,
                 ocr_selected_count,
                 toolbar_config: Arc::clone(&self.toolbar_config),
                 lang: self.session_lang,
                 theme: surface_theme,
-                tool_switch_keyboard: self.last_tool_switch_keyboard,
+                tool_switch_keyboard: self.annotations.last_tool_switch_keyboard,
             })
         } else {
             None
