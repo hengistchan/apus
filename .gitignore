@@ -5,3 +5,4 @@
 dist/
 *.app
 *.dmg
+_site/

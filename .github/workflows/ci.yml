@@ -5,27 +5,33 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   core-pure-rust:
-    name: Pure Rust Core (Linux)
+    name: Pure Rust Core & Platform Stubs (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-core-linux
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy captr-core
-        run: cargo clippy -p captr-core --all-targets -- -D warnings
-      - name: Test captr-core
-        run: cargo test -p captr-core
+      - name: Clippy captr-core and captr-platform (non-macOS)
+        run: cargo clippy -p captr-core -p captr-platform --all-targets -- -D warnings
+      - name: Test captr-core and captr-platform (non-macOS)
+        run: cargo test -p captr-core -p captr-platform
       - name: Verify captr-core has zero GPUI or OS dependencies
         run: |
           TREE=$(cargo tree -p captr-core)
@@ -40,9 +46,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-workspace-macos
