@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a crash, freeze, or unexpected behavior in Captr
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and exact steps to reproduce it.
+    validations:
+      required: true
+
+  - type: input
+    id: captr_version
+    attributes:
+      label: Captr Version
+      placeholder: e.g. v0.0.13 (Homebrew / DMG)
+    validations:
+      required: true
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version & Chip
+      description: Run `sw_vers` in Terminal if unsure.
+      placeholder: e.g. macOS 15.4 (24E248) on Apple M3 Pro
+    validations:
+      required: true
+
+  - type: textarea
+    id: display_layout
+    attributes:
+      label: Display Layout & Pin Placement
+      description: >
+        Multi-display topology often triggers windowing edge cases. Mention how
+        displays are arranged (e.g. external monitor above/left of primary with
+        negative coordinates, mixed Retina/1x DPI), whether macOS WindowManager /
+        Stage Manager is active, and whether a Smart Pin was dragged across
+        displays or near a screen edge.
+      placeholder: |
+        - Displays: Primary 1512x982 @ (0,0), External 1920x1080 @ (-219,-1080) above primary
+        - WindowManager running: yes / no (`pgrep WindowManager`)
+        - Pin cross-display or edge-snapped: yes / no
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (`~/Library/Logs/Captr/captr.log`)
+      description: >
+        Paste the last ~50 lines around the incident (especially `pin_created`,
+        `pin_drag_started`, `pin_drag_ended`, `pin_stuck_overlay`, or `pin_closed`).
+        Usernames in paths are automatically scrubbed by Captr.
+      render: text
+    validations:
+      required: false

@@ -111,31 +111,43 @@ struct LiveCaptureHotkey {
     current_lang: ResolvedLanguage,
     capture_menu_item: MenuItem,
     record_menu_item: MenuItem,
+    recover_pins_item: MenuItem,
     preferences_item: MenuItem,
     update_item: MenuItem,
     quit_item: MenuItem,
+}
+
+struct TrayLabels {
+    capture: String,
+    record: String,
+    recover_pins: &'static str,
+    preferences: &'static str,
+    update: &'static str,
+    quit: &'static str,
 }
 
 fn tray_labels(
     lang: ResolvedLanguage,
     capture_hotkey: Hotkey,
     record_hotkey: Hotkey,
-) -> (String, String, &'static str, &'static str, &'static str) {
+) -> TrayLabels {
     match lang {
-        ResolvedLanguage::En => (
-            format!("Capture Area ({})", capture_hotkey.display_label()),
-            format!("Record Screen ({})", record_hotkey.display_label()),
-            "Preferences…",
-            "Check for Updates…",
-            "Quit Captr",
-        ),
-        ResolvedLanguage::ZhCn => (
-            format!("截取区域 ({})", capture_hotkey.display_label()),
-            format!("录制屏幕 ({})", record_hotkey.display_label()),
-            "偏好设置…",
-            "检查更新…",
-            "退出 Captr",
-        ),
+        ResolvedLanguage::En => TrayLabels {
+            capture: format!("Capture Area ({})", capture_hotkey.display_label()),
+            record: format!("Record Screen ({})", record_hotkey.display_label()),
+            recover_pins: "Fix Unresponsive Pins",
+            preferences: "Preferences…",
+            update: "Check for Updates…",
+            quit: "Quit Captr",
+        },
+        ResolvedLanguage::ZhCn => TrayLabels {
+            capture: format!("截取区域 ({})", capture_hotkey.display_label()),
+            record: format!("录制屏幕 ({})", record_hotkey.display_label()),
+            recover_pins: "修复无响应的贴图",
+            preferences: "偏好设置…",
+            update: "检查更新…",
+            quit: "退出 Captr",
+        },
     }
 }
 
@@ -303,9 +315,8 @@ pub(crate) fn set_capture_hotkey(hotkey: Hotkey) -> Result<(), PlatformError> {
         live.current_hotkey = hotkey;
         live.current_registered = true;
         ACTIVE_CAPTURE_HOTKEY_ID.store(next.id(), Ordering::Release);
-        let (capture_text, _, _, _, _) =
-            tray_labels(live.current_lang, hotkey, live.current_record_hotkey);
-        live.capture_menu_item.set_text(capture_text);
+        let labels = tray_labels(live.current_lang, hotkey, live.current_record_hotkey);
+        live.capture_menu_item.set_text(labels.capture);
         tracing::info!(
             hotkey = %hotkey.display_label(),
             hotkey_id = next.id(),
@@ -348,8 +359,8 @@ pub(crate) fn set_record_hotkey(hotkey: Hotkey) -> Result<(), PlatformError> {
         live.current_record_hotkey = hotkey;
         live.current_record_registered = true;
         ACTIVE_RECORD_HOTKEY_ID.store(next.id(), Ordering::Release);
-        let (_, record_text, _, _, _) = tray_labels(live.current_lang, live.current_hotkey, hotkey);
-        live.record_menu_item.set_text(record_text);
+        let labels = tray_labels(live.current_lang, live.current_hotkey, hotkey);
+        live.record_menu_item.set_text(labels.record);
         tracing::info!(
             hotkey = %hotkey.display_label(),
             hotkey_id = next.id(),
@@ -369,13 +380,24 @@ pub(crate) fn set_shell_language(lang: ResolvedLanguage) -> Result<(), PlatformE
             return Ok(());
         };
         live.current_lang = lang;
-        let (capture_text, record_text, prefs_text, update_text, quit_text) =
-            tray_labels(lang, live.current_hotkey, live.current_record_hotkey);
-        live.capture_menu_item.set_text(capture_text);
-        live.record_menu_item.set_text(record_text);
-        live.preferences_item.set_text(prefs_text);
-        live.update_item.set_text(update_text);
-        live.quit_item.set_text(quit_text);
+        let labels = tray_labels(lang, live.current_hotkey, live.current_record_hotkey);
+        live.capture_menu_item.set_text(labels.capture);
+        live.record_menu_item.set_text(labels.record);
+        live.recover_pins_item.set_text(labels.recover_pins);
+        live.preferences_item.set_text(labels.preferences);
+        live.update_item.set_text(labels.update);
+        live.quit_item.set_text(labels.quit);
+        Ok(())
+    })
+}
+
+/// Enables or disables the tray menu's `"Fix Unresponsive Pins"` item live.
+pub(crate) fn set_recover_pins_menu_enabled(enabled: bool) -> Result<(), PlatformError> {
+    let _mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
+    LIVE_CAPTURE_HOTKEY.with(|cell| {
+        if let Some(live) = cell.borrow().as_ref() {
+            live.recover_pins_item.set_enabled(enabled);
+        }
         Ok(())
     })
 }
@@ -471,6 +493,7 @@ pub fn init_macos_shell(
 
     let capture_menu_item = tray.capture_item.clone();
     let record_menu_item = tray.record_item.clone();
+    let recover_pins_item = tray.recover_pins_item.clone();
     let preferences_item = tray.preferences_item.clone();
     let update_item = tray.update_item.clone();
     let quit_item = tray.quit_item.clone();
@@ -487,6 +510,7 @@ pub fn init_macos_shell(
             current_lang: initial_language,
             capture_menu_item,
             record_menu_item,
+            recover_pins_item,
             preferences_item,
             update_item,
             quit_item,
@@ -513,6 +537,7 @@ pub fn init_macos_shell(
 
     let capture_id = tray.capture_id.clone();
     let record_id = tray.record_id.clone();
+    let recover_pins_id = tray.recover_pins_id.clone();
     let preferences_id = tray.preferences_id.clone();
     let update_id = tray.update_id.clone();
     let quit_id = tray.quit_id.clone();
@@ -521,6 +546,8 @@ pub fn init_macos_shell(
             on_event(ShellEvent::Capture);
         } else if event.id == record_id {
             on_event(ShellEvent::RecordScreen);
+        } else if event.id == recover_pins_id {
+            on_event(ShellEvent::RecoverUnresponsivePins);
         } else if event.id == preferences_id {
             on_event(ShellEvent::OpenPreferences);
         } else if event.id == update_id {
@@ -684,11 +711,13 @@ pub struct MacTrayManager {
     _menu: Menu,
     capture_item: MenuItem,
     record_item: MenuItem,
+    recover_pins_item: MenuItem,
     preferences_item: MenuItem,
     update_item: MenuItem,
     quit_item: MenuItem,
     capture_id: MenuId,
     record_id: MenuId,
+    recover_pins_id: MenuId,
     preferences_id: MenuId,
     update_id: MenuId,
     quit_id: MenuId,
@@ -711,19 +740,20 @@ impl MacTrayManager {
     ) -> Result<Self, PlatformError> {
         let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
 
-        let (capture_text, record_text, prefs_text, update_text, quit_text) =
-            tray_labels(initial_language, initial_hotkey, initial_record_hotkey);
+        let labels = tray_labels(initial_language, initial_hotkey, initial_record_hotkey);
 
         let menu = Menu::new();
-        let capture_item = MenuItem::new(capture_text, true, None);
-        let record_item = MenuItem::new(record_text, true, None);
-        let preferences_item = MenuItem::new(prefs_text, true, None);
-        let update_item = MenuItem::new(update_text, true, None);
+        let capture_item = MenuItem::new(labels.capture, true, None);
+        let record_item = MenuItem::new(labels.record, true, None);
+        let recover_pins_item = MenuItem::new(labels.recover_pins, false, None);
+        let preferences_item = MenuItem::new(labels.preferences, true, None);
+        let update_item = MenuItem::new(labels.update, true, None);
         let separator = PredefinedMenuItem::separator();
-        let quit_item = MenuItem::new(quit_text, true, None);
+        let quit_item = MenuItem::new(labels.quit, true, None);
 
         let capture_id = capture_item.id().clone();
         let record_id = record_item.id().clone();
+        let recover_pins_id = recover_pins_item.id().clone();
         let preferences_id = preferences_item.id().clone();
         let update_id = update_item.id().clone();
         let quit_id = quit_item.id().clone();
@@ -731,6 +761,7 @@ impl MacTrayManager {
         menu.append_items(&[
             &capture_item,
             &record_item,
+            &recover_pins_item,
             &preferences_item,
             &update_item,
             &separator,
@@ -774,11 +805,13 @@ impl MacTrayManager {
             _menu: menu,
             capture_item,
             record_item,
+            recover_pins_item,
             preferences_item,
             update_item,
             quit_item,
             capture_id,
             record_id,
+            recover_pins_id,
             preferences_id,
             update_id,
             quit_id,

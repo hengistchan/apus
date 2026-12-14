@@ -26,6 +26,8 @@ pub enum ShellEvent {
     CancelCapture,
     /// Tray "Preferences" item clicked.
     OpenPreferences,
+    /// Tray "Fix Unresponsive Pins" recovery item clicked.
+    RecoverUnresponsivePins,
     /// Tray "Check for Updates…" item clicked.
     CheckForUpdates,
     /// Tray "Quit" item clicked.

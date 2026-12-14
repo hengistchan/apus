@@ -94,6 +94,91 @@ pub fn spawn_native_pin_window(
     }
 }
 
+/// Diagnostic snapshot returned by [`probe_stuck_pin_overlay`].
+#[derive(Debug, Clone, Default)]
+pub struct StuckOverlayProbe {
+    /// Host OS version string (e.g. `"Version 15.4 (Build 24E248)"`).
+    pub os_version: String,
+    /// `true` when at least one on-screen window owned by `WindowManager` exists.
+    pub window_manager_present: bool,
+    /// Active display bounds in global top-left logical coordinates.
+    pub displays: Vec<captr_core::coords::LogicalRect>,
+    /// On-screen `WindowManager` `"Gesture Blocking Overlay"` bounds intersecting
+    /// at least one active Smart Pin.
+    pub blocking_overlay_frames: Vec<captr_core::coords::LogicalRect>,
+    /// Live Smart Pin frames `(pin_id, bounds)` in global top-left coordinates.
+    pub pin_frames: Vec<(u64, captr_core::coords::LogicalRect)>,
+    /// Pin IDs whose frame intersects a blocking overlay.
+    pub affected_pin_ids: Vec<u64>,
+}
+
+impl StuckOverlayProbe {
+    /// Returns `true` when at least one active Smart Pin is covered by a
+    /// `WindowManager` `Gesture Blocking Overlay`.
+    #[must_use]
+    pub fn is_blocking(&self) -> bool {
+        !self.affected_pin_ids.is_empty()
+    }
+}
+
+/// Returns active display frames in global top-left logical coordinates.
+#[must_use]
+pub fn display_layout_snapshot() -> Vec<captr_core::coords::LogicalRect> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pin::display_layout_snapshot()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Inspects on-screen OS windows for a stuck `WindowManager`
+/// `"Gesture Blocking Overlay"` intersecting any live Smart Pin (including
+/// optional `extra_pin_frames` from GPUI fallback pins).
+#[must_use]
+pub fn probe_stuck_pin_overlay(
+    extra_pin_frames: &[(u64, captr_core::coords::LogicalRect)],
+) -> StuckOverlayProbe {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pin::probe_stuck_pin_overlay(extra_pin_frames)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = extra_pin_frames;
+        StuckOverlayProbe::default()
+    }
+}
+
+/// User-initiated recovery action for unresponsive Smart Pins: restarts macOS
+/// `WindowManager` (re-launched immediately by `launchd`) and re-syncs pin
+/// hover state. Never invoked automatically.
+pub fn recover_unresponsive_pins() -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pin::recover_unresponsive_pins()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(PlatformError::Unimplemented("pin recovery"))
+    }
+}
+
+/// Enables or disables the tray menu's `"Fix Unresponsive Pins"` item live.
+pub fn set_recover_pins_menu_enabled(enabled: bool) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_recover_pins_menu_enabled(enabled)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
+}
+
 /// Attaches a native hardware-accelerated video player (`AVPlayer` +
 /// `AVPlayerLayer` on macOS) to the preview window's content view for smooth
 /// 60fps MP4 playback with synchronized audio and zero GPU atlas uploads.

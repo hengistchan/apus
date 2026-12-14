@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use captr_core::coords::LogicalRect;
 use captr_platform::{NativePinWindow, WindowOverlayExt};
 use gpui_kit::{AnyWindowHandle, App, WeakEntity};
 use raw_window_handle::RawWindowHandle;
@@ -90,6 +91,60 @@ impl PinWindowRegistry {
         let gpui_n = self.gpui_entries.lock().map_or(0, |list| list.len());
         let native_n = self.native_entries.lock().map_or(0, |list| list.len());
         gpui_n + native_n
+    }
+
+    /// Returns global top-left bounds for live GPUI fallback Smart Pin windows.
+    #[must_use]
+    pub fn gpui_pin_bounds(&self, overlay_ext: &dyn WindowOverlayExt) -> Vec<(u64, LogicalRect)> {
+        let raws: Vec<(u64, RawWindowHandle)> = self
+            .gpui_entries
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|e| e.raw.map(|raw| (e.id, raw)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        raws.into_iter()
+            .filter_map(|(id, raw)| {
+                overlay_ext
+                    .window_bounds(raw)
+                    .ok()
+                    .flatten()
+                    .map(|rect| (id, rect))
+            })
+            .collect()
+    }
+
+    /// Logs and closes all active Smart Pin windows during app shutdown.
+    pub fn log_and_close_all(&self, reason: &'static str) {
+        let native = self
+            .native_entries
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        for entry in native {
+            tracing::info!(
+                target: "captr::pin",
+                pin_id = entry.id,
+                reason,
+                "pin_closed"
+            );
+            entry.handle.close();
+        }
+        let gpui_ids: Vec<u64> = self
+            .gpui_entries
+            .lock()
+            .map(|list| list.iter().map(|e| e.id).collect())
+            .unwrap_or_default();
+        for pin_id in gpui_ids {
+            tracing::info!(
+                target: "captr::pin",
+                pin_id,
+                reason,
+                "pin_closed"
+            );
+        }
     }
 
     /// Closes a specific Smart Pin window cleanly without OS animation flash.

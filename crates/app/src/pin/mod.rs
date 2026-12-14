@@ -392,6 +392,13 @@ impl SmartPinView {
                 .unwrap_or(false);
             if settled {
                 let _ = overlay.restore_pin_shadow(raw);
+                let pin_id = this.read_with(cx, |pin, _| pin.pin_id).unwrap_or(0);
+                tracing::info!(
+                    target: "captr::pin",
+                    pin_id,
+                    scale_pct = state_copy.scale_percent(),
+                    "pin_zoom_settled"
+                );
             }
         })
         .detach();
@@ -567,8 +574,14 @@ impl SmartPinView {
         .detach();
     }
 
-    fn close_pin(&self, cx: &mut Context<Self>) {
+    fn close_pin(&self, reason: &'static str, cx: &mut Context<Self>) {
         let pin_id = self.pin_id;
+        tracing::info!(
+            target: "captr::pin",
+            pin_id,
+            reason,
+            "pin_closed"
+        );
         let registry = self.pin_registry.clone();
         let overlay = Arc::clone(&self.services.overlay);
         cx.defer(move |cx| {
@@ -617,7 +630,7 @@ impl SmartPinView {
 
         if event.click_count >= 2 {
             self.drag_pending_origin = None;
-            self.close_pin(cx);
+            self.close_pin("double_click", cx);
             return;
         }
 
@@ -742,10 +755,10 @@ impl SmartPinView {
                 } else if self.state.is_ocr_active() {
                     self.toggle_ocr(cx);
                 } else {
-                    self.close_pin(cx);
+                    self.close_pin("esc_key", cx);
                 }
             }
-            "w" if cmd => self.close_pin(cx),
+            "w" if cmd => self.close_pin("cmd_w", cx),
             "c" if cmd => self.copy_action(cx),
             "s" if cmd => self.save_action(cx),
             "a" if cmd && self.state.is_ocr_active() => {
@@ -940,7 +953,7 @@ impl Render for SmartPinView {
                 "icons/x.svg",
                 false,
                 theme,
-                cx.listener(|this, _, _, cx| this.close_pin(cx)),
+                cx.listener(|this, _, _, cx| this.close_pin("close_button", cx)),
             ));
 
             let reduced = crate::tokens::reduced_motion_enabled();
@@ -1125,15 +1138,37 @@ pub fn spawn_smart_pin(
         on_close: pin_registry.native_unregister_callback(),
     };
     // Invoke outside `cx.update` so AppKit window ordering never collides with GPUI's `App` borrow.
+    let display_scale = (f64::from(phys_size.width) / base_size.width.max(1.0)).max(1.0);
+    let displays = captr_platform::display_layout_snapshot();
+    let placement = captr_core::pin::classify_pin_display_placement(global_bounds, &displays);
+
     let native_res = captr_platform::spawn_native_pin_window(native_config);
     match native_res {
         Ok(handle) => {
             pin_registry.register_native(pin_id, handle);
+            let _ = captr_platform::set_recover_pins_menu_enabled(true);
+            tracing::info!(
+                target: "captr::pin",
+                pin_id,
+                x = global_bounds.x,
+                y = global_bounds.y,
+                w = global_bounds.width,
+                h = global_bounds.height,
+                display_id,
+                scale = display_scale,
+                native = true,
+                cross_display = placement.cross_display,
+                edge_snapped = placement.edge_snapped,
+                display_count = placement.display_count,
+                "pin_created"
+            );
             return;
         }
         Err(captr_platform::PlatformError::Unimplemented(_)) => {}
         Err(err) => {
             tracing::warn!(
+                target: "captr::pin",
+                pin_id,
                 error = %err,
                 "native Smart Pin unavailable; falling back to GPUI SmartPinView"
             );
@@ -1205,6 +1240,22 @@ pub fn spawn_smart_pin(
             if let Some(weak) = weak_view {
                 pin_registry.register(pin_id, window_handle.into(), weak, raw_handle);
             }
+            let _ = captr_platform::set_recover_pins_menu_enabled(true);
+            tracing::info!(
+                target: "captr::pin",
+                pin_id,
+                x = global_bounds.x,
+                y = global_bounds.y,
+                w = global_bounds.width,
+                h = global_bounds.height,
+                display_id,
+                scale = display_scale,
+                native = false,
+                cross_display = placement.cross_display,
+                edge_snapped = placement.edge_snapped,
+                display_count = placement.display_count,
+                "pin_created"
+            );
         }
         Err(err) => {
             tracing::error!(error = %err, "failed to open Smart Pin window");

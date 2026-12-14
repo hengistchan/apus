@@ -31,7 +31,7 @@ use captr_core::coords::{
     top_left_rect_to_appkit,
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
-use captr_core::pin::PinState;
+use captr_core::pin::{PinState, rect_intersects};
 use captr_core::settings::{ResolvedLanguage, ThemePreference};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
@@ -45,10 +45,11 @@ use objc2_app_kit::{
     NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFArray, CFDictionary, CFRetained};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
-    CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    CGImageByteOrderInfo, CGWindowListCopyWindowInfo, CGWindowListOption, kCGColorSpaceSRGB,
+    kCGNullWindowID,
 };
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
@@ -72,6 +73,7 @@ const PIN_CHROME_INSET: f64 = 6.0;
 const WINDOW_DRAG_THRESHOLD_PX: f64 = 3.0;
 const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
 const ZOOM_SYNC_GRACE: Duration = Duration::from_millis(250);
+const ZOOM_LOG_SETTLE_MS: i64 = 260;
 
 thread_local! {
     /// Main-thread registry of live native pin overlay views keyed by `pin_id`,
@@ -190,6 +192,7 @@ struct NativePinViewIvars {
     status_toast: RefCell<Option<String>>,
     toast_seq: Cell<u64>,
     zoom_in_flight_until: Cell<Option<Instant>>,
+    zoom_log_seq: Cell<u64>,
     closed: Cell<bool>,
 }
 
@@ -376,7 +379,7 @@ define_class!(
                     }
                     ChromeHit::BtnClose => {
                         ivars.pressed_chrome.set(None);
-                        self.close_internal();
+                        self.close_internal("close_button");
                     }
                 }
                 return;
@@ -398,7 +401,7 @@ define_class!(
 
             if event.clickCount() >= 2 {
                 *ivars.drag_pending.borrow_mut() = None;
-                self.close_internal();
+                self.close_internal("double_click");
                 return;
             }
 
@@ -426,9 +429,39 @@ define_class!(
                 if dist >= WINDOW_DRAG_THRESHOLD_PX {
                     let down_event = ivars.drag_pending.borrow_mut().take().map(|(_, ev)| ev);
                     if let (Some(window), Some(down_event)) = (self.window(), down_event) {
+                        let pin_id = ivars.pin_id;
+                        let start_bounds = current_window_top_left_bounds(&window);
+                        let mouse_screen = NSEvent::mouseLocation();
+                        tracing::info!(
+                            target: "captr::pin",
+                            pin_id,
+                            frame_x = start_bounds.x,
+                            frame_y = start_bounds.y,
+                            frame_w = start_bounds.width,
+                            frame_h = start_bounds.height,
+                            mouse_x = mouse_screen.x,
+                            mouse_y = mouse_screen.y,
+                            "pin_drag_started"
+                        );
+                        let drag_started = Instant::now();
                         // AppKit requires the initiating `NSLeftMouseDown` event
                         // (not `NSLeftMouseDragged`) for `performWindowDragWithEvent:`.
                         window.performWindowDragWithEvent(&down_event);
+                        let duration_ms = drag_started.elapsed().as_secs_f64() * 1000.0;
+                        let end_bounds = current_window_top_left_bounds(&window);
+                        let frame_changed = (end_bounds.x - start_bounds.x).abs() > 0.5
+                            || (end_bounds.y - start_bounds.y).abs() > 0.5;
+                        tracing::info!(
+                            target: "captr::pin",
+                            pin_id,
+                            duration_ms,
+                            frame_changed,
+                            start_x = start_bounds.x,
+                            start_y = start_bounds.y,
+                            end_x = end_bounds.x,
+                            end_y = end_bounds.y,
+                            "pin_drag_ended"
+                        );
                         self.sync_hover_from_mouse_location();
                     }
                 }
@@ -522,13 +555,13 @@ define_class!(
                 } else if ivars.state.borrow().is_ocr_active() {
                     self.toggle_ocr();
                 } else {
-                    self.close_internal();
+                    self.close_internal("esc_key");
                 }
                 return;
             }
 
             match chars.as_str() {
-                "w" if cmd => self.close_internal(),
+                "w" if cmd => self.close_internal("cmd_w"),
                 "c" if cmd => self.copy_action(),
                 "s" if cmd => self.save_action(),
                 "a" if cmd && self.ivars().state.borrow().is_ocr_active() => {
@@ -731,6 +764,34 @@ impl NativePinView {
 
         apply_window_top_left_bounds(&window, next_bounds);
         self.setNeedsDisplay(true);
+
+        let pin_id = ivars.pin_id;
+        let next_seq = ivars.zoom_log_seq.get().wrapping_add(1);
+        ivars.zoom_log_seq.set(next_seq);
+        let deadline = dispatch2::DispatchTime::NOW.time(ZOOM_LOG_SETTLE_MS * 1_000_000);
+        let _ = dispatch2::DispatchQueue::main().after(deadline, move || {
+            ACTIVE_PINS.with(|map| {
+                if let Some(view) = map.borrow().get(&pin_id)
+                    && view.ivars().zoom_log_seq.get() == next_seq
+                {
+                    let scale_pct = view.ivars().state.borrow().scale_percent();
+                    let bounds = view
+                        .window()
+                        .map(|w| current_window_top_left_bounds(&w))
+                        .unwrap_or(LogicalRect::new(0.0, 0.0, 0.0, 0.0));
+                    tracing::info!(
+                        target: "captr::pin",
+                        pin_id,
+                        scale_pct,
+                        x = bounds.x,
+                        y = bounds.y,
+                        w = bounds.width,
+                        h = bounds.height,
+                        "pin_zoom_settled"
+                    );
+                }
+            });
+        });
     }
 
     fn adjust_opacity(&self, delta: f64) {
@@ -970,11 +1031,25 @@ impl NativePinView {
         });
     }
 
-    fn close_internal(&self) {
+    fn close_internal(&self, reason: &'static str) {
         let ivars = self.ivars();
         if ivars.closed.replace(true) {
             return;
         }
+        let bounds = self
+            .window()
+            .map(|w| current_window_top_left_bounds(&w))
+            .unwrap_or(LogicalRect::new(0.0, 0.0, 0.0, 0.0));
+        tracing::info!(
+            target: "captr::pin",
+            pin_id = ivars.pin_id,
+            reason,
+            x = bounds.x,
+            y = bounds.y,
+            w = bounds.width,
+            h = bounds.height,
+            "pin_closed"
+        );
         for existing in self.trackingAreas() {
             self.removeTrackingArea(&existing);
         }
@@ -1350,8 +1425,10 @@ impl NativePinWindow for MacNativePinWindow {
         if let Some(pin) = taken {
             let teardown = move || {
                 let pin = pin;
-                pin.view.close_internal();
+                pin.view.close_internal("programmatic");
                 pin.panel.orderOut(None);
+                pin.panel.setContentView(None);
+                pin.panel.close();
                 drop(pin);
             };
             if MainThreadMarker::new().is_some() {
@@ -1460,6 +1537,7 @@ pub fn spawn_native_pin_window(
             status_toast: RefCell::new(None),
             toast_seq: Cell::new(0),
             zoom_in_flight_until: Cell::new(None),
+            zoom_log_seq: Cell::new(0),
             closed: Cell::new(false),
         },
     );
@@ -1595,4 +1673,175 @@ mod tests {
         let round_tripped = extract_rgba_from_cg_image(&cg_image, size).expect("extract RGBA");
         assert_eq!(round_tripped, expected);
     }
+}
+
+fn macos_version_string() -> String {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let prod = std::process::Command::new("/usr/bin/sw_vers")
+                .arg("-productVersion")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let build = std::process::Command::new("/usr/bin/sw_vers")
+                .arg("-buildVersion")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            match (prod.is_empty(), build.is_empty()) {
+                (false, false) => format!("macOS {prod} ({build})"),
+                (false, true) => format!("macOS {prod}"),
+                _ => "macOS unknown".to_string(),
+            }
+        })
+        .clone()
+}
+
+/// Returns all active macOS display frames in global top-left logical
+/// coordinates (main thread only; returns empty off-main-thread).
+#[must_use]
+pub fn display_layout_snapshot() -> Vec<LogicalRect> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+    let screens = NSScreen::screens(mtm);
+    let Some(primary) = screens.firstObject() else {
+        return Vec::new();
+    };
+    let primary_height = primary.frame().size.height;
+    let mut out = Vec::with_capacity(screens.count());
+    for screen in screens {
+        let f = screen.frame();
+        let appkit = LogicalRect::new(f.origin.x, f.origin.y, f.size.width, f.size.height);
+        out.push(appkit_rect_to_top_left(appkit, primary_height));
+    }
+    out
+}
+
+/// Inspects on-screen macOS windows via `CGWindowListCopyWindowInfo` for a
+/// stuck `WindowManager` `"Gesture Blocking Overlay"` covering any live Smart
+/// Pin window.
+#[must_use]
+pub fn probe_stuck_pin_overlay(
+    extra_pin_frames: &[(u64, LogicalRect)],
+) -> crate::StuckOverlayProbe {
+    let mut pin_frames: Vec<(u64, LogicalRect)> = Vec::new();
+    if MainThreadMarker::new().is_some() {
+        ACTIVE_PINS.with(|map| {
+            for (&pin_id, view) in map.borrow().iter() {
+                if let Some(window) = view.window() {
+                    pin_frames.push((pin_id, current_window_top_left_bounds(&window)));
+                }
+            }
+        });
+    }
+    for &(pin_id, rect) in extra_pin_frames {
+        if !pin_frames.iter().any(|(id, _)| *id == pin_id) {
+            pin_frames.push((pin_id, rect));
+        }
+    }
+
+    let displays = display_layout_snapshot();
+    let mut report = crate::StuckOverlayProbe {
+        os_version: macos_version_string(),
+        window_manager_present: false,
+        displays,
+        blocking_overlay_frames: Vec::new(),
+        pin_frames,
+        affected_pin_ids: Vec::new(),
+    };
+
+    let Some(list) =
+        CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID)
+    else {
+        return report;
+    };
+
+    let count = list.count();
+    for index in 0..count {
+        // SAFETY: `index < list.count()`, and `CGWindowListCopyWindowInfo`
+        // returns an array of `CFDictionary` entries.
+        let raw_ptr = unsafe { list.value_at_index(index) };
+        if raw_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: Each entry in `CGWindowListCopyWindowInfo` is a valid `CFDictionary`.
+        let dict = unsafe { &*raw_ptr.cast::<CFDictionary>() };
+        let Some(owner) = super::windows::dict_string(dict, "kCGWindowOwnerName") else {
+            continue;
+        };
+        if owner != "WindowManager" {
+            continue;
+        }
+        report.window_manager_present = true;
+
+        let Some(name) = super::windows::dict_string(dict, "kCGWindowName") else {
+            continue;
+        };
+        if name != "Gesture Blocking Overlay" {
+            continue;
+        }
+        let Some(overlay_frame) = super::windows::dict_rect(dict, "kCGWindowBounds") else {
+            continue;
+        };
+
+        let mut hit_any = false;
+        for &(pin_id, pin_rect) in &report.pin_frames {
+            if rect_intersects(overlay_frame, pin_rect) {
+                hit_any = true;
+                if !report.affected_pin_ids.contains(&pin_id) {
+                    report.affected_pin_ids.push(pin_id);
+                }
+            }
+        }
+        if hit_any {
+            report.blocking_overlay_frames.push(overlay_frame);
+        }
+    }
+
+    let _: CFRetained<CFArray> = list;
+    report
+}
+
+/// User-triggered recovery action: restarts macOS `WindowManager` (`launchd`
+/// relaunches it immediately without affecting open app windows) and re-syncs
+/// hover state on all live native pins.
+pub fn recover_unresponsive_pins() -> Result<(), PlatformError> {
+    tracing::info!(
+        target: "captr::pin",
+        "user triggered Fix Unresponsive Pins; restarting WindowManager"
+    );
+    let status = std::process::Command::new("/usr/bin/killall")
+        .arg("WindowManager")
+        .status()
+        .map_err(|err| {
+            PlatformError::Backend(format!("failed to invoke killall WindowManager: {err}"))
+        })?;
+    if status.success() {
+        tracing::info!(
+            target: "captr::pin",
+            "WindowManager restarted cleanly for pin recovery"
+        );
+    } else {
+        tracing::warn!(
+            target: "captr::pin",
+            exit_code = ?status.code(),
+            "killall WindowManager exited with non-zero status"
+        );
+    }
+
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        ACTIVE_PINS.with(|map| {
+            for view in map.borrow().values() {
+                view.sync_hover_from_mouse_location();
+                view.setNeedsDisplay(true);
+            }
+        });
+    });
+    Ok(())
 }

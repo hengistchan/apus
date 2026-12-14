@@ -110,6 +110,60 @@ fn bootstrap_app(cx: &mut App) {
         })
         .detach();
 
+    // Periodic 5s watchdog detecting stuck macOS WindowManager
+    // "Gesture Blocking Overlay" windows covering active Smart Pins.
+    // Runs zero OS queries when no pins are open; never auto-kills processes —
+    // only logs + reports a single Sentry warning per episode while enabling
+    // the tray's manual "Fix Unresponsive Pins" action.
+    let watchdog_pins = active_pins.clone();
+    let watchdog_overlay = Arc::clone(&services.overlay);
+    cx.spawn(async move |cx| {
+        let mut tracker = captr_core::pin::StuckOverlayTracker::default();
+        let mut last_menu_enabled = false;
+        loop {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+
+            let pin_count = watchdog_pins.count();
+            if pin_count == 0 {
+                tracker.reset();
+                if last_menu_enabled {
+                    cx.update(|_| {
+                        let _ = captr_platform::set_recover_pins_menu_enabled(false);
+                    });
+                    last_menu_enabled = false;
+                }
+                continue;
+            }
+
+            let probe = cx.update(|_| {
+                let gpui_frames = watchdog_pins.gpui_pin_bounds(watchdog_overlay.as_ref());
+                let probe = captr_platform::probe_stuck_pin_overlay(&gpui_frames);
+                if !last_menu_enabled {
+                    let _ = captr_platform::set_recover_pins_menu_enabled(true);
+                }
+                probe
+            });
+            last_menu_enabled = true;
+
+            let transition = tracker.observe(probe.is_blocking());
+            if transition.should_report {
+                tracing::warn!(
+                    target: "captr::pin",
+                    os_version = %probe.os_version,
+                    window_manager_present = probe.window_manager_present,
+                    consecutive_hits = transition.consecutive_hits,
+                    display_count = probe.displays.len(),
+                    affected_pin_ids = ?probe.affected_pin_ids,
+                    blocking_overlays = ?probe.blocking_overlay_frames,
+                    pin_frames = ?probe.pin_frames,
+                    "pin_stuck_overlay detected; user can recover via tray 'Fix Unresponsive Pins'"
+                );
+                diagnostics::report_pin_stuck_overlay(&probe, transition.consecutive_hits);
+            }
+        }
+    })
+    .detach();
+
     cx.spawn(async move |cx| {
         // Wait one brief tick after `applicationDidFinishLaunching` so macOS
         // finishes status-bar layout before inserting `NSStatusItem`, preventing
@@ -197,6 +251,19 @@ fn bootstrap_app(cx: &mut App) {
                     let prefs = prefs_window.clone();
                     cx.update(|cx| prefs.open_or_focus(settings, services, cx));
                 }
+                ShellEvent::RecoverUnresponsivePins => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Err(err) = captr_platform::recover_unresponsive_pins() {
+                                tracing::warn!(
+                                    target: "captr::pin",
+                                    error = %err,
+                                    "failed to recover unresponsive Smart Pins"
+                                );
+                            }
+                        })
+                        .detach();
+                }
                 ShellEvent::CheckForUpdates => {
                     let services = services.clone();
                     let settings = settings.clone();
@@ -205,6 +272,7 @@ fn bootstrap_app(cx: &mut App) {
                 }
                 ShellEvent::Quit => {
                     tracing::info!("tray Quit clicked, shutting down Captr");
+                    active_pins.log_and_close_all("tray_quit");
                     cx.update(|cx| cx.quit());
                     break;
                 }
