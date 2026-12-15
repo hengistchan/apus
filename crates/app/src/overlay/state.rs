@@ -1253,7 +1253,10 @@ impl OverlayController {
         let Some(sel) = self.session.get_untracked().selection() else {
             return;
         };
-        let _ = self.bridge.start_recording(self.display, sel.rect());
+        let options = self.recording_options.get_untracked();
+        let _ = self
+            .bridge
+            .start_recording_with_options(self.display, sel.rect(), options);
     }
 
     /// Runs offline Apple Vision OCR on the selected region off-thread and
