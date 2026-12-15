@@ -4,24 +4,54 @@
 //! - Entrypoint: [`pin_host`] mounted once inside [`crate::CaptrApp`].
 //! - Subscribes to [`AppBridge::pins`] and renders one borderless floating
 //!   `WindowKind::Panel` (`WindowLevel::Floating`, `Workspaces::All`,
-//!   `transparent: true`, `resizable: true`, aspect-ratio locked) per [`crate::bridge::PinEntry`].
-//! - Supports drag-to-move (`.window_drag(true)`), scroll-wheel zoom/opacity,
-//!   hover micro-toolbar, in-pin OCR text selection, and copy/save/close via [`AppBridge`].
+//!   `frame: WindowFrameStyle::None`, `transparent: true`, `resizable: true`,
+//!   aspect-ratio locked) per [`PinEntry`].
+//! - Inner view [`pin_content`] is cleanly separated so `nsh-testing` headless
+//!   tests can mount and exercise Smart Pin interactions directly.
+//! - Supports drag-to-move (`.window_drag`), edge/corner resize, mouse-wheel
+//!   opacity (`20%`–`100%`), pinch / keyboard zoom (`Cmd+=`, `Cmd+-`, `Cmd+0`),
+//!   hover floating micro-toolbar, offline Vision OCR text selection, and
+//!   copy/save/close via [`AppBridge`].
 
+mod icons;
+mod toolbar;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
+use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use captr_core::pin::{MIN_PIN_DIMENSION, PinState};
+use captr_core::settings::ResolvedLanguage;
 use nsh_core::desktop::{
-    WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPosition, Workspaces,
+    WindowAttributes, WindowFrame, WindowFrameStyle, WindowKind, WindowLevel, WindowPosition,
+    Workspaces,
 };
-use nsh_core::element::desktop::window as desktop_window;
+use nsh_core::element::ImageSrc;
+use nsh_core::element::desktop::{WindowRef, current_window, window as desktop_window};
 use nsh_core::prelude::{
-    AnyElement, IntoElement, ParentElement, Styled, each, point, px, size, view,
+    AnyElement, Bounds, ContextMenuEvent, Cursor, Interactive, IntoElement, MouseEvent, Painter,
+    ParentElement, PinchEvent, PointerEvents, Points, PressEvent, Signal, SignalEquals, Styled,
+    WheelEvent, blocking, bounds, canvas, dynamic, each, image, on_key, point, px, rgba,
+    set_timeout, signal, signal_with, size, spawn, view, when,
 };
 
-use crate::bridge::AppBridge;
+use self::toolbar::{pin_micro_toolbar, pin_toast_badge};
+use crate::bridge::{AppBridge, PinEntry};
+use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, resolve_language, strings};
+use crate::theme::metrics;
+
+/// Duration before transient status toasts automatically dismiss.
+const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
+
+/// Grace window after programmatic zoom during which live layout size updates
+/// are not synced back into [`PinState`].
+const ZOOM_SYNC_GRACE: Duration = Duration::from_millis(250);
 
 /// Reactive host rendering one floating NSH `WindowKind::Panel` per active Smart Pin.
 pub fn pin_host(bridge: AppBridge) -> AnyElement {
     let pins_sig = bridge.pins;
-    let bridge_for_list = bridge.clone();
+    let bridge_for_list = bridge;
 
     view()
         .child(each(
@@ -39,9 +69,11 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
                 };
 
                 let current = entry.state.current_size();
-                let w = current.width.max(48.0) as f32;
-                let h = current.height.max(48.0) as f32;
+                let w = current.width.max(MIN_PIN_DIMENSION) as f32;
+                let h = current.height.max(MIN_PIN_DIMENSION) as f32;
                 let aspect = if h > 0.0 { Some(w / h) } else { None };
+                let min_w = MIN_PIN_DIMENSION.min(entry.state.base_size().width) as f32;
+                let min_h = MIN_PIN_DIMENSION.min(entry.state.base_size().height) as f32;
 
                 let mut attrs = WindowAttributes::default();
                 attrs.frame = Some(WindowFrameStyle::None);
@@ -50,8 +82,11 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
                 attrs.transparent = Some(true);
                 attrs.shadow = Some(true);
                 attrs.resizable = Some(true);
+                attrs.movable = Some(true);
+                attrs.focusable = Some(true);
                 attrs.taskbar = Some(false);
                 attrs.aspect_ratio = Some(aspect);
+                attrs.min_size = Some(Some(size(px(min_w), px(min_h))));
 
                 let bridge_close = bridge.clone();
                 desktop_window()
@@ -68,13 +103,855 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
                             bridge_close.close_pin(pin_id);
                         }
                     })
-                    .content(move || {
-                        // Foundation stub: full Smart Pin image canvas, hover micro-toolbar,
-                        // zoom/opacity wheel controls, and in-pin OCR will be implemented here.
-                        view().size_full()
-                    })
+                    .content(move || pin_content(entry.clone(), bridge.clone()))
                     .into_element()
             },
         ))
         .into_element()
+}
+
+/// Shared reactive controller for a single Smart Pin panel instance.
+///
+/// Cheap to clone (`Copy` signals + `Arc` pixel buffer + [`AppBridge`] + [`WindowRef`]).
+#[derive(Clone)]
+pub(crate) struct PinController {
+    pub(crate) pin_id: u64,
+    pub(crate) rgba: Arc<[u8]>,
+    pub(crate) pixel_size: PhysicalSize,
+    pub(crate) bridge: AppBridge,
+    pub(crate) window_ref: WindowRef,
+    pub(crate) pin_state: Signal<PinState>,
+    pub(crate) live_size: Signal<LogicalSize>,
+    pub(crate) hovered: Signal<bool>,
+    pub(crate) menu_pinned: Signal<bool>,
+    pub(crate) ocr_layer: Signal<Option<Arc<OcrLayerState>>>,
+    pub(crate) ocr_loading: Signal<bool>,
+    pub(crate) ocr_seq: Signal<u64>,
+    pub(crate) toast: Signal<Option<String>>,
+    pub(crate) toast_seq: Signal<u64>,
+    pub(crate) zoom_in_flight_until: Signal<Option<Instant>>,
+}
+
+impl PinController {
+    fn new(entry: &PinEntry, bridge: AppBridge, window_ref: WindowRef) -> Self {
+        let initial_size = entry.state.current_size();
+        Self {
+            pin_id: entry.id,
+            rgba: Arc::clone(&entry.rgba),
+            pixel_size: entry.pixel_size,
+            bridge,
+            window_ref,
+            pin_state: signal(entry.state),
+            live_size: signal(initial_size),
+            hovered: signal(false),
+            menu_pinned: signal(false),
+            ocr_layer: signal_with(None, SignalEquals::Never),
+            ocr_loading: signal(false),
+            ocr_seq: signal(0),
+            toast: signal(None),
+            toast_seq: signal(0),
+            zoom_in_flight_until: signal(None),
+        }
+    }
+
+    fn lang(&self) -> ResolvedLanguage {
+        resolve_language(self.bridge.settings.get_untracked().language)
+    }
+
+    /// Displays a transient status toast that auto-dismisses after [`TOAST_AUTO_DISMISS_MS`].
+    pub(crate) fn show_toast(&self, message: impl Into<String>) {
+        let next_seq = self.toast_seq.get_untracked().wrapping_add(1);
+        self.toast_seq.set(next_seq);
+        self.toast.set(Some(message.into()));
+
+        let toast_sig = self.toast;
+        let seq_sig = self.toast_seq;
+        drop(set_timeout(
+            Duration::from_millis(TOAST_AUTO_DISMISS_MS),
+            move || {
+                if seq_sig.get_untracked() == next_seq {
+                    toast_sig.set(None);
+                }
+            },
+        ));
+    }
+
+    /// Displays a persistent toast until cleared or replaced (used while OCR is running).
+    fn show_persistent_toast(&self, message: impl Into<String>) {
+        let next_seq = self.toast_seq.get_untracked().wrapping_add(1);
+        self.toast_seq.set(next_seq);
+        self.toast.set(Some(message.into()));
+    }
+
+    /// Clears any active status toast immediately.
+    fn clear_toast(&self) {
+        let next_seq = self.toast_seq.get_untracked().wrapping_add(1);
+        self.toast_seq.set(next_seq);
+        self.toast.set(None);
+    }
+
+    /// Adjusts pin opacity by `delta` (`20%`–`100%`) and displays the live opacity toast.
+    pub(crate) fn adjust_opacity(&self, delta: f64) {
+        let mut next = self.pin_state.get_untracked();
+        next.adjust_opacity(delta);
+        self.pin_state.set(next);
+        self.show_toast(fmt_pin_opacity(self.lang(), next.opacity_percent()));
+    }
+
+    /// Applies a zoom mutation to [`PinState`], reprojects OCR boxes, resizes the
+    /// floating panel around `anchor` (or center), and displays the zoom toast.
+    pub(crate) fn apply_zoom(
+        &self,
+        zoom_fn: impl FnOnce(&mut PinState) -> LogicalSize,
+        anchor: Option<LogicalPoint>,
+    ) {
+        let mut next = self.pin_state.get_untracked();
+        let new_size = zoom_fn(&mut next);
+        self.pin_state.set(next);
+        self.live_size.set(new_size);
+        self.zoom_in_flight_until
+            .set(Some(Instant::now() + ZOOM_SYNC_GRACE));
+
+        self.reproject_ocr(new_size);
+
+        if let Some(win_state) = self.window_ref.state() {
+            let b = win_state.bounds;
+            let prev = LogicalRect::new(
+                f64::from(b.origin.x.0),
+                f64::from(b.origin.y.0),
+                f64::from(b.size.width.0),
+                f64::from(b.size.height.0),
+            );
+            let target = match anchor {
+                Some(pt) => next.anchored_bounds_from(prev, pt),
+                None => next.centered_bounds_from(prev),
+            };
+            self.window_ref.set_bounds(WindowFrame {
+                x: Some(px(target.x as f32)),
+                y: Some(px(target.y as f32)),
+                width: Some(px(target.width as f32)),
+                height: Some(px(target.height as f32)),
+                animated: Some(false),
+            });
+        } else {
+            self.window_ref.set_bounds(WindowFrame {
+                x: None,
+                y: None,
+                width: Some(px(new_size.width as f32)),
+                height: Some(px(new_size.height as f32)),
+                animated: Some(false),
+            });
+        }
+
+        self.show_toast(format!("{}%", next.scale_percent()));
+    }
+
+    /// Resets scale to `100%` and opacity to `100%`, resizing back to base size.
+    pub(crate) fn reset_transform(&self) {
+        self.apply_zoom(PinState::reset_transform, None);
+    }
+
+    /// Synchronizes [`PinState`] scale and OCR projection after an external
+    /// edge/corner drag resize.
+    fn sync_from_layout(&self, width: f64, height: f64) {
+        if width <= 1.0 || height <= 1.0 {
+            return;
+        }
+        let live = LogicalSize::new(width, height);
+        let prev = self.live_size.get_untracked();
+        let changed =
+            (prev.width - live.width).abs() > 0.5 || (prev.height - live.height).abs() > 0.5;
+        if !changed {
+            return;
+        }
+        self.live_size.set(live);
+
+        let zoom_in_flight = self
+            .zoom_in_flight_until
+            .get_untracked()
+            .is_some_and(|until| Instant::now() < until);
+        if !zoom_in_flight {
+            let mut next = self.pin_state.get_untracked();
+            next.sync_scale_from_size(live);
+            self.pin_state.set(next);
+            self.reproject_ocr(live);
+        }
+    }
+
+    fn reproject_ocr(&self, target_size: LogicalSize) {
+        if let Some(existing) = self.ocr_layer.get_untracked() {
+            let mut updated = (*existing).clone();
+            updated.reproject(LogicalRect::new(
+                0.0,
+                0.0,
+                target_size.width,
+                target_size.height,
+            ));
+            self.ocr_layer.set(Some(Arc::new(updated)));
+        }
+    }
+
+    /// Toggles the offline Apple Vision OCR text-selection overlay.
+    pub(crate) fn toggle_ocr(&self) {
+        let mut state = self.pin_state.get_untracked();
+        if state.is_ocr_active() {
+            state.set_ocr_active(false);
+            self.pin_state.set(state);
+            self.ocr_loading.set(false);
+            self.ocr_seq
+                .set(self.ocr_seq.get_untracked().wrapping_add(1));
+            if let Some(existing) = self.ocr_layer.get_untracked() {
+                let mut cleared = (*existing).clone();
+                cleared.clear_selection();
+                self.ocr_layer.set(Some(Arc::new(cleared)));
+            }
+            self.clear_toast();
+            return;
+        }
+
+        // Reuse cached OCR results when already recognized for this pin.
+        if let Some(existing) = self.ocr_layer.get_untracked() {
+            let cur = self.live_size.get_untracked();
+            let mut reprojected = (*existing).clone();
+            reprojected.reproject(LogicalRect::new(0.0, 0.0, cur.width, cur.height));
+            let count = reprojected.len();
+            self.ocr_layer.set(Some(Arc::new(reprojected)));
+            state.set_ocr_active(true);
+            self.pin_state.set(state);
+            self.show_toast(fmt_pin_ocr_ready(self.lang(), count));
+            return;
+        }
+
+        if self.ocr_loading.get_untracked() {
+            return;
+        }
+
+        let Some(services) = self.bridge.services.clone() else {
+            self.show_toast(strings(self.lang()).toast_ocr_failed);
+            return;
+        };
+
+        let next_seq = self.ocr_seq.get_untracked().wrapping_add(1);
+        self.ocr_seq.set(next_seq);
+        self.ocr_loading.set(true);
+        state.set_ocr_active(true);
+        self.pin_state.set(state);
+        self.show_persistent_toast(strings(self.lang()).pin_ocr_loading);
+
+        let rgba = Arc::clone(&self.rgba);
+        let phys_size = self.pixel_size;
+        let ocr_engine = Arc::clone(&services.ocr);
+        let ctrl = self.clone();
+
+        spawn(async move {
+            let started = Instant::now();
+            let result = blocking(move || ocr_engine.recognize_rgba(&rgba, phys_size)).await;
+
+            if ctrl.ocr_seq.get_untracked() != next_seq
+                || !ctrl.pin_state.get_untracked().is_ocr_active()
+            {
+                return;
+            }
+            ctrl.ocr_loading.set(false);
+            let lang = ctrl.lang();
+            let t = strings(lang);
+
+            match result {
+                Ok(Ok(blocks)) if blocks.is_empty() => {
+                    let mut s = ctrl.pin_state.get_untracked();
+                    s.set_ocr_active(false);
+                    ctrl.pin_state.set(s);
+                    ctrl.show_toast(t.pin_no_text);
+                }
+                Ok(Ok(blocks)) => {
+                    let normalized: Vec<NormalizedTextBlock> = blocks
+                        .into_iter()
+                        .map(|b| NormalizedTextBlock {
+                            text: b.text,
+                            normalized_bounds: b.normalized_bounds,
+                            confidence: b.confidence,
+                        })
+                        .collect();
+                    let cur = ctrl.live_size.get_untracked();
+                    let layer = OcrLayerState::from_blocks(
+                        &normalized,
+                        LogicalRect::new(0.0, 0.0, cur.width, cur.height),
+                    );
+                    let count = layer.len();
+                    ctrl.ocr_layer.set(Some(Arc::new(layer)));
+                    tracing::info!(
+                        blocks = count,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "Smart Pin Vision OCR complete"
+                    );
+                    ctrl.show_toast(fmt_pin_ocr_ready(lang, count));
+                }
+                Ok(Err(err)) => {
+                    tracing::error!(error = %err, "Smart Pin Vision OCR failed");
+                    let mut s = ctrl.pin_state.get_untracked();
+                    s.set_ocr_active(false);
+                    ctrl.pin_state.set(s);
+                    ctrl.show_toast(t.toast_ocr_failed);
+                }
+                Err(join_err) => {
+                    tracing::error!(error = %join_err, "Smart Pin OCR background task failed");
+                    let mut s = ctrl.pin_state.get_untracked();
+                    s.set_ocr_active(false);
+                    ctrl.pin_state.set(s);
+                    ctrl.show_toast(t.toast_ocr_failed);
+                }
+            }
+        });
+    }
+
+    /// Copies selected OCR text if OCR is active and at least one box is selected;
+    /// otherwise copies the full RGBA image to the system clipboard.
+    pub(crate) fn copy_action(&self) {
+        if self.pin_state.get_untracked().is_ocr_active()
+            && let Some(layer) = self.ocr_layer.get_untracked()
+            && layer.has_selection()
+        {
+            let selected_text = layer.merged_selected_text();
+            if !selected_text.is_empty() {
+                self.bridge.copy_text(selected_text);
+                self.show_toast(fmt_copied_text(self.lang(), layer.selected_count()));
+                return;
+            }
+        }
+
+        let rgba = Arc::clone(&self.rgba);
+        let phys_size = self.pixel_size;
+        let bridge = self.bridge.clone();
+        self.show_toast(strings(self.lang()).pin_copied_image);
+
+        spawn(async move {
+            let res =
+                blocking(move || bridge.copy_rgba_image(phys_size.width, phys_size.height, &rgba))
+                    .await;
+            if let Ok(Err(err)) = res {
+                tracing::error!(error = %err, "failed to copy Smart Pin image to clipboard");
+            }
+        });
+    }
+
+    /// Prompts for a PNG destination via NSH's native Save Dialog (falling back
+    /// to the configured save directory when dialogs are unavailable) and writes
+    /// the pinned RGBA buffer off-thread.
+    pub(crate) fn save_png_action(&self) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let default_name = format!("Captr-Pin-{ts}.png");
+        let rgba = Arc::clone(&self.rgba);
+        let phys_size = self.pixel_size;
+        let ctrl = self.clone();
+
+        spawn(async move {
+            let target_path = match ctrl
+                .bridge
+                .prompt_save_file(&default_name, "PNG Image", &["png"])
+                .await
+            {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(_) => ctrl
+                    .bridge
+                    .shared_settings
+                    .save_directory()
+                    .join(&default_name),
+            };
+
+            let display_name = target_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or(default_name);
+
+            let write_res =
+                blocking(move || captr_platform::save_rgba_as_png(&rgba, phys_size, &target_path))
+                    .await;
+
+            match write_res {
+                Ok(Ok(())) => ctrl.show_toast(display_name),
+                Ok(Err(err)) => {
+                    tracing::error!(error = %err, "failed to save Smart Pin PNG");
+                }
+                Err(join_err) => {
+                    tracing::error!(error = %join_err, "Smart Pin PNG save task failed");
+                }
+            }
+        });
+    }
+
+    /// Selects every recognized OCR box when the OCR overlay is active.
+    fn select_all_ocr(&self) {
+        if !self.pin_state.get_untracked().is_ocr_active() {
+            return;
+        }
+        if let Some(existing) = self.ocr_layer.get_untracked() {
+            let mut updated = (*existing).clone();
+            updated.select_all();
+            self.ocr_layer.set(Some(Arc::new(updated)));
+        }
+    }
+
+    /// Dismisses this Smart Pin panel via [`AppBridge::close_pin`].
+    pub(crate) fn close(&self) {
+        self.bridge.close_pin(self.pin_id);
+    }
+
+    /// Handles Escape key with layered dismissal: pinned menu -> OCR -> close pin.
+    fn handle_escape(&self) {
+        if self.menu_pinned.get_untracked() {
+            self.menu_pinned.set(false);
+        } else if self.pin_state.get_untracked().is_ocr_active() {
+            self.toggle_ocr();
+        } else {
+            self.close();
+        }
+    }
+}
+
+/// Renders the inner interactive content of a single Smart Pin floating panel.
+///
+/// Separated from [`pin_host`] so `nsh-testing` headless tests can mount and
+/// verify Smart Pin rendering, opacity, zoom, OCR, and toolbar controls directly.
+pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
+    let window_ref = current_window();
+    let ctrl = PinController::new(&entry, bridge, window_ref.clone());
+
+    // Sync external window resize events into PinState and OCR projection.
+    let ctrl_bounds = ctrl.clone();
+    window_ref.on_bounds_change(move |b| {
+        ctrl_bounds.sync_from_layout(f64::from(b.size.width.0), f64::from(b.size.height.0));
+    });
+
+    // Register window-scoped keyboard shortcuts (cleaned up automatically when
+    // this panel closes).
+    register_pin_shortcuts(&ctrl);
+
+    let base_size = entry.state.base_size();
+    let expected_len = (entry.pixel_size.width as usize)
+        .saturating_mul(entry.pixel_size.height as usize)
+        .saturating_mul(4);
+    let image_src = if entry.pixel_size.width > 0
+        && entry.pixel_size.height > 0
+        && entry.rgba.len() == expected_len
+    {
+        Some(
+            ImageSrc::rgba(
+                entry.pixel_size.width,
+                entry.pixel_size.height,
+                Arc::clone(&entry.rgba),
+            )
+            .size(size(
+                px(base_size.width as f32),
+                px(base_size.height as f32),
+            )),
+        )
+    } else {
+        None
+    };
+
+    let pin_state_sig = ctrl.pin_state;
+    let hovered_sig = ctrl.hovered;
+    let menu_pinned_sig = ctrl.menu_pinned;
+    let ocr_layer_sig = ctrl.ocr_layer;
+    let toast_sig = ctrl.toast;
+    let bridge_theme = ctrl.bridge.clone();
+    let bridge_toast = ctrl.bridge.clone();
+
+    let ctrl_enter = ctrl.clone();
+    let ctrl_leave = ctrl.clone();
+    let ctrl_wheel = ctrl.clone();
+    let ctrl_pinch = ctrl.clone();
+    let ctrl_press = ctrl.clone();
+    let ctrl_context = ctrl.clone();
+    let ctrl_layout = ctrl.clone();
+    let ctrl_toolbar = ctrl.clone();
+    let ctrl_ocr_down = ctrl.clone();
+    let ctrl_ocr_move = ctrl.clone();
+    let ctrl_ocr_up = ctrl;
+
+    // Pinned image + 1px hairline border layer (modulated by PinState opacity).
+    let mut image_layer = view()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .rounded(px(metrics::PIN_WINDOW_RADIUS))
+        .overflow_hidden()
+        .opacity(move || pin_state_sig.get().opacity() as f32);
+
+    if let Some(src) = image_src {
+        image_layer = image_layer.child(
+            image(src)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .rounded(px(metrics::PIN_WINDOW_RADIUS)),
+        );
+    }
+
+    // Paint the 1px hairline border ON TOP of the edge-to-edge rounded image
+    // so it never insets the image or exposes a 1px gap.
+    image_layer = image_layer.child(
+        view()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .pointer_events(PointerEvents::None)
+            .rounded(px(metrics::PIN_WINDOW_RADIUS))
+            .border_1()
+            .border_color(move || rgba(bridge_theme.surface_theme().pin_border)),
+    );
+
+    // Interactive OCR text-box overlay (rendered and pointer-active only when OCR is enabled).
+    let ocr_overlay = when(
+        move || pin_state_sig.get().is_ocr_active() && ocr_layer_sig.get().is_some(),
+        move || {
+            let down = ctrl_ocr_down.clone();
+            let mv = ctrl_ocr_move.clone();
+            let up = ctrl_ocr_up.clone();
+            view()
+                .test_id("pin-ocr-overlay")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .window_drag(false)
+                .cursor(Cursor::Text)
+                .on_press_down(move |e: &PressEvent| {
+                    let pos =
+                        LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0));
+                    if let Some(existing) = down.ocr_layer.get_untracked() {
+                        let mut updated = (*existing).clone();
+                        updated.on_pointer_down(pos);
+                        down.ocr_layer.set(Some(Arc::new(updated)));
+                    }
+                })
+                .on_mouse_move(move |e: &MouseEvent| {
+                    let pos =
+                        LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0));
+                    if let Some(existing) = mv.ocr_layer.get_untracked() {
+                        let mut updated = (*existing).clone();
+                        if updated.on_pointer_move(pos) {
+                            mv.ocr_layer.set(Some(Arc::new(updated)));
+                        }
+                    }
+                })
+                .on_mouse_up(move |e: &MouseEvent| {
+                    let pos =
+                        LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0));
+                    if let Some(existing) = up.ocr_layer.get_untracked() {
+                        let mut updated = (*existing).clone();
+                        if updated.on_pointer_up(pos) {
+                            up.ocr_layer.set(Some(Arc::new(updated)));
+                        }
+                    }
+                })
+                .child(
+                    canvas(move || {
+                        ocr_layer_sig
+                            .get()
+                            .map_or_else(Painter::new, |layer| paint_ocr_overlay(&layer))
+                    })
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .pointer_events(PointerEvents::None),
+                )
+        },
+    );
+
+    // Hover floating micro-toolbar (also shown when right-click pinned).
+    let hover_toolbar = dynamic(move || {
+        if hovered_sig.get() || menu_pinned_sig.get() {
+            pin_micro_toolbar(ctrl_toolbar.clone())
+        } else {
+            view().into_element()
+        }
+    });
+
+    // Subtle transient status toast badge (bottom-left).
+    let toast_overlay = dynamic(move || {
+        if let Some(message) = toast_sig.get() {
+            pin_toast_badge(message, bridge_toast.surface_theme())
+        } else {
+            view().into_element()
+        }
+    });
+
+    let pin_test_id = format!("captr-smart-pin-{}", entry.id);
+    view()
+        .test_id(&pin_test_id)
+        .relative()
+        .size_full()
+        .rounded(px(metrics::PIN_WINDOW_RADIUS))
+        .overflow_hidden()
+        .focusable(true)
+        .window_drag(move || !pin_state_sig.get().is_ocr_active())
+        .cursor(move || {
+            if pin_state_sig.get().is_ocr_active() {
+                Cursor::Text
+            } else {
+                Cursor::Default
+            }
+        })
+        .on_layout(move |b: &Bounds<Points>| {
+            ctrl_layout.sync_from_layout(f64::from(b.size.width.0), f64::from(b.size.height.0));
+        })
+        .on_mouse_enter(move |_: &MouseEvent| {
+            ctrl_enter.hovered.set(true);
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            ctrl_leave.hovered.set(false);
+        })
+        .on_wheel(move |e: &WheelEvent| {
+            let delta_y = f64::from(e.delta.points(px(20.0)).y.0);
+            if delta_y.abs() < 1e-4 {
+                return;
+            }
+            if e.modifiers.cmd || e.modifiers.ctrl {
+                let anchor =
+                    LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0));
+                ctrl_wheel.apply_zoom(|pin| pin.zoom_by_scroll(-delta_y), Some(anchor));
+            } else {
+                // Mouse wheel adjusts opacity (20%–100%); scrolling up increases
+                // opacity, scrolling down makes the pin more translucent.
+                let opacity_delta = (-delta_y * 0.0025).clamp(-0.15, 0.15);
+                ctrl_wheel.adjust_opacity(opacity_delta);
+            }
+        })
+        .on_pinch(move |e: &PinchEvent| {
+            let delta = f64::from(e.delta.0);
+            if delta.abs() < 1e-4 {
+                return;
+            }
+            let anchor = LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0));
+            ctrl_pinch.apply_zoom(|pin| pin.zoom_by_pinch(delta), Some(anchor));
+        })
+        .on_press(move |e: &PressEvent| {
+            ctrl_press.clear_toast();
+            if ctrl_press.menu_pinned.get_untracked() {
+                ctrl_press.menu_pinned.set(false);
+            }
+            if e.clicks >= 2 && !ctrl_press.pin_state.get_untracked().is_ocr_active() {
+                ctrl_press.close();
+            }
+        })
+        .on_context_menu(move |_: &ContextMenuEvent| {
+            let next = !ctrl_context.menu_pinned.get_untracked();
+            ctrl_context.menu_pinned.set(next);
+        })
+        .child(image_layer)
+        .child(ocr_overlay)
+        .child(hover_toolbar)
+        .child(toast_overlay)
+        .into_element()
+}
+
+/// Registers all window-scoped keyboard shortcuts for a Smart Pin panel.
+fn register_pin_shortcuts(ctrl: &PinController) {
+    let c = ctrl.clone();
+    on_key("escape", move |_| c.handle_escape());
+
+    let c = ctrl.clone();
+    on_key("mod+w", move |_| c.close());
+
+    let c = ctrl.clone();
+    on_key("mod+c", move |_| c.copy_action());
+
+    let c = ctrl.clone();
+    on_key("mod+s", move |_| c.save_png_action());
+
+    let c = ctrl.clone();
+    on_key("mod+a", move |_| c.select_all_ocr());
+
+    let c = ctrl.clone();
+    on_key("mod+=", move |_| {
+        c.apply_zoom(|pin| pin.zoom_by_factor(1.15), None);
+    });
+
+    let c = ctrl.clone();
+    on_key("mod+-", move |_| {
+        c.apply_zoom(|pin| pin.zoom_by_factor(0.85), None);
+    });
+
+    let c = ctrl.clone();
+    on_key("mod+0", move |_| c.reset_transform());
+
+    let c = ctrl.clone();
+    on_key("=", move |_| {
+        c.apply_zoom(|pin| pin.zoom_by_factor(1.15), None);
+    });
+
+    let c = ctrl.clone();
+    on_key("-", move |_| {
+        c.apply_zoom(|pin| pin.zoom_by_factor(0.85), None);
+    });
+
+    let c = ctrl.clone();
+    on_key("0", move |_| c.reset_transform());
+
+    let c = ctrl.clone();
+    on_key("[", move |_| c.adjust_opacity(-0.1));
+
+    let c = ctrl.clone();
+    on_key("]", move |_| c.adjust_opacity(0.1));
+
+    let c = ctrl.clone();
+    on_key("o", move |_| c.toggle_ocr());
+}
+
+/// Paints OCR text bounding boxes and the active marquee selection rectangle
+/// onto an NSH [`Painter`].
+#[must_use]
+pub(crate) fn paint_ocr_overlay(ocr: &OcrLayerState) -> Painter {
+    let mut p = Painter::new();
+    let hovered_idx = ocr.hovered_index();
+
+    for (idx, item) in ocr.boxes().iter().enumerate() {
+        let selected = ocr.is_selected(idx);
+        let hovered = hovered_idx == Some(idx);
+        let (fill, border) = if selected {
+            (0x38BD_F866_u32, 0x38BD_F8FF_u32)
+        } else if hovered {
+            (0x38BD_F833_u32, 0x7DD3_FCFF_u32)
+        } else {
+            (0xFACC_152E_u32, 0xFACC_1599_u32)
+        };
+        let rect = bounds(
+            point(px(item.bounds.x as f32), px(item.bounds.y as f32)),
+            size(
+                px(item.bounds.width.max(2.0) as f32),
+                px(item.bounds.height.max(2.0) as f32),
+            ),
+        );
+        p = p
+            .begin_path()
+            .round_rect(rect, px(3.0))
+            .fill_color(rgba(fill))
+            .fill()
+            .stroke_color(rgba(border))
+            .line_width(1.0_f32)
+            .stroke();
+    }
+
+    if let Some(marquee) = ocr.marquee()
+        && !marquee.is_empty()
+    {
+        let rect = bounds(
+            point(px(marquee.x as f32), px(marquee.y as f32)),
+            size(px(marquee.width as f32), px(marquee.height as f32)),
+        );
+        p = p
+            .begin_path()
+            .round_rect(rect, px(2.0))
+            .fill_color(rgba(0x38BD_F826_u32))
+            .fill()
+            .stroke_color(rgba(0x38BD_F8CC_u32))
+            .line_width(1.0_f32)
+            .stroke();
+    }
+
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use captr_core::settings::{AppSettings, LanguagePreference};
+    use nsh_core::prelude::{Component, NoEvent, Scope};
+    use nsh_engine::EngineConfig;
+
+    fn sample_pin_entry(id: u64) -> PinEntry {
+        let w = 4_u32;
+        let h = 4_u32;
+        let rgba: Arc<[u8]> = vec![0xFF_u8; (w * h * 4) as usize].into();
+        PinEntry {
+            id,
+            rgba,
+            pixel_size: PhysicalSize::new(w, h),
+            origin: LogicalPoint::new(100.0, 120.0),
+            state: PinState::new(LogicalSize::new(240.0, 160.0)),
+        }
+    }
+
+    struct HeadlessPinFixture;
+
+    impl Component for HeadlessPinFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let settings = AppSettings {
+                language: LanguagePreference::English,
+                ..AppSettings::default()
+            };
+            let bridge = AppBridge::headless(settings);
+            let entry = sample_pin_entry(42);
+            pin_content(entry, bridge)
+        }
+    }
+
+    #[test]
+    fn headless_pin_content_mounts_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                HeadlessPinFixture,
+            >()))?;
+        app.wait_for("id:captr-smart-pin-42")?;
+        assert!(app.screen().matches("id:captr-smart-pin-42")?);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_pin_handles_empty_rgba_without_panicking() -> Result<(), Box<dyn std::error::Error>>
+    {
+        struct EmptyPinFixture;
+        impl Component for EmptyPinFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let entry = PinEntry {
+                    id: 99,
+                    rgba: Arc::from([]),
+                    pixel_size: PhysicalSize::new(0, 0),
+                    origin: LogicalPoint::new(0.0, 0.0),
+                    state: PinState::new(LogicalSize::new(100.0, 80.0)),
+                };
+                pin_content(entry, bridge)
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                EmptyPinFixture,
+            >()))?;
+        app.wait_for("id:captr-smart-pin-99")?;
+        Ok(())
+    }
+
+    #[test]
+    fn ocr_painter_handles_selected_hovered_and_marquee() {
+        let blocks = vec![
+            NormalizedTextBlock {
+                text: "Hello".to_string(),
+                normalized_bounds: LogicalRect::new(0.1, 0.1, 0.3, 0.2),
+                confidence: 0.99,
+            },
+            NormalizedTextBlock {
+                text: "World".to_string(),
+                normalized_bounds: LogicalRect::new(0.5, 0.1, 0.3, 0.2),
+                confidence: 0.98,
+            },
+        ];
+        let mut layer =
+            OcrLayerState::from_blocks(&blocks, LogicalRect::new(0.0, 0.0, 200.0, 100.0));
+        layer.toggle_box(0);
+        layer.update_marquee(LogicalRect::new(10.0, 10.0, 80.0, 40.0));
+
+        let drawing = paint_ocr_overlay(&layer).finish();
+        assert!(!drawing.ops.is_empty());
+    }
 }
