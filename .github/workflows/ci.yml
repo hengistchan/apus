@@ -32,12 +32,19 @@ jobs:
         run: cargo clippy -p captr-core -p captr-platform --all-targets -- -D warnings
       - name: Test captr-core and captr-platform (non-macOS)
         run: cargo test -p captr-core -p captr-platform
-      - name: Verify captr-core has zero GPUI or OS dependencies
+      - name: Verify captr-core has zero UI framework or OS dependencies
         run: |
           TREE=$(cargo tree -p captr-core)
           echo "$TREE"
-          if echo "$TREE" | grep -E "gpui|objc2|core-graphics|raw-window-handle"; then
-            echo "ERROR: captr-core must remain 100% pure Rust without GPUI or OS crates."
+          if echo "$TREE" | grep -E "nsh-|gpui|objc2|core-graphics|raw-window-handle"; then
+            echo "ERROR: captr-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
+            exit 1
+          fi
+      - name: Verify captr-platform has zero UI framework dependencies
+        run: |
+          TREE=$(cargo tree -p captr-platform)
+          if echo "$TREE" | grep -E "nsh-|gpui"; then
+            echo "ERROR: captr-platform must not depend on NSH or GPUI UI framework crates."
             exit 1
           fi
 
@@ -57,7 +64,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --workspace
-      - name: Check gpui-fast feature
+      - name: Verify captr-platform has zero UI framework dependencies
         run: |
-          cargo check --workspace --features gpui-fast
-          cargo check -p captr-app --no-default-features --features gpui-fast
+          TREE=$(cargo tree -p captr-platform)
+          if echo "$TREE" | grep -E "nsh-|gpui"; then
+            echo "ERROR: captr-platform must not depend on NSH or GPUI UI framework crates."
+            exit 1
+          fi

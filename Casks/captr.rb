@@ -7,7 +7,7 @@ cask "captr" do
 
   url "https://github.com/hengistchan/captr/releases/download/v#{version}/Captr-v#{version}-macos-#{arch}.dmg"
   name "Captr"
-  desc "Ultra-fast GPU-accelerated screenshot and screen recording app built with Rust and GPUI"
+  desc "Ultra-fast native screenshot and screen recording app built with Rust and Native Shell (NSH)"
   homepage "https://github.com/hengistchan/captr"
 
   depends_on macos: :sequoia

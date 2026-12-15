@@ -4,14 +4,14 @@
 
 **截取、录屏、标注、离线识字、悬浮贴图 —— 一气呵成。**
 
-一款基于 **Rust** 与 **[`gpui-kit`](https://gpui-kit.com)** 打造的开源、GPU 加速现代桌面截图与录屏应用。<br/>
-专为 macOS 15+ 深度打磨，架构上已为社区扩展 Windows / Linux 后端做好准备。
+一款基于 **Rust** 与 **Native Shell (NSH)** 打造的开源、原生极速现代桌面截图与录屏应用。<br/>
+专为 macOS 15+ 深度打磨，架构上已为跨平台（Windows / Linux）后端与未来 TSX 扩展做好准备。
 
 [English](./README.md) · [简体中文](./README.zh-CN.md)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE-MIT)
 [![Platform: macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181B.svg)](#快速上手)
-[![Built with Rust & GPUI](https://img.shields.io/badge/Rust-GPUI-orange.svg)](https://gpui-kit.com)
+[![Built with Rust & NSH](https://img.shields.io/badge/Rust-NSH-orange.svg)](#架构概览)
 
 <br/>
 
@@ -150,22 +150,25 @@ cargo run -p captr-app
 Captr 采用严格的单向 Crate 依赖边界，确保核心领域逻辑零 OS/UI 依赖、100% 可单测，同时方便社区贡献跨平台后端：
 
 ```text
+nsh.json        # NSH v0.9.0 应用清单（权限能力声明、菜单栏 Accessory 策略与未来 TSX 扩展入口）
 crates/
 ├── core/       # 纯 Rust 领域逻辑（坐标换算、智能吸附、矢量标注与模糊、滚动拼接、GIF 差分、OCR/贴图状态机）
 ├── platform/   # 跨平台 Trait 抽象与 macOS 15+ 实现（ScreenCaptureKit / SCRecordingOutput / objc2 / Apple Vision）
-└── app/        # 基于 gpui-kit 的 GPUI 视图与编排（支持可选 `gpui-fast` feature）
+└── app/        # 基于 Native Shell (NSH v0.9.0) 的纯 Rust 视图、AppBridge 控制器与 nsh-testing 无头 UI 测试
 scripts/
 └── bundle-macos.sh
 ```
 
 ```bash
-# 运行全部单元测试与 Metal 离屏视觉 & 性能 E2E 测试
+# 运行全部单元测试与 NSH 无头 UI 测试
 cargo test --workspace
 
 # 格式化与严格 Clippy 检查
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+`captr-app` 当前以纯 Rust 模式运行在 `nsh-platform-macos`（AppKit + Core Animation + CoreText）上，并通过 `AppBridge`（`crates/app/src/bridge.rs`）与 `nsh.json` 预留了 `#[native_module]` 扩展边界，未来无需重写核心与平台层即可无缝接入 TSX 视图或社区扩展。
 
 欢迎共建 **Windows** / **Linux** 后端！所有系统能力均收敛在 `crates/platform/src/traits.rs` 中，详见 [CONTRIBUTING.md](./CONTRIBUTING.md) 与 [AGENTS.md](./AGENTS.md)。
 

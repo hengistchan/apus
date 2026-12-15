@@ -4,14 +4,14 @@
 
 **Snap, record, annotate, extract text, and pin — in a blink.**
 
-An open-source, GPU-accelerated desktop screenshot & screen recording app built with **Rust** and **[`gpui-kit`](https://gpui-kit.com)**.<br/>
-Crafted for macOS 15+ today, architected cleanly for Windows and Linux tomorrow.
+An open-source, ultra-fast native desktop screenshot & screen recording app built with **Rust** and **Native Shell (NSH)**.<br/>
+Crafted for macOS 15+ today, architected cleanly for Windows, Linux, and future TSX extensibility.
 
 [English](./README.md) · [简体中文](./README.zh-CN.md)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE-MIT)
 [![Platform: macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181B.svg)](#quick-start)
-[![Built with Rust & GPUI](https://img.shields.io/badge/Rust-GPUI-orange.svg)](https://gpui-kit.com)
+[![Built with Rust & NSH](https://img.shields.io/badge/Rust-NSH-orange.svg)](#architecture)
 
 <br/>
 
@@ -150,22 +150,25 @@ cargo run -p captr-app
 Captr enforces a strict, clean crate DAG so platform backends stay isolated and domain logic stays 100% testable without a display server:
 
 ```text
+nsh.json        # NSH v0.9.0 app manifest (capabilities, accessory policy, TSX extension hook)
 crates/
 ├── core/       # Pure Rust domain logic (coords, Smart Snap, annotations, scroll stitching, GIF delta, OCR/Pin state)
 ├── platform/   # Cross-platform OS traits + macOS 15+ backend (ScreenCaptureKit, SCRecordingOutput, objc2, Vision)
-└── app/        # GPUI views & orchestration built with gpui-kit (optional `gpui-fast` feature)
+└── app/        # Native Shell (NSH v0.9.0) Pure Rust views, AppBridge controller & nsh-testing headless UI tests
 scripts/
 └── bundle-macos.sh
 ```
 
 ```bash
-# Run all unit tests + offscreen Metal visual & performance E2E tests
+# Run all unit tests + NSH headless UI tests
 cargo test --workspace
 
 # Check formatting and strict Clippy lints
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+`captr-app` runs in Pure Rust mode on `nsh-platform-macos` (AppKit + Core Animation + CoreText) with `AppBridge` (`crates/app/src/bridge.rs`) and `nsh.json` structured so future TSX views or community extensions can bind cleanly via `#[native_module]` without rewriting core or platform code.
 
 Want to contribute a **Windows** or **Linux** backend? All OS integrations sit behind clean traits in `crates/platform/src/traits.rs` — see [CONTRIBUTING.md](./CONTRIBUTING.md) and [AGENTS.md](./AGENTS.md).
 

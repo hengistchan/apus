@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds a release macOS .app bundle for Captr (menu-bar-only LSUIElement app)
-# at target/bundle/Captr.app. Signs with `CAPTR_SIGN_IDENTITY` when provided
-# (e.g. a Developer ID Application or local self-signed Code Signing identity so
-# macOS TCC permissions persist across upgrades), or falls back to ad-hoc `-`.
+# Builds a release macOS .app bundle for Captr (menu-bar-only LSUIElement app,
+# powered by NSH v0.9.0) at target/bundle/Captr.app. Keeps bundle metadata
+# aligned with `nsh.json` (`com.captr.app`, macOS 15.0+, accessory activation
+# policy) while adding macOS TCC usage descriptions and cross-arch CI support.
+# (Local developers can also explore `nsh package --target macos`; this script
+# remains the canonical packager for GitHub Actions releases.)
+#
+# Signs with `CAPTR_SIGN_IDENTITY` when provided (e.g. a Developer ID
+# Application or local self-signed Code Signing identity so macOS TCC
+# permissions persist across upgrades), or falls back to ad-hoc `-`.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Captr"
