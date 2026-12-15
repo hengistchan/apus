@@ -38,8 +38,12 @@ const PREVIEW_W: f32 = 740.0;
 const PREVIEW_H: f32 = 540.0;
 const PREVIEW_MIN_W: f32 = 580.0;
 const PREVIEW_MIN_H: f32 = 440.0;
-const PREVIEW_DECODE_MAX_WIDTH: u32 = 1_280;
-const PREVIEW_DECODE_MAX_FRAMES: usize = 300;
+const PREVIEW_DECODE_MAX_WIDTH: u32 = 640;
+const PREVIEW_DECODE_MAX_FRAMES: usize = 60;
+/// Hard heap budget (96 MiB) for decoded RGBA8 preview frames as a safety
+/// backstop; `640×640×4 × 60 = 93.75 MiB` fits worst-case square recordings
+/// across the full timeline without mid-video truncation.
+const PREVIEW_MAX_MEMORY_BYTES: usize = 96 * 1024 * 1024;
 const PREBAKE_INITIAL_DELAY: Duration = Duration::from_millis(1_500);
 const PREBAKE_DEBOUNCE: Duration = Duration::from_millis(300);
 const PREBAKE_MAX_DURATION_MS: u64 = 10_000;
@@ -989,6 +993,7 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
         spawn(async move {
             let res = blocking(move || {
                 let mut cursor_ms = 0u64;
+                let mut decoded_bytes: usize = 0;
                 load_recording_preview_stream(
                     &path_bg,
                     PREVIEW_DECODE_MAX_WIDTH,
@@ -997,17 +1002,27 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
                         if !alive_bg.load(Ordering::Acquire) {
                             return false;
                         }
-                        if pf.size.width > 0 && pf.size.height > 0 {
-                            let expected =
-                                usize::try_from(pf.size.width * pf.size.height * 4).unwrap_or(0);
-                            if pf.rgba.len() == expected {
-                                let src = ImageSrc::rgba(pf.size.width, pf.size.height, pf.rgba);
-                                if let Ok(mut buf) = queue_bg.lock() {
-                                    buf.push(DecodedPreviewFrame {
-                                        timestamp_ms: cursor_ms,
-                                        src,
-                                    });
-                                }
+                        let expected = usize::try_from(pf.size.width).ok().and_then(|w| {
+                            usize::try_from(pf.size.height)
+                                .ok()
+                                .and_then(|h| w.checked_mul(h)?.checked_mul(4))
+                        });
+                        if pf.size.width > 0
+                            && pf.size.height > 0
+                            && expected == Some(pf.rgba.len())
+                        {
+                            if decoded_bytes.saturating_add(pf.rgba.len())
+                                > PREVIEW_MAX_MEMORY_BYTES
+                            {
+                                return false;
+                            }
+                            decoded_bytes = decoded_bytes.saturating_add(pf.rgba.len());
+                            let src = ImageSrc::rgba(pf.size.width, pf.size.height, pf.rgba);
+                            if let Ok(mut buf) = queue_bg.lock() {
+                                buf.push(DecodedPreviewFrame {
+                                    timestamp_ms: cursor_ms,
+                                    src,
+                                });
                             }
                         }
                         cursor_ms = cursor_ms.saturating_add(pf.delay_ms.max(16));

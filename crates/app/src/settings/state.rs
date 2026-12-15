@@ -14,7 +14,7 @@ use captr_platform::{
 use nsh_core::element::desktop::{
     launch_at_login, quit, set_launch_at_login, unregister_all_global_shortcuts,
 };
-use nsh_core::prelude::{KeyEvent, Signal, blocking, signal, spawn};
+use nsh_core::prelude::{KeyEvent, Owner, Signal, blocking, signal, spawn};
 
 use crate::bridge::AppBridge;
 use crate::diagnostics;
@@ -62,6 +62,8 @@ pub(crate) struct PrefsState {
     pub accessibility_granted: Signal<bool>,
     pub microphone_granted: Signal<bool>,
     update_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    /// Monotonic sequence number guarding async update install / cancel races.
+    update_seq: Signal<u64>,
 }
 
 impl PrefsState {
@@ -70,7 +72,7 @@ impl PrefsState {
     #[must_use]
     pub(crate) fn new(bridge: AppBridge) -> Self {
         let initial_settings = bridge.settings.get_untracked();
-        let initial_note = if captr_platform::startup_hotkey_failed() {
+        let initial_note = if bridge.startup_hotkey_failed.get_untracked() {
             let lang = resolve_language(initial_settings.language);
             let label = initial_settings.capture_hotkey.display_label();
             Some(fmt_hotkey_failed(lang, &label))
@@ -100,7 +102,24 @@ impl PrefsState {
             accessibility_granted: signal(ax_ok),
             microphone_granted: signal(mic_ok),
             update_cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
+            update_seq: signal(0),
         };
+
+        // Surface async startup hotkey registration failures if they resolve
+        // after Preferences opens.
+        let state_hk = state.clone();
+        nsh_core::prelude::effect(move || {
+            if state_hk.bridge.startup_hotkey_failed.get()
+                && state_hk.status_note.get_untracked().is_none()
+            {
+                let cur = state_hk.bridge.settings.get_untracked();
+                let lang = resolve_language(cur.language);
+                let label = cur.capture_hotkey.display_label();
+                state_hk
+                    .status_note
+                    .set(Some(fmt_hotkey_failed(lang, &label)));
+            }
+        });
 
         // Query NSH desktop login-item status asynchronously (no-op in headless tests).
         let state_login = state.clone();
@@ -179,30 +198,62 @@ impl PrefsState {
             return;
         }
 
-        if let Some(services) = &self.bridge.services {
-            let result = match target {
-                HotkeyTarget::Capture => services.overlay.set_capture_hotkey(hotkey),
-                HotkeyTarget::Record => services.overlay.set_record_hotkey(hotkey),
-            };
-            let _ = services.overlay.set_hotkeys_suspended(false);
-            if let Err(err) = result {
-                tracing::warn!(error = %err, hotkey = %label, "failed to register custom hotkey");
-                self.recording_target.set(None);
-                self.bridge.sync_global_shortcuts();
-                self.status_note.set(Some(fmt_hotkey_failed(lang, &label)));
-                return;
-            }
+        self.recording_target.set(None);
+
+        // In headless tests (no platform services), persist directly without
+        // awaiting an OS global-shortcut daemon.
+        if self.bridge.services.is_none() {
+            self.bridge.update_settings(|s| match target {
+                HotkeyTarget::Capture => s.capture_hotkey = hotkey,
+                HotkeyTarget::Record => s.record_hotkey = hotkey,
+            });
+            self.status_note.set(Some(match target {
+                HotkeyTarget::Capture => fmt_hotkey_updated(lang, &label),
+                HotkeyTarget::Record => fmt_record_hotkey_updated(lang, &label),
+            }));
+            return;
         }
 
-        self.recording_target.set(None);
-        self.bridge.update_settings(|s| match target {
-            HotkeyTarget::Capture => s.capture_hotkey = hotkey,
-            HotkeyTarget::Record => s.record_hotkey = hotkey,
+        let (next_capture, next_record) = match target {
+            HotkeyTarget::Capture => (hotkey, current.record_hotkey),
+            HotkeyTarget::Record => (current.capture_hotkey, hotkey),
+        };
+        let (cap_answer, rec_answer) = self
+            .bridge
+            .register_shortcuts_for(next_capture, next_record);
+
+        let state = self.clone();
+        let prefs_owner = Owner::current();
+        self.bridge.spawn_detached(async move {
+            let cap_ok = cap_answer.await;
+            let rec_ok = rec_answer.await;
+            let target_ok = match target {
+                HotkeyTarget::Capture => cap_ok,
+                HotkeyTarget::Record => rec_ok,
+            };
+            if !target_ok {
+                tracing::warn!(hotkey = %label, "failed to register custom NSH global shortcut");
+                state.bridge.sync_global_shortcuts();
+                if prefs_owner.is_live() {
+                    state.status_note.set(Some(fmt_hotkey_failed(lang, &label)));
+                }
+                return;
+            }
+
+            state.bridge.startup_hotkey_failed.set(!cap_ok || !rec_ok);
+            state
+                .bridge
+                .update_settings_without_shortcut_resync(|s| match target {
+                    HotkeyTarget::Capture => s.capture_hotkey = hotkey,
+                    HotkeyTarget::Record => s.record_hotkey = hotkey,
+                });
+            if prefs_owner.is_live() {
+                state.status_note.set(Some(match target {
+                    HotkeyTarget::Capture => fmt_hotkey_updated(lang, &label),
+                    HotkeyTarget::Record => fmt_record_hotkey_updated(lang, &label),
+                }));
+            }
         });
-        self.status_note.set(Some(match target {
-            HotkeyTarget::Capture => fmt_hotkey_updated(lang, &label),
-            HotkeyTarget::Record => fmt_record_hotkey_updated(lang, &label),
-        }));
     }
 
     /// Resets `target` back to its built-in default shortcut.
@@ -412,6 +463,8 @@ impl PrefsState {
         ) {
             return;
         }
+        let seq = self.update_seq.get_untracked().wrapping_add(1);
+        self.update_seq.set(seq);
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.update_cancel.lock() {
             *guard = Arc::clone(&cancel);
@@ -431,10 +484,12 @@ impl PrefsState {
         spawn(async move {
             loop {
                 nsh_core::prelude::timer(std::time::Duration::from_millis(200)).await;
-                if !matches!(
-                    state_poll.update_state.get_untracked(),
-                    UpdateCheckState::Downloading(_)
-                ) {
+                if state_poll.update_seq.get_untracked() != seq
+                    || !matches!(
+                        state_poll.update_state.get_untracked(),
+                        UpdateCheckState::Downloading(_)
+                    )
+                {
                     break;
                 }
                 if let Ok(guard) = progress_reader.lock() {
@@ -443,6 +498,7 @@ impl PrefsState {
             }
         });
 
+        let cancel_check = Arc::clone(&cancel);
         spawn(async move {
             let result = blocking(move || {
                 download_update(
@@ -457,6 +513,10 @@ impl PrefsState {
                 )
             })
             .await;
+
+            if state.update_seq.get_untracked() != seq || cancel_check.load(Ordering::Acquire) {
+                return;
+            }
 
             match result {
                 Ok(Ok(staged)) => {
@@ -488,8 +548,10 @@ impl PrefsState {
 
     /// Cancels an active update download.
     pub(crate) fn cancel_update_install(&self) {
+        let next_seq = self.update_seq.get_untracked().wrapping_add(1);
+        self.update_seq.set(next_seq);
         if let Ok(guard) = self.update_cancel.lock() {
-            guard.store(true, Ordering::Relaxed);
+            guard.store(true, Ordering::Release);
         }
         if let UpdateCheckState::Downloading(info) = self.update_state.get_untracked() {
             self.update_state.set(UpdateCheckState::Available(info));

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use captr_app::bridge::SharedSettings;
 use captr_app::diagnostics;
+#[cfg(target_os = "macos")]
 use captr_app::theme::to_nsh_appearance;
 
 fn main() -> ExitCode {

@@ -136,11 +136,23 @@ pub fn overlay_display_content(ctrl: OverlayController) -> AnyElement {
     });
 
     // Frozen Retina backdrop image sized to exact display logical bounds.
-    let backdrop_src = ImageSrc::rgba(
-        ctrl.pixel_size.width.max(1),
-        ctrl.pixel_size.height.max(1),
-        ctrl.rgba_backdrop.clone(),
-    )
+    let expected_len = usize::try_from(ctrl.pixel_size.width).ok().and_then(|w| {
+        usize::try_from(ctrl.pixel_size.height)
+            .ok()
+            .and_then(|h| w.checked_mul(h)?.checked_mul(4))
+    });
+    let backdrop_src = if ctrl.pixel_size.width > 0
+        && ctrl.pixel_size.height > 0
+        && expected_len == Some(ctrl.rgba_backdrop.len())
+    {
+        ImageSrc::rgba(
+            ctrl.pixel_size.width,
+            ctrl.pixel_size.height,
+            ctrl.rgba_backdrop.clone(),
+        )
+    } else {
+        ImageSrc::rgba(1, 1, vec![0, 0, 0, 0])
+    }
     .size(size(px(logical_w), px(logical_h)));
 
     let ctrl_paint = ctrl.clone();

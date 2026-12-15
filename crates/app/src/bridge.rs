@@ -26,14 +26,13 @@ use captr_core::window::WindowSnapshot;
 use captr_platform::{
     CapturedFrame, PermissionStatus, PlatformError, PlatformServices, default_services,
 };
-use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{
     MenuItem, quit, register_global_shortcut, set_tray, tray, unregister_all_global_shortcuts,
-    unregister_global_shortcut,
 };
+use nsh_core::element::{Answer, ImageSrc};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::{
-    Signal, blocking, effect, pick_paths, pick_save_path, set_clipboard_text, signal, spawn,
+    Owner, Signal, blocking, pick_paths, pick_save_path, set_clipboard_text, signal, spawn,
 };
 
 use crate::diagnostics;
@@ -352,8 +351,6 @@ pub struct AppBridge {
     next_id: Arc<AtomicU64>,
     /// Re-entrancy guard preventing overlapping `ScreenCaptureKit` snapshots.
     capture_in_flight: Arc<AtomicBool>,
-    /// Tracks whether the global `Escape` overlay cancel shortcut is registered.
-    escape_shortcut_registered: Arc<AtomicBool>,
 }
 
 impl AppBridge {
@@ -399,7 +396,6 @@ impl AppBridge {
             startup_hotkey_failed: signal(false),
             next_id: Arc::new(AtomicU64::new(1)),
             capture_in_flight: Arc::new(AtomicBool::new(false)),
-            escape_shortcut_registered: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -418,6 +414,24 @@ impl AppBridge {
     /// Mutates persistent settings, notifies reactive subscribers, and re-syncs
     /// NSH theme, diagnostics, global shortcuts, and tray menu labels.
     pub fn update_settings(&self, f: impl FnOnce(&mut AppSettings)) -> AppSettings {
+        self.update_settings_inner(f, true)
+    }
+
+    /// Mutates persistent settings without re-registering global shortcuts
+    /// (used after `register_shortcuts_for` has already applied and verified
+    /// the new keystrokes).
+    pub fn update_settings_without_shortcut_resync(
+        &self,
+        f: impl FnOnce(&mut AppSettings),
+    ) -> AppSettings {
+        self.update_settings_inner(f, false)
+    }
+
+    fn update_settings_inner(
+        &self,
+        f: impl FnOnce(&mut AppSettings),
+        resync_shortcuts: bool,
+    ) -> AppSettings {
         let updated = self.shared_settings.update(f);
         let prev = self.settings.get_untracked();
         self.settings.set(updated.clone());
@@ -428,8 +442,9 @@ impl AppBridge {
         if prev.diagnostics_enabled != updated.diagnostics_enabled {
             diagnostics::set_diagnostics_enabled(updated.diagnostics_enabled);
         }
-        if prev.capture_hotkey != updated.capture_hotkey
-            || prev.record_hotkey != updated.record_hotkey
+        if resync_shortcuts
+            && (prev.capture_hotkey != updated.capture_hotkey
+                || prev.record_hotkey != updated.record_hotkey)
         {
             self.sync_global_shortcuts();
         }
@@ -442,21 +457,26 @@ impl AppBridge {
         updated
     }
 
+    /// Spawns an async task under a detached NSH [`Owner`] so closing a transient
+    /// window (such as the capture overlay) never cancels post-close work like
+    /// clipboard writes, save dialogs, or OS permission prompts.
+    pub fn spawn_detached(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        Owner::detached().run(|| {
+            drop(spawn(future));
+        });
+    }
+
     /// Initializes NSH theme, prewarms `ScreenCaptureKit` (when permitted),
-    /// registers NSH global hotkeys, wires the overlay global `Escape` cancel
-    /// shortcut, and configures the NSH menu-bar tray.
+    /// registers NSH global hotkeys, and configures the NSH menu-bar tray.
+    ///
+    /// Escape handling is intentionally kept window-scoped inside the overlay
+    /// (`OverlayController::handle_escape`) rather than registered as a global
+    /// Carbon hotkey so pressing Escape peels back layers cleanly (text edit →
+    /// OCR → active annotation tool → close overlay).
     pub fn bootstrap_shell(&self) {
         apply_theme_preference(self.theme_pref.get_untracked());
         self.sync_global_shortcuts();
         self.sync_tray();
-
-        // Register a global Escape shortcut while the capture overlay is active
-        // so pressing Esc cancels capture even if another app has focus.
-        let bridge_esc = self.clone();
-        effect(move || {
-            let active = bridge_esc.overlay_session.get().is_some();
-            bridge_esc.set_escape_shortcut_enabled(active);
-        });
 
         // Prewarm ScreenCaptureKit display metadata off the main thread when
         // Screen Recording is already granted so the first capture hits cache.
@@ -470,58 +490,50 @@ impl AppBridge {
         }
     }
 
-    /// Registers or unregisters the global `Escape` shortcut used to cancel an
-    /// active capture overlay even when another application holds focus.
-    pub fn set_escape_shortcut_enabled(&self, enabled: bool) {
-        if enabled {
-            if self
-                .escape_shortcut_registered
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                let bridge = self.clone();
-                drop(register_global_shortcut("escape", move || {
-                    bridge.close_overlay();
-                }));
-            }
-        } else if self
-            .escape_shortcut_registered
-            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            unregister_global_shortcut("escape");
-        }
+    /// Registers `capture_hotkey` and `record_hotkey` under a detached NSH
+    /// [`Owner`] (so closing Preferences never unregisters them) and returns
+    /// the raw `(capture_ok, record_ok)` registration answers.
+    pub fn register_shortcuts_for(
+        &self,
+        capture_hotkey: Hotkey,
+        record_hotkey: Hotkey,
+    ) -> (Answer<bool>, Answer<bool>) {
+        let capture_keystroke = hotkey_to_nsh_keystroke(capture_hotkey);
+        let record_keystroke = hotkey_to_nsh_keystroke(record_hotkey);
+        let bridge_cap = self.clone();
+        let bridge_rec = self.clone();
+
+        let (capture_answer, record_answer) = Owner::detached().run(|| {
+            unregister_all_global_shortcuts();
+            let cap = register_global_shortcut(&capture_keystroke, move || {
+                bridge_cap.start_capture(OverlayMode::Screenshot);
+            });
+            let rec = register_global_shortcut(&record_keystroke, move || {
+                bridge_rec.trigger_record_shortcut();
+            });
+            (cap, rec)
+        });
+
+        tracing::info!(
+            capture = %capture_keystroke,
+            record = %record_keystroke,
+            "registered NSH global shortcuts"
+        );
+        (capture_answer, record_answer)
     }
 
     /// Registers `capture_hotkey` and `record_hotkey` via NSH's built-in
     /// desktop global shortcut API and tracks registration failures on
     /// [`Self::startup_hotkey_failed`].
     pub fn sync_global_shortcuts(&self) {
-        unregister_all_global_shortcuts();
-        self.escape_shortcut_registered
-            .store(false, Ordering::Release);
         let current = self.settings.get_untracked();
-
-        let capture_keystroke = hotkey_to_nsh_keystroke(current.capture_hotkey);
-        let bridge_cap = self.clone();
-        let capture_answer = register_global_shortcut(&capture_keystroke, move || {
-            bridge_cap.start_capture(OverlayMode::Screenshot);
-        });
-
-        let record_keystroke = hotkey_to_nsh_keystroke(current.record_hotkey);
-        let bridge_rec = self.clone();
-        let record_answer = register_global_shortcut(&record_keystroke, move || {
-            bridge_rec.trigger_record_shortcut();
-        });
-
-        if self.overlay_session.get_untracked().is_some() {
-            self.set_escape_shortcut_enabled(true);
-        }
+        let cap_label = hotkey_to_nsh_keystroke(current.capture_hotkey);
+        let rec_label = hotkey_to_nsh_keystroke(current.record_hotkey);
+        let (capture_answer, record_answer) =
+            self.register_shortcuts_for(current.capture_hotkey, current.record_hotkey);
 
         let failed_sig = self.startup_hotkey_failed;
-        let cap_label = capture_keystroke.clone();
-        let rec_label = record_keystroke.clone();
-        spawn(async move {
+        self.spawn_detached(async move {
             let cap_ok = capture_answer.await;
             let rec_ok = record_answer.await;
             let any_failed = !cap_ok || !rec_ok;
@@ -539,12 +551,6 @@ impl AppBridge {
                 );
             }
         });
-
-        tracing::info!(
-            capture = %capture_keystroke,
-            record = %record_keystroke,
-            "registered NSH global shortcuts"
-        );
     }
 
     /// Configures or refreshes the NSH system tray / macOS menu-bar icon and menu.

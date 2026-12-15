@@ -1173,10 +1173,11 @@ impl OverlayController {
             return;
         };
         let bridge = self.bridge.clone();
+        let bridge_task = bridge.clone();
         bridge.close_overlay();
-        spawn(async move {
+        bridge.spawn_detached(async move {
             let res = blocking(move || {
-                bridge.copy_rgba_image(img.size.width, img.size.height, &img.rgba)
+                bridge_task.copy_rgba_image(img.size.width, img.size.height, &img.rgba)
             })
             .await;
             if let Ok(Err(err)) = res {
@@ -1194,16 +1195,22 @@ impl OverlayController {
             return;
         };
         let bridge = self.bridge.clone();
+        let bridge_task = bridge.clone();
         let default_name = default_screenshot_filename();
         bridge.close_overlay();
-        spawn(async move {
-            let chosen: Option<PathBuf> = match bridge
+        bridge.spawn_detached(async move {
+            let chosen: Option<PathBuf> = match bridge_task
                 .prompt_save_file(&default_name, "PNG Image", &["png"])
                 .await
             {
                 Ok(Some(path)) => Some(path),
                 Ok(None) => None,
-                Err(_) => Some(bridge.shared_settings.save_directory().join(&default_name)),
+                Err(_) => Some(
+                    bridge_task
+                        .shared_settings
+                        .save_directory()
+                        .join(&default_name),
+                ),
             };
             if let Some(path) = chosen {
                 let res = blocking(move || save_rgba_as_png(&img.rgba, img.size, &path)).await;
@@ -1397,10 +1404,11 @@ impl OverlayController {
                     opt.audio.capture_microphone = true;
                 });
             } else {
-                let lang = resolve_language(self.bridge.settings.get_untracked().language);
-                self.show_toast(strings(lang).rec_mic_denied, ToastKind::Info, 2200);
+                tracing::info!(
+                    "microphone permission not granted; closing overlay to request access"
+                );
                 self.bridge.close_overlay();
-                spawn(async move {
+                self.bridge.spawn_detached(async move {
                     let _ = blocking(move || services.permissions.request_microphone()).await;
                 });
             }
@@ -1428,10 +1436,11 @@ impl OverlayController {
                     opt.show_keystrokes = true;
                 });
             } else {
-                let lang = resolve_language(self.bridge.settings.get_untracked().language);
-                self.show_toast(strings(lang).rec_keystrokes_denied, ToastKind::Info, 2200);
+                tracing::info!(
+                    "accessibility permission not granted; closing overlay to request access"
+                );
                 self.bridge.close_overlay();
-                spawn(async move {
+                self.bridge.spawn_detached(async move {
                     let _ = blocking(move || services.permissions.request_accessibility()).await;
                 });
             }
