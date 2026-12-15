@@ -17,12 +17,14 @@ mod toolbar;
 mod ui;
 
 use nsh_base::{tab, tabs};
-use nsh_core::desktop::{WindowKind, WindowPosition};
+use nsh_core::desktop::{
+    TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition,
+};
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::geometry::Axis;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, KeyEvent, ParentElement,
-    Styled, dynamic, effect, px, scroll, size, text, view,
+    Styled, dynamic, effect, point, px, scroll, size, text, view,
 };
 
 use crate::bridge::AppBridge;
@@ -33,7 +35,10 @@ use self::permissions::render_permissions_tab;
 use self::shortcuts::render_shortcuts_tab;
 use self::state::{PrefsState, UpdateCheckState};
 use self::toolbar::render_toolbar_tab;
-use self::ui::PrefsPalette;
+use self::ui::{
+    ICON_CIRCLE_CHECK, ICON_KEYBOARD, ICON_PAINTBRUSH, ICON_SHIELD_CHECK, ICON_SLIDERS_HORIZONTAL,
+    PrefsPalette, svg_icon,
+};
 
 /// Active top-toolbar tab in the Preferences window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +61,14 @@ pub fn preferences_host(bridge: AppBridge) -> AnyElement {
     let bridge_close = bridge.clone();
     let bridge_content = bridge.clone();
 
+    let mut title_bar = TitleBarOptions::default();
+    title_bar.style = TitleBarStyle::Hidden;
+    title_bar.controls_offset = Some(point(px(14.0), px(12.0)));
+
+    let mut attrs = WindowAttributes::default();
+    attrs.title_bar = Some(title_bar);
+    attrs.min_size = Some(Some(size(px(580.0), px(480.0))));
+
     desktop_window()
         .id("captr-preferences")
         .kind(WindowKind::Normal)
@@ -63,6 +76,7 @@ pub fn preferences_host(bridge: AppBridge) -> AnyElement {
             let lang = resolve_language(settings_sig.get().language);
             strings(lang).prefs_window_title.to_string()
         })
+        .attributes(attrs)
         .default_position(WindowPosition::Center)
         .default_size(size(px(640.0), px(576.0)))
         .open(open_sig)
@@ -141,6 +155,7 @@ fn render_toolbar(state: PrefsState) -> AnyElement {
         .flex_shrink_0()
         .w_full()
         .py(px(10.0))
+        .window_drag(true)
         .flex_col()
         .items_center()
         .gap(px(8.0))
@@ -157,45 +172,56 @@ fn render_toolbar(state: PrefsState) -> AnyElement {
             .text_color(move || PrefsPalette::resolve(theme_sig.get()).foreground),
         )
         .child(
-            tabs()
-                .orientation(Some(Axis::Horizontal))
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(nav_tab_item(
-                    "tab-general",
-                    PreferencesTab::General,
-                    active_tab_sig,
-                    state.clone(),
-                    move || strings(resolve_language(settings_sig.get().language)).nav_general,
-                ))
-                .child(nav_tab_item(
-                    "tab-toolbar",
-                    PreferencesTab::Toolbar,
-                    active_tab_sig,
-                    state.clone(),
-                    move || strings(resolve_language(settings_sig.get().language)).nav_toolbar,
-                ))
-                .child(nav_tab_item(
-                    "tab-permissions",
-                    PreferencesTab::Permissions,
-                    active_tab_sig,
-                    state.clone(),
-                    move || strings(resolve_language(settings_sig.get().language)).nav_permissions,
-                ))
-                .child(nav_tab_item(
-                    "tab-shortcuts",
-                    PreferencesTab::Shortcuts,
-                    active_tab_sig,
-                    state,
-                    move || strings(resolve_language(settings_sig.get().language)).nav_shortcuts,
-                )),
+            view().window_drag(false).child(
+                tabs()
+                    .orientation(Some(Axis::Horizontal))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(nav_tab_item(
+                        "tab-general",
+                        ICON_SLIDERS_HORIZONTAL,
+                        PreferencesTab::General,
+                        active_tab_sig,
+                        state.clone(),
+                        move || strings(resolve_language(settings_sig.get().language)).nav_general,
+                    ))
+                    .child(nav_tab_item(
+                        "tab-toolbar",
+                        ICON_PAINTBRUSH,
+                        PreferencesTab::Toolbar,
+                        active_tab_sig,
+                        state.clone(),
+                        move || strings(resolve_language(settings_sig.get().language)).nav_toolbar,
+                    ))
+                    .child(nav_tab_item(
+                        "tab-permissions",
+                        ICON_SHIELD_CHECK,
+                        PreferencesTab::Permissions,
+                        active_tab_sig,
+                        state.clone(),
+                        move || {
+                            strings(resolve_language(settings_sig.get().language)).nav_permissions
+                        },
+                    ))
+                    .child(nav_tab_item(
+                        "tab-shortcuts",
+                        ICON_KEYBOARD,
+                        PreferencesTab::Shortcuts,
+                        active_tab_sig,
+                        state,
+                        move || {
+                            strings(resolve_language(settings_sig.get().language)).nav_shortcuts
+                        },
+                    )),
+            ),
         )
         .into_element()
 }
 
 fn nav_tab_item(
     id: &'static str,
+    icon_markup: &'static str,
     target: PreferencesTab,
     active_tab_sig: nsh_core::prelude::Signal<PreferencesTab>,
     state: PrefsState,
@@ -205,7 +231,7 @@ fn nav_tab_item(
     tab()
         .test_id(id)
         .selected(move || active_tab_sig.get() == target)
-        .min_w(px(84.0))
+        .min_w(px(80.0))
         .px(px(12.0))
         .py(px(6.0))
         .rounded_md()
@@ -218,10 +244,20 @@ fn nav_tab_item(
             }
         })
         .hover(move |s| s.bg(move || PrefsPalette::resolve(theme_sig.get()).accent))
-        .flex_row()
+        .active(move |s| s.bg(move || PrefsPalette::resolve(theme_sig.get()).secondary_active))
+        .flex_col()
         .items_center()
         .justify_center()
+        .gap(px(4.0))
         .on_press(move |_: &()| state.select_tab(target))
+        .child(svg_icon(icon_markup, 16.0, move || {
+            let p = PrefsPalette::resolve(theme_sig.get());
+            if active_tab_sig.get() == target {
+                p.accent_foreground
+            } else {
+                p.muted_foreground
+            }
+        }))
         .child(
             text(label)
                 .text_xs()
@@ -303,11 +339,17 @@ fn render_footer(state: PrefsState) -> AnyElement {
                     );
                 }
                 UpdateCheckState::UpToDate => {
-                    status = status.child(
-                        text(format!("· {}", t.status_up_to_date))
-                            .text_xs()
-                            .text_color(move || PrefsPalette::resolve(theme_sig.get()).success),
-                    );
+                    status =
+                        status
+                            .child(text("·").text_xs().text_color(move || {
+                                PrefsPalette::resolve(theme_sig.get()).muted_foreground
+                            }))
+                            .child(svg_icon(ICON_CIRCLE_CHECK, 12.0, move || {
+                                PrefsPalette::resolve(theme_sig.get()).success
+                            }))
+                            .child(text(t.status_up_to_date).text_xs().text_color(move || {
+                                PrefsPalette::resolve(theme_sig.get()).success
+                            }));
                 }
                 UpdateCheckState::Available(info) => {
                     status = status.child(

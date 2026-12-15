@@ -15,8 +15,8 @@ use super::state::{
     HotkeyTarget, PrefsState, UpdateCheckState, format_save_display, shorten_home_path,
 };
 use super::ui::{
-    PrefsPalette, caption_text, external_link, form_row, keycap, outline_button, primary_button,
-    segment_button, styled_switch,
+    ICON_FOLDER, ICON_KEYBOARD, PrefsPalette, caption_text, external_link, form_row, keycap,
+    outline_button, outline_icon_button, primary_button, segment_button, styled_switch, svg_icon,
 };
 
 /// Renders the General Preferences tab reactively.
@@ -173,15 +173,27 @@ fn render_hotkey_recorder(
         .gap(px(8.0))
         .on_press(move |_: &()| state_click.toggle_recording_hotkey(target))
         .child(if is_recording {
-            text(t.hotkey_press_prompt)
-                .text_xs()
-                .text_color(move || PrefsPalette::resolve(theme_sig.get()).primary)
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(svg_icon(ICON_KEYBOARD, 14.0, move || {
+                    PrefsPalette::resolve(theme_sig.get()).primary
+                }))
+                .child(
+                    text(t.hotkey_press_prompt)
+                        .text_xs()
+                        .text_color(move || PrefsPalette::resolve(theme_sig.get()).primary),
+                )
                 .into_element()
         } else {
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .child(svg_icon(ICON_KEYBOARD, 14.0, move || {
+                    PrefsPalette::resolve(theme_sig.get()).muted_foreground
+                }))
                 .child(keycap(hotkey.display_label(), theme_sig))
                 .child(
                     text(t.hotkey_click_to_record)
@@ -276,8 +288,9 @@ fn render_save_location_row(
                         .text_color(move || PrefsPalette::resolve(theme_sig.get()).foreground),
                 ),
         )
-        .child(outline_button(
+        .child(outline_icon_button(
             "choose-save-dir-btn",
+            ICON_FOLDER,
             t.btn_choose_dir,
             false,
             theme_sig,

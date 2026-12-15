@@ -2,12 +2,46 @@
 
 use captr_core::settings::ThemePreference;
 use nsh_base::{button, link, switch};
+use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Hsla, IntoElement, ParentElement, SharedString,
-    Signal, Styled, px, rgba, text, view,
+    Signal, Styled, px, rgba, svg, text, view,
 };
 
 use crate::theme::SurfaceTheme;
+
+/// Inline Lucide-style monochrome SVG icons for Preferences tabs and controls.
+/// All icons use `stroke="currentColor"` so NSH renders them crisply at any
+/// scale factor while inheriting reactive [`PrefsPalette`] ink colors.
+pub(crate) const ICON_SLIDERS_HORIZONTAL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>"##;
+
+pub(crate) const ICON_PAINTBRUSH: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.622 17.897-10.68-2.913"/><path d="M18.376 2.622a1 1 0 1 1 3.002 3.002L17.36 9.643a.5.5 0 0 0 0 .707l.944.944a2.41 2.41 0 0 1 0 3.408l-.944.944a.5.5 0 0 1-.707 0L8.354 7.348a.5.5 0 0 1 0-.707l.944-.944a2.41 2.41 0 0 1 3.408 0l.944.944a.5.5 0 0 0 .707 0z"/><path d="M9 8c-1.804 2.71-3.97 3.46-6.583 3.948a.507.507 0 0 0-.302.819l7.32 8.883a1 1 0 0 0 1.185.204C12.735 20.405 16 16.792 16 15"/></svg>"##;
+
+pub(crate) const ICON_SHIELD_CHECK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>"##;
+
+pub(crate) const ICON_KEYBOARD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></svg>"##;
+
+pub(crate) const ICON_FOLDER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"##;
+
+pub(crate) const ICON_CHEVRON_UP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>"##;
+
+pub(crate) const ICON_CHEVRON_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##;
+
+pub(crate) const ICON_CIRCLE_CHECK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>"##;
+
+/// Renders a crisp inline vector icon at `size_px` with a reactive color closure.
+pub(crate) fn svg_icon(
+    markup: &'static str,
+    size_px: f32,
+    color: impl Fn() -> Hsla + 'static,
+) -> AnyElement {
+    svg(ImageSrc::svg_markup(markup))
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .text_color(color)
+        .into_element()
+}
 
 /// Resolved monochrome desktop palette for the Preferences window, reacting
 /// immediately to [`ThemePreference`] changes.
@@ -176,6 +210,77 @@ pub(crate) fn outline_button(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || PrefsPalette::resolve(theme_sig.get()).foreground),
         )
+        .into_element()
+}
+
+/// Secondary outline button with a leading monochrome SVG icon.
+pub(crate) fn outline_icon_button(
+    id: &str,
+    icon_markup: &'static str,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    theme_sig: Signal<ThemePreference>,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let label = label.into();
+    button()
+        .test_id(id)
+        .disabled(disabled)
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded_md()
+        .border_1()
+        .border_color(move || PrefsPalette::resolve(theme_sig.get()).border)
+        .bg(move || PrefsPalette::resolve(theme_sig.get()).secondary)
+        .hover(move |s| s.bg(move || PrefsPalette::resolve(theme_sig.get()).secondary_hover))
+        .active(move |s| s.bg(move || PrefsPalette::resolve(theme_sig.get()).secondary_active))
+        .disabled_style(|s| s.opacity(0.45))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .on_press(move |_: &()| on_press())
+        .child(svg_icon(icon_markup, 14.0, move || {
+            PrefsPalette::resolve(theme_sig.get()).foreground
+        }))
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || PrefsPalette::resolve(theme_sig.get()).foreground),
+        )
+        .into_element()
+}
+
+/// Compact square icon-only outline button built on `nsh_base::button`.
+pub(crate) fn icon_button(
+    id: &str,
+    icon_markup: &'static str,
+    accessibility_label: impl Into<SharedString>,
+    disabled: bool,
+    theme_sig: Signal<ThemePreference>,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    button()
+        .test_id(id)
+        .disabled(disabled)
+        .accessibility_label(Some(accessibility_label.into()))
+        .w(px(26.0))
+        .h(px(26.0))
+        .rounded_md()
+        .border_1()
+        .border_color(move || PrefsPalette::resolve(theme_sig.get()).border)
+        .bg(move || PrefsPalette::resolve(theme_sig.get()).secondary)
+        .hover(move |s| s.bg(move || PrefsPalette::resolve(theme_sig.get()).secondary_hover))
+        .active(move |s| s.bg(move || PrefsPalette::resolve(theme_sig.get()).secondary_active))
+        .disabled_style(|s| s.opacity(0.4))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .on_press(move |_: &()| on_press())
+        .child(svg_icon(icon_markup, 14.0, move || {
+            PrefsPalette::resolve(theme_sig.get()).foreground
+        }))
         .into_element()
 }
 

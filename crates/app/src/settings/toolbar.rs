@@ -8,7 +8,10 @@ use nsh_core::prelude::{
 use crate::i18n::{resolve_language, strings};
 
 use super::state::PrefsState;
-use super::ui::{PrefsPalette, caption_text, outline_button, styled_switch};
+use super::ui::{
+    ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, PrefsPalette, caption_text, icon_button, outline_button,
+    styled_switch,
+};
 
 /// Renders the Toolbar Preferences tab reactively.
 pub(crate) fn render_toolbar_tab(state: PrefsState) -> AnyElement {
@@ -69,16 +72,18 @@ pub(crate) fn render_toolbar_tab(state: PrefsState) -> AnyElement {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .child(outline_button(
+                            .child(icon_button(
                                 &format!("tb-up-{}", tool.id()),
-                                "↑",
+                                ICON_CHEVRON_UP,
+                                t.tip_move_up,
                                 !can_up,
                                 theme_sig,
                                 move || state_up.move_toolbar_tool_up(tool),
                             ))
-                            .child(outline_button(
+                            .child(icon_button(
                                 &format!("tb-down-{}", tool.id()),
-                                "↓",
+                                ICON_CHEVRON_DOWN,
+                                t.tip_move_down,
                                 !can_down,
                                 theme_sig,
                                 move || state_down.move_toolbar_tool_down(tool),
