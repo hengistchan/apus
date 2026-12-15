@@ -1,18 +1,16 @@
-//! Shared semantic surface tokens, concentric nested radius geometry, and
-//! fast-out motion helpers for Captr's floating macOS surfaces (inline capture
-//! capsule, dimension badge, toasts, and Smart Pin micro-chrome).
+//! Shared semantic surface tokens, concentric nested radius geometry,
+//! fast-out motion helpers, and NSH theme integration for Captr.
 //!
 //! Follows Apple / Linear / Raycast neutral monochrome restraint:
 //! - Deep neutral graphite surfaces + 1px translucent hairline borders
 //! - Zero saturated gradients or "AI purple/blue" chrome
 //! - Exact concentric nested radii (`outer_radius = inner_radius + padding`)
-//! - Fast-out 140–150ms animations for floating entrances; 0ms for high-frequency
+//! - Fast-out 120-150ms animations for floating entrances; 0ms for high-frequency
 //!   keyboard and scroll actions.
 
-use std::time::Duration;
-
 use captr_core::settings::ThemePreference;
-use gpui_kit::{Animation, BoxShadow, point, px, rgba};
+use nsh_core::platform::Appearance;
+use nsh_core::prelude::{BoxShadow, Hsla, px, rgba};
 
 /// Resolved monochrome surface palette for Captr's floating macOS chrome,
 /// adapting cleanly between Dark and Light system appearances.
@@ -20,41 +18,41 @@ use gpui_kit::{Animation, BoxShadow, point, px, rgba};
 pub struct SurfaceTheme {
     /// `true` when using the dark graphite palette.
     pub is_dark: bool,
-    /// Primary frosted surface.
+    /// Primary frosted surface (`0xRRGGBBAA`).
     pub bg: u32,
-    /// Subtle translucent trigger surface.
+    /// Subtle translucent trigger surface (`0xRRGGBBAA`).
     pub bg_subtle: u32,
-    /// 1px outer hairline border.
+    /// 1px outer hairline border (`0xRRGGBBAA`).
     pub hairline: u32,
-    /// 1px inner active hairline border.
+    /// 1px inner active hairline border (`0xRRGGBBAA`).
     pub hairline_active: u32,
-    /// 1px vertical toolbar divider.
+    /// 1px vertical toolbar divider (`0xRRGGBBAA`).
     pub divider: u32,
-    /// Primary icon & label ink.
+    /// Primary icon & label ink (`0xRRGGBBAA`).
     pub ink_primary: u32,
-    /// High-contrast ink for active states.
+    /// High-contrast ink for active states (`0xRRGGBBAA`).
     pub ink_strong: u32,
-    /// Secondary muted ink.
+    /// Secondary muted ink (`0xRRGGBBAA`).
     pub ink_muted: u32,
-    /// Disabled icon ink.
+    /// Disabled icon ink (`0xRRGGBBAA`).
     pub ink_disabled: u32,
-    /// Faint icon accent (e.g. checkerboard cells).
+    /// Faint icon accent (e.g. checkerboard cells) (`0xRRGGBBAA`).
     pub icon_faint: u32,
-    /// Subtle neutral hover fill.
+    /// Subtle neutral hover fill (`0xRRGGBBAA`).
     pub hover_bg: u32,
-    /// Tactile `:active` press fill.
+    /// Tactile `:active` press fill (`0xRRGGBBAA`).
     pub press_bg: u32,
-    /// Selected tool fill.
+    /// Selected tool fill (`0xRRGGBBAA`).
     pub active_bg: u32,
-    /// Restrained macOS system blue primary CTA surface.
+    /// Restrained macOS system blue primary CTA surface (`0xRRGGBBAA`).
     pub cta_bg: u32,
-    /// Primary CTA hover surface.
+    /// Primary CTA hover surface (`0xRRGGBBAA`).
     pub cta_hover_bg: u32,
-    /// Primary CTA `:active` press surface.
+    /// Primary CTA `:active` press surface (`0xRRGGBBAA`).
     pub cta_press_bg: u32,
-    /// Primary CTA pure white ink.
+    /// Primary CTA pure white ink (`0xRRGGBBAA`).
     pub cta_ink: u32,
-    /// Neutral 1px Smart Pin outer hairline.
+    /// Neutral 1px Smart Pin outer hairline (`0xRRGGBBAA`).
     pub pin_border: u32,
 }
 
@@ -149,19 +147,40 @@ impl SurfaceTheme {
     /// and accessibility transparency settings.
     #[must_use]
     pub fn resolve(pref: ThemePreference) -> Self {
-        let base = match pref {
-            ThemePreference::Dark => Self::dark(),
-            ThemePreference::Light => Self::light(),
-            ThemePreference::System => {
-                if captr_platform::services::system_prefers_dark_mode() {
-                    Self::dark()
-                } else {
-                    Self::light()
-                }
-            }
-        };
-        base.with_reduced_transparency(reduced_transparency_enabled())
+        let is_dark = resolve_is_dark(pref);
+        Self::from_is_dark(is_dark)
     }
+
+    /// Converts a packed `0xRRGGBBAA` color token to an NSH [`Hsla`].
+    #[must_use]
+    pub fn hsla(packed: u32) -> Hsla {
+        rgba(packed).into()
+    }
+}
+
+/// Resolves whether dark mode should be active for a [`ThemePreference`].
+#[must_use]
+pub fn resolve_is_dark(pref: ThemePreference) -> bool {
+    match pref {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::System => captr_platform::services::system_prefers_dark_mode(),
+    }
+}
+
+/// Converts Captr's [`ThemePreference`] to NSH's [`Appearance`].
+#[must_use]
+pub const fn to_nsh_appearance(pref: ThemePreference) -> Appearance {
+    match pref {
+        ThemePreference::Dark => Appearance::Dark,
+        ThemePreference::Light => Appearance::Light,
+        ThemePreference::System => Appearance::System,
+    }
+}
+
+/// Applies Captr's [`ThemePreference`] to the NSH engine color scheme.
+pub fn apply_theme_preference(pref: ThemePreference) {
+    nsh_core::prelude::set_color_scheme(to_nsh_appearance(pref));
 }
 
 /// Neutral monochrome surface palette for floating dark macOS chrome.
@@ -214,7 +233,7 @@ pub mod metrics {
     pub const CAPSULE_INNER_RADIUS: f32 = 6.0;
     /// Capture capsule outer radius (`6 + 4 = 10px`).
     pub const CAPSULE_OUTER_RADIUS: f32 = CAPSULE_INNER_RADIUS + CAPSULE_PAD;
-    /// Capture capsule desktop button size (`30×30px`, within 28–32px range).
+    /// Capture capsule desktop button size (`30x30px`, within 28-32px range).
     pub const CAPSULE_BTN_SIZE: f32 = 30.0;
 
     /// Smart Pin floating window outer radius (`10px`).
@@ -225,13 +244,13 @@ pub mod metrics {
     pub const PIN_BAR_INNER_RADIUS: f32 = 6.0;
     /// Smart Pin micro-toolbar outer radius (`6 + 4 = 10px`).
     pub const PIN_BAR_OUTER_RADIUS: f32 = PIN_BAR_INNER_RADIUS + PIN_BAR_PAD;
-    /// Smart Pin micro-toolbar button size (`28×28px`).
+    /// Smart Pin micro-toolbar button size (`28x28px`).
     pub const PIN_BAR_BTN_SIZE: f32 = 28.0;
-    /// Smart Pin hover `⋯` trigger diameter (`26×26px`).
+    /// Smart Pin hover `...` trigger diameter (`26x26px`).
     pub const PIN_TRIGGER_SIZE: f32 = 26.0;
 }
 
-/// Motion timing constants (strictly within 120–180ms fast-out budget).
+/// Motion timing constants (strictly within 120-180ms fast-out budget).
 pub mod motion {
     /// Inline capture capsule entrance duration (`150ms`).
     pub const TOOLBAR_ENTER_MS: u64 = 150;
@@ -251,17 +270,19 @@ pub fn floating_capsule_shadow_for(is_dark: bool) -> Vec<BoxShadow> {
     };
     vec![
         BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(8.0),
+            blur: px(20.0),
+            spread: px(0.0),
             color: rgba(primary_alpha).into(),
-            offset: point(px(0.0), px(8.0)),
-            blur_radius: px(20.0),
-            spread_radius: px(0.0),
             inset: false,
         },
         BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(2.0),
+            blur: px(6.0),
+            spread: px(0.0),
             color: rgba(secondary_alpha).into(),
-            offset: point(px(0.0), px(2.0)),
-            blur_radius: px(6.0),
-            spread_radius: px(0.0),
             inset: false,
         },
     ]
@@ -293,18 +314,6 @@ pub fn reduced_transparency_enabled() -> bool {
     captr_platform::prefers_reduced_transparency()
 }
 
-/// Creates a oneshot fast-out GPUI [`Animation`] with the specified millisecond duration.
-#[must_use]
-pub fn fast_out_animation(duration_ms: u64) -> Animation {
-    // Honour the system "Reduce motion" setting: finish the transition at once.
-    let duration_ms = if reduced_motion_enabled() {
-        1
-    } else {
-        duration_ms
-    };
-    Animation::new(Duration::from_millis(duration_ms)).with_easing(fast_out_ease)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +331,12 @@ mod tests {
         assert_eq!(light_solid.bg & 0xFF, 0xFF);
         assert_eq!(light_solid.bg_subtle & 0xFF, 0xFF);
         assert!((light_solid.hairline & 0xFF) > (light_trans.hairline & 0xFF));
+    }
+
+    #[test]
+    fn fast_out_ease_is_bounded() {
+        assert!((fast_out_ease(0.0) - 0.0).abs() < f32::EPSILON);
+        assert!((fast_out_ease(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!(fast_out_ease(0.5) > 0.9);
     }
 }

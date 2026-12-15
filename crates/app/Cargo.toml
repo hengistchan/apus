@@ -1,6 +1,6 @@
 [package]
 name = "captr-app"
-description = "Captr desktop screenshot application built with GPUI Kit"
+description = "Captr desktop screenshot application built with NSH"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,32 +8,22 @@ repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
-[features]
-default = ["gpui-pre"]
-gpui-pre = ["gpui-kit/gpui-pre"]
-gpui-fast = ["gpui-kit/gpui-fast"]
-inspector = ["gpui-kit/inspector"]
-test-support = ["gpui-kit/test-support"]
-
 [dependencies]
-anyhow.workspace = true
-async-channel.workspace = true
 captr-core.workspace = true
 captr-platform.workspace = true
-gpui-kit.workspace = true
-image.workspace = true
-raw-window-handle.workspace = true
+nsh-base.workspace = true
+nsh-core.workspace = true
+nsh-engine.workspace = true
+nsh-macros.workspace = true
 sentry.workspace = true
-smallvec.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[dev-dependencies]
-gpui-kit = { workspace = true, features = ["test-support"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos.workspace = true
 
-[[test]]
-name = "visual_e2e"
-harness = false
+[dev-dependencies]
+nsh-testing.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,21 @@
+{
+  "name": "Captr",
+  "id": "com.captr.app",
+  "rust": "crates/app",
+  "root": "CaptrApp",
+  "macos": {
+    "activationPolicy": "accessory",
+    "minimumVersion": "15.0"
+  },
+  "application": {
+    "quitMode": "explicit"
+  },
+  "capabilities": {
+    "application": true,
+    "clipboard": true,
+    "windows": {
+      "overlay": true,
+      "kinds": ["normal", "dialog", "panel", "popup", "overlay"]
+    }
+  }
+}
