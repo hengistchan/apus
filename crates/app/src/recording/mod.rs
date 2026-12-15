@@ -31,10 +31,11 @@ use nsh_core::desktop::{
     WindowPosition, Workspaces,
 };
 use nsh_core::element::desktop::window as desktop_window;
+use nsh_core::element::{ComponentBuilder, ImageSrc};
 use nsh_core::prelude::{
     AnyElement, FontWeight, Interactive, IntoElement, ParentElement, Signal, Styled, blocking,
-    cleanup, effect, on_key, point, px, rgba, set_interval, signal, size, spawn, text, timer, view,
-    when,
+    cleanup, effect, on_key, point, px, rgba, set_interval, signal, size, spawn, svg, text, timer,
+    view, when,
 };
 
 use self::effects::recording_effects_window;
@@ -43,9 +44,18 @@ use crate::bridge::{AppBridge, RecordingSession};
 use crate::i18n::{resolve_language, strings};
 use crate::theme::{SurfaceTheme, floating_capsule_shadow_for, metrics, reduced_motion_enabled};
 
-const HUD_WIDTH: f64 = 430.0;
+const HUD_WIDTH: f64 = 460.0;
 const HUD_HEIGHT: f64 = 44.0;
 const GUIDE_OUTSET: f64 = 2.0;
+
+/// Cancel recording icon (`x`).
+const ICON_CLOSE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##;
+
+/// Click highlight toggle icon (`mouse-pointer-click`).
+const ICON_CLICK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4.1 12 6"/><path d="m5.1 8-2.9-.8"/><path d="m6 12-1.9 2"/><path d="M7.2 2.2 8 5.1"/><path d="M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/></svg>"##;
+
+/// Keystroke HUD toggle icon (`keyboard`).
+const ICON_KEYBOARD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></svg>"##;
 
 /// Computes the global top-left rectangle for the floating Recording HUD
 /// positioned cleanly beneath (or above) the recorded selection.
@@ -95,18 +105,23 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
     let finalizing_error: Signal<Option<String>> = signal(None);
     let completed_recording: Signal<Option<CompletedRecording>> = signal(None);
 
-    // Interactive effect toggles (clicks need no extra permissions; keystrokes opt-in).
+    // Initialize recording options & interactive effect toggles from the active
+    // session when present, falling back to Accessibility-aware defaults.
     let initial_keys_enabled = bridge
         .services
         .as_ref()
         .is_some_and(|svc| svc.permissions.accessibility_status() == PermissionStatus::Granted);
-    let show_click_highlight: Signal<bool> = signal(true);
-    let show_keystrokes: Signal<bool> = signal(initial_keys_enabled);
-    let options_sig: Signal<RecordingOptions> = signal(RecordingOptions {
-        show_click_highlight: true,
-        show_keystrokes: initial_keys_enabled,
-        ..RecordingOptions::default()
-    });
+    let initial_options = session_sig.get_untracked().map_or_else(
+        || RecordingOptions {
+            show_click_highlight: true,
+            show_keystrokes: initial_keys_enabled,
+            ..RecordingOptions::default()
+        },
+        |s| s.options,
+    );
+    let show_click_highlight: Signal<bool> = signal(initial_options.show_click_highlight);
+    let show_keystrokes: Signal<bool> = signal(initial_options.show_keystrokes);
+    let options_sig: Signal<RecordingOptions> = signal(initial_options);
 
     let active_handle: Arc<Mutex<Option<Box<dyn ActiveRecording>>>> = Arc::new(Mutex::new(None));
     let startup_done = Arc::new(AtomicBool::new(false));
@@ -139,6 +154,9 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                     }
 
                     active_session_id.set(Some(session.id));
+                    options_sig.set(session.options);
+                    show_click_highlight.set(session.options.show_click_highlight);
+                    show_keystrokes.set(session.options.show_keystrokes);
                     elapsed_secs.set(0);
                     recording_error.set(None);
                     finalizing_error.set(None);
@@ -169,7 +187,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                         .map_or(0, |d| d.as_secs());
                     let output_path = std::env::temp_dir()
                         .join(format!("captr-recording-{ts}-{}.mp4", session.id));
-                    let options = options_sig.get_untracked();
+                    let options = session.options;
                     let request = RecordingRequest {
                         display_id: session.display.id,
                         phys_rect,
@@ -479,6 +497,7 @@ fn floating_hud_window(
     attrs.taskbar = Some(false);
     attrs.resizable = Some(false);
 
+    let initial_options = session.options;
     let bridge_close = bridge.clone();
     let bridge_content = bridge.clone();
 
@@ -502,6 +521,7 @@ fn floating_hud_window(
         .content(move || {
             hud_capsule_content(
                 bridge_content.clone(),
+                initial_options,
                 elapsed_secs,
                 pulse_on,
                 recording_error,
@@ -513,8 +533,10 @@ fn floating_hud_window(
         .into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hud_capsule_content(
     bridge: AppBridge,
+    initial_options: RecordingOptions,
     elapsed_secs: Signal<u64>,
     pulse_on: Signal<bool>,
     recording_error: Signal<Option<String>>,
@@ -541,7 +563,7 @@ fn hud_capsule_content(
     let b_cancel_btn = bridge.clone();
     let b_stop = bridge.clone();
 
-    let audio = options_sig.get_untracked().effective_audio();
+    let audio = initial_options.effective_audio();
 
     // Left cluster: red pulse dot + elapsed MM:SS timer & format + audio badges.
     let mut left_cluster = view()
@@ -620,8 +642,8 @@ fn hud_capsule_content(
             show_click_highlight.set(next);
             options_sig.update(|o| o.show_click_highlight = next);
         })
-        .px(px(6.0))
-        .py(px(3.0))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(7.0))
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(move || {
             let t = SurfaceTheme::resolve(theme_pref.get());
@@ -631,6 +653,23 @@ fn hud_capsule_content(
                 SurfaceTheme::hsla(t.hover_bg)
             }
         })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            svg(ImageSrc::svg_markup(ICON_CLICK))
+                .w(px(12.0))
+                .h(px(12.0))
+                .text_color(move || {
+                    let t = SurfaceTheme::resolve(theme_pref.get());
+                    if show_click_highlight.get() {
+                        SurfaceTheme::hsla(t.ink_strong)
+                    } else {
+                        SurfaceTheme::hsla(t.ink_muted)
+                    }
+                }),
+        )
         .child(
             text(move || {
                 let lang = resolve_language(settings_sig.get().language);
@@ -654,8 +693,8 @@ fn hud_capsule_content(
             show_keystrokes.set(next);
             options_sig.update(|o| o.show_keystrokes = next);
         })
-        .px(px(6.0))
-        .py(px(3.0))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(7.0))
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(move || {
             let t = SurfaceTheme::resolve(theme_pref.get());
@@ -665,6 +704,23 @@ fn hud_capsule_content(
                 SurfaceTheme::hsla(t.hover_bg)
             }
         })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            svg(ImageSrc::svg_markup(ICON_KEYBOARD))
+                .w(px(12.0))
+                .h(px(12.0))
+                .text_color(move || {
+                    let t = SurfaceTheme::resolve(theme_pref.get());
+                    if show_keystrokes.get() {
+                        SurfaceTheme::hsla(t.ink_strong)
+                    } else {
+                        SurfaceTheme::hsla(t.ink_muted)
+                    }
+                }),
+        )
         .child(
             text(move || {
                 let lang = resolve_language(settings_sig.get().language);
@@ -684,16 +740,21 @@ fn hud_capsule_content(
     // Cancel & Stop action buttons
     let cancel_btn = button()
         .on_press(move || b_cancel_btn.close_recording())
+        .w(px(metrics::CAPSULE_BTN_SIZE))
         .h(px(metrics::CAPSULE_BTN_SIZE))
-        .px(px(8.0))
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hover_bg))
         .flex()
         .items_center()
         .justify_center()
-        .child(text("✕").text_xs().text_color(move || {
-            SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
-        }));
+        .child(
+            svg(ImageSrc::svg_markup(ICON_CLOSE))
+                .w(px(14.0))
+                .h(px(14.0))
+                .text_color(move || {
+                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
+                }),
+        );
 
     let stop_btn = button()
         .on_press(move || b_stop.stop_recording())
@@ -701,6 +762,8 @@ fn hud_capsule_content(
         .px(px(10.0))
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(rgba(0xDC2626FF))
+        .hover(|s| s.bg(rgba(0xEF4444FF)))
+        .active(|s| s.bg(rgba(0xB91C1CFF)))
         .flex()
         .flex_row()
         .items_center()

@@ -147,8 +147,12 @@ impl SurfaceTheme {
     /// and accessibility transparency settings.
     #[must_use]
     pub fn resolve(pref: ThemePreference) -> Self {
-        let is_dark = resolve_is_dark(pref);
-        Self::from_is_dark(is_dark)
+        let base = if resolve_is_dark(pref) {
+            Self::dark()
+        } else {
+            Self::light()
+        };
+        base.with_reduced_transparency(reduced_transparency_enabled())
     }
 
     /// Converts a packed `0xRRGGBBAA` color token to an NSH [`Hsla`].

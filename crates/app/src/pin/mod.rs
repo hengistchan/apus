@@ -36,7 +36,7 @@ use nsh_core::prelude::{
     set_timeout, signal, signal_with, size, spawn, view, when,
 };
 
-use self::toolbar::{pin_micro_toolbar, pin_toast_badge};
+use self::toolbar::{pin_hover_trigger, pin_micro_toolbar, pin_toast_badge};
 use crate::bridge::{AppBridge, PinEntry};
 use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, resolve_language, strings};
 use crate::theme::metrics;
@@ -661,10 +661,13 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         },
     );
 
-    // Hover floating micro-toolbar (also shown when right-click pinned).
+    // Unobtrusive 26×26px `⋯` hover trigger pill; expands into the full
+    // 5-button micro-toolbar on click or right-click so the image stays clear.
     let hover_toolbar = dynamic(move || {
-        if hovered_sig.get() || menu_pinned_sig.get() {
+        if menu_pinned_sig.get() {
             pin_micro_toolbar(ctrl_toolbar.clone())
+        } else if hovered_sig.get() {
+            pin_hover_trigger(ctrl_toolbar.clone())
         } else {
             view().into_element()
         }

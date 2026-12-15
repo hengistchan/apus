@@ -20,22 +20,56 @@ use std::time::Instant;
 
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
 use captr_core::pin::PinState;
-use captr_core::settings::{AppSettings, Hotkey, HotkeyKey, ThemePreference};
+use captr_core::recording::RecordingOptions;
+use captr_core::settings::{AppSettings, Hotkey, HotkeyKey, ResolvedLanguage, ThemePreference};
 use captr_core::window::WindowSnapshot;
 use captr_platform::{
     CapturedFrame, PermissionStatus, PlatformError, PlatformServices, default_services,
 };
+use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{
     MenuItem, quit, register_global_shortcut, set_tray, tray, unregister_all_global_shortcuts,
+    unregister_global_shortcut,
 };
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::{
-    Signal, blocking, pick_paths, pick_save_path, set_clipboard_text, signal, spawn,
+    Signal, blocking, effect, pick_paths, pick_save_path, set_clipboard_text, signal, spawn,
 };
 
 use crate::diagnostics;
-use crate::i18n::{resolve_language, strings};
+use crate::i18n::resolve_language;
 use crate::theme::{SurfaceTheme, apply_theme_preference};
+
+/// Monochrome viewfinder template SVG rendered in the macOS menu bar (18×18pt).
+///
+/// NSH marks SVG tray icons as macOS template images so AppKit automatically
+/// adapts the stroke ink to light and dark menu bars.
+const TRAY_VIEWFINDER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="#000000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6"/><path d="M12 2.5h2.5a1 1 0 0 1 1 1V6"/><path d="M15.5 12v2.5a1 1 0 0 1-1 1H12"/><path d="M6 15.5H3.5a1 1 0 0 1-1-1V12"/><path d="M9 7v4"/><path d="M7 9h4"/></svg>"##;
+
+/// Localized menu bar tray item labels matching the active UI language.
+#[must_use]
+fn tray_labels(
+    lang: ResolvedLanguage,
+    capture_hotkey: Hotkey,
+    record_hotkey: Hotkey,
+) -> (String, String, &'static str, &'static str, &'static str) {
+    match lang {
+        ResolvedLanguage::En => (
+            format!("Capture Area ({})", capture_hotkey.display_label()),
+            format!("Record Screen ({})", record_hotkey.display_label()),
+            "Preferences…",
+            "Check for Updates…",
+            "Quit Captr",
+        ),
+        ResolvedLanguage::ZhCn => (
+            format!("截取区域 ({})", capture_hotkey.display_label()),
+            format!("录制屏幕 ({})", record_hotkey.display_label()),
+            "偏好设置…",
+            "检查更新…",
+            "退出 Captr",
+        ),
+    }
+}
 
 /// Writes `contents` to `path` atomically (temp file in the same directory + rename).
 fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
@@ -280,6 +314,8 @@ pub struct RecordingSession {
     pub display: DisplayInfo,
     /// Selected recording region in display-local logical coordinates.
     pub region: LogicalRect,
+    /// User-selected recording options (format, codec, FPS, audio, visual effects).
+    pub options: RecordingOptions,
     /// Whether the recording is currently active (`true`) or in preview (`false`).
     pub is_recording: bool,
 }
@@ -310,10 +346,14 @@ pub struct AppBridge {
     pub preferences_open: Signal<bool>,
     /// Set to `true` when Preferences was opened via "Check for Updates".
     pub preferences_check_updates: Signal<bool>,
+    /// `true` if registering the global capture or record shortcut failed.
+    pub startup_hotkey_failed: Signal<bool>,
     /// Monotonic counter for session/window ids.
     next_id: Arc<AtomicU64>,
     /// Re-entrancy guard preventing overlapping `ScreenCaptureKit` snapshots.
     capture_in_flight: Arc<AtomicBool>,
+    /// Tracks whether the global `Escape` overlay cancel shortcut is registered.
+    escape_shortcut_registered: Arc<AtomicBool>,
 }
 
 impl AppBridge {
@@ -356,8 +396,10 @@ impl AppBridge {
             recording_session: signal(None),
             preferences_open: signal(false),
             preferences_check_updates: signal(false),
+            startup_hotkey_failed: signal(false),
             next_id: Arc::new(AtomicU64::new(1)),
             capture_in_flight: Arc::new(AtomicBool::new(false)),
+            escape_shortcut_registered: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -401,11 +443,20 @@ impl AppBridge {
     }
 
     /// Initializes NSH theme, prewarms `ScreenCaptureKit` (when permitted),
-    /// registers NSH global hotkeys, and configures the NSH menu-bar tray.
+    /// registers NSH global hotkeys, wires the overlay global `Escape` cancel
+    /// shortcut, and configures the NSH menu-bar tray.
     pub fn bootstrap_shell(&self) {
         apply_theme_preference(self.theme_pref.get_untracked());
         self.sync_global_shortcuts();
         self.sync_tray();
+
+        // Register a global Escape shortcut while the capture overlay is active
+        // so pressing Esc cancels capture even if another app has focus.
+        let bridge_esc = self.clone();
+        effect(move || {
+            let active = bridge_esc.overlay_session.get().is_some();
+            bridge_esc.set_escape_shortcut_enabled(active);
+        });
 
         // Prewarm ScreenCaptureKit display metadata off the main thread when
         // Screen Recording is already granted so the first capture hits cache.
@@ -419,23 +470,75 @@ impl AppBridge {
         }
     }
 
+    /// Registers or unregisters the global `Escape` shortcut used to cancel an
+    /// active capture overlay even when another application holds focus.
+    pub fn set_escape_shortcut_enabled(&self, enabled: bool) {
+        if enabled {
+            if self
+                .escape_shortcut_registered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let bridge = self.clone();
+                drop(register_global_shortcut("escape", move || {
+                    bridge.close_overlay();
+                }));
+            }
+        } else if self
+            .escape_shortcut_registered
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            unregister_global_shortcut("escape");
+        }
+    }
+
     /// Registers `capture_hotkey` and `record_hotkey` via NSH's built-in
-    /// desktop global shortcut API.
+    /// desktop global shortcut API and tracks registration failures on
+    /// [`Self::startup_hotkey_failed`].
     pub fn sync_global_shortcuts(&self) {
         unregister_all_global_shortcuts();
+        self.escape_shortcut_registered
+            .store(false, Ordering::Release);
         let current = self.settings.get_untracked();
 
         let capture_keystroke = hotkey_to_nsh_keystroke(current.capture_hotkey);
         let bridge_cap = self.clone();
-        drop(register_global_shortcut(&capture_keystroke, move || {
+        let capture_answer = register_global_shortcut(&capture_keystroke, move || {
             bridge_cap.start_capture(OverlayMode::Screenshot);
-        }));
+        });
 
         let record_keystroke = hotkey_to_nsh_keystroke(current.record_hotkey);
         let bridge_rec = self.clone();
-        drop(register_global_shortcut(&record_keystroke, move || {
+        let record_answer = register_global_shortcut(&record_keystroke, move || {
             bridge_rec.trigger_record_shortcut();
-        }));
+        });
+
+        if self.overlay_session.get_untracked().is_some() {
+            self.set_escape_shortcut_enabled(true);
+        }
+
+        let failed_sig = self.startup_hotkey_failed;
+        let cap_label = capture_keystroke.clone();
+        let rec_label = record_keystroke.clone();
+        spawn(async move {
+            let cap_ok = capture_answer.await;
+            let rec_ok = record_answer.await;
+            let any_failed = !cap_ok || !rec_ok;
+            failed_sig.set(any_failed);
+            if !cap_ok {
+                tracing::warn!(
+                    shortcut = %cap_label,
+                    "failed to register global capture shortcut"
+                );
+            }
+            if !rec_ok {
+                tracing::warn!(
+                    shortcut = %rec_label,
+                    "failed to register global record shortcut"
+                );
+            }
+        });
 
         tracing::info!(
             capture = %capture_keystroke,
@@ -448,7 +551,8 @@ impl AppBridge {
     pub fn sync_tray(&self) {
         let current = self.settings.get_untracked();
         let lang = resolve_language(current.language);
-        let s = strings(lang);
+        let (capture_text, record_text, prefs_text, updates_text, quit_text) =
+            tray_labels(lang, current.capture_hotkey, current.record_hotkey);
 
         let b_capture = self.clone();
         let b_record = self.clone();
@@ -456,30 +560,23 @@ impl AppBridge {
         let b_updates = self.clone();
 
         let menu = vec![
-            MenuItem::new(format!(
-                "{} ({})",
-                s.tb_copy.split_whitespace().next().unwrap_or("Capture"),
-                current.capture_hotkey.display_label()
-            ))
-            .label(format!(
-                "Capture Screenshot  {}",
-                current.capture_hotkey.display_label()
-            ))
-            .on_select(move || b_capture.start_capture(OverlayMode::Screenshot)),
-            MenuItem::new(format!(
-                "Record Screen  {}",
-                current.record_hotkey.display_label()
-            ))
-            .on_select(move || b_record.trigger_record_shortcut()),
+            MenuItem::new(capture_text)
+                .on_select(move || b_capture.start_capture(OverlayMode::Screenshot)),
+            MenuItem::new(record_text).on_select(move || b_record.trigger_record_shortcut()),
             MenuItem::separator(),
-            MenuItem::new(s.prefs_window_title).on_select(move || b_prefs.open_preferences()),
-            MenuItem::new("Check for Updates...")
+            MenuItem::new(prefs_text).on_select(move || b_prefs.open_preferences()),
+            MenuItem::new(updates_text)
                 .on_select(move || b_updates.open_preferences_check_updates()),
             MenuItem::separator(),
-            MenuItem::new("Quit Captr").on_select(quit),
+            MenuItem::new(quit_text).on_select(quit),
         ];
 
-        set_tray(tray().tooltip("Captr").menu(menu));
+        set_tray(
+            tray()
+                .icon(ImageSrc::svg_markup(TRAY_VIEWFINDER_SVG))
+                .tooltip("Captr")
+                .menu(menu),
+        );
     }
 
     /// Triggers a fresh per-display capture session:
@@ -620,14 +717,27 @@ impl AppBridge {
         self.start_capture(OverlayMode::Record);
     }
 
-    /// Starts a Screen Recording session for `region` on `display`.
+    /// Starts a Screen Recording session for `region` on `display` using default
+    /// [`RecordingOptions`].
     pub fn start_recording(&self, display: DisplayInfo, region: LogicalRect) -> u64 {
+        self.start_recording_with_options(display, region, RecordingOptions::default())
+    }
+
+    /// Starts a Screen Recording session for `region` on `display` with explicit
+    /// user-configured [`RecordingOptions`].
+    pub fn start_recording_with_options(
+        &self,
+        display: DisplayInfo,
+        region: LogicalRect,
+        options: RecordingOptions,
+    ) -> u64 {
         let id = self.alloc_id();
         self.overlay_session.set(None);
         self.recording_session.set(Some(RecordingSession {
             id,
             display,
             region,
+            options,
             is_recording: true,
         }));
         id
@@ -821,5 +931,89 @@ mod tests {
             key: HotkeyKey::F4,
         };
         assert_eq!(hotkey_to_nsh_keystroke(f4), "f4");
+    }
+
+    #[test]
+    fn tray_labels_localize_en_and_zh_cn() {
+        let cap = Hotkey {
+            modifiers: HotkeyModifiers::CMD_SHIFT,
+            key: HotkeyKey::A,
+        };
+        let rec = Hotkey {
+            modifiers: HotkeyModifiers::CMD_SHIFT,
+            key: HotkeyKey::R,
+        };
+
+        let (en_cap, en_rec, en_prefs, en_upd, en_quit) =
+            tray_labels(ResolvedLanguage::En, cap, rec);
+        assert!(en_cap.starts_with("Capture Area"));
+        assert!(en_rec.starts_with("Record Screen"));
+        assert_eq!(en_prefs, "Preferences…");
+        assert_eq!(en_upd, "Check for Updates…");
+        assert_eq!(en_quit, "Quit Captr");
+
+        let (zh_cap, zh_rec, zh_prefs, zh_upd, zh_quit) =
+            tray_labels(ResolvedLanguage::ZhCn, cap, rec);
+        assert!(zh_cap.starts_with("截取区域"));
+        assert!(zh_rec.starts_with("录制屏幕"));
+        assert_eq!(zh_prefs, "偏好设置…");
+        assert_eq!(zh_upd, "检查更新…");
+        assert_eq!(zh_quit, "退出 Captr");
+    }
+
+    #[test]
+    fn start_recording_with_options_preserves_recording_options()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use captr_core::recording::{RecordingFormat, VideoCodec};
+        use nsh_core::prelude::{
+            Component, Interactive, IntoElement, NoEvent, Scope, Styled, view,
+        };
+        use nsh_engine::EngineConfig;
+
+        struct RecordingOptionsFixture;
+        impl Component for RecordingOptionsFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let display = DisplayInfo {
+                    id: 1,
+                    bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
+                    scale_factor: 2.0,
+                    is_primary: true,
+                };
+                let region = LogicalRect::new(100.0, 100.0, 640.0, 480.0);
+                let mut custom = RecordingOptions {
+                    format: RecordingFormat::Gif,
+                    codec: VideoCodec::Hevc,
+                    fps: 60,
+                    shows_cursor: false,
+                    show_click_highlight: false,
+                    show_keystrokes: true,
+                    ..RecordingOptions::default()
+                };
+                custom.audio.capture_system_audio = true;
+                custom.audio.capture_microphone = true;
+
+                let id = bridge.start_recording_with_options(display, region, custom);
+                let session = bridge
+                    .recording_session
+                    .get_untracked()
+                    .expect("recording session should be active");
+                assert_eq!(session.id, id);
+                assert_eq!(session.options, custom);
+                assert!(session.is_recording);
+                assert!(!bridge.startup_hotkey_failed.get_untracked());
+                view().size_full().test_id("recording-options-verified")
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                RecordingOptionsFixture,
+            >()))?;
+        app.wait_for("id:recording-options-verified")?;
+        Ok(())
     }
 }

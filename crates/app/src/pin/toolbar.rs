@@ -9,8 +9,45 @@ use nsh_core::prelude::{
 };
 
 use crate::pin::PinController;
-use crate::pin::icons::{ICON_CLOSE, ICON_COPY, ICON_OCR, ICON_SAVE, pin_svg_icon};
+use crate::pin::icons::{ICON_CLOSE, ICON_COPY, ICON_ELLIPSIS, ICON_OCR, ICON_SAVE, pin_svg_icon};
 use crate::theme::{SurfaceTheme, floating_capsule_shadow_for, metrics};
+
+/// Renders the unobtrusive `26×26px` circular `⋯` hover trigger pill in the
+/// top-right corner of a Smart Pin panel.
+///
+/// Clicking the pill (or right-clicking anywhere on the pin) expands the full
+/// 5-button [`pin_micro_toolbar`].
+#[must_use]
+pub fn pin_hover_trigger(ctrl: PinController) -> AnyElement {
+    let theme = ctrl.bridge.surface_theme();
+
+    let trigger = view()
+        .test_id("pin-menu-trigger")
+        .window_drag(false)
+        .w(px(metrics::PIN_TRIGGER_SIZE))
+        .h(px(metrics::PIN_TRIGGER_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::PIN_TRIGGER_SIZE * 0.5))
+        .bg(rgba(theme.bg_subtle))
+        .hover(move |s| s.bg(rgba(theme.bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
+        .border_1()
+        .border_color(rgba(theme.hairline))
+        .on_press(move || {
+            ctrl.menu_pinned.set(true);
+        })
+        .child(pin_svg_icon(ICON_ELLIPSIS, 13.0, theme.ink_primary));
+
+    view()
+        .absolute()
+        .top(px(6.0))
+        .right(px(6.0))
+        .window_drag(false)
+        .child(trigger)
+        .into_element()
+}
 
 /// Renders the hover floating micro-toolbar positioned in the top-right corner
 /// of a Smart Pin panel.
@@ -129,7 +166,7 @@ fn pin_toolbar_button(
         theme.ink_primary
     };
 
-    view()
+    let mut btn = view()
         .test_id(test_id)
         .window_drag(false)
         .w(px(metrics::PIN_BAR_BTN_SIZE))
@@ -146,8 +183,15 @@ fn pin_toolbar_button(
                 on_press();
             }
         })
-        .child(pin_svg_icon(icon_markup, 14.0, ink))
-        .into_element()
+        .child(pin_svg_icon(icon_markup, 14.0, ink));
+
+    if !disabled {
+        btn = btn
+            .hover(move |s| s.bg(rgba(theme.hover_bg)))
+            .active(move |s| s.bg(rgba(theme.press_bg)));
+    }
+
+    btn.into_element()
 }
 
 /// Renders the compact opacity indicator pill inside the micro-toolbar.
@@ -172,7 +216,7 @@ fn opacity_badge(
         theme.ink_muted
     };
 
-    view()
+    let mut pill = view()
         .test_id("pin-opacity-indicator")
         .window_drag(false)
         .h(px(metrics::PIN_BAR_BTN_SIZE))
@@ -187,8 +231,15 @@ fn opacity_badge(
                 on_reset();
             }
         })
-        .child(text(label).text_xs().text_color(rgba(ink)))
-        .into_element()
+        .child(text(label).text_xs().text_color(rgba(ink)));
+
+    if is_transformed {
+        pill = pill
+            .hover(move |s| s.bg(rgba(theme.hover_bg)))
+            .active(move |s| s.bg(rgba(theme.press_bg)));
+    }
+
+    pill.into_element()
 }
 
 /// Renders the subtle transient toast badge in the bottom-left corner of the pin.
