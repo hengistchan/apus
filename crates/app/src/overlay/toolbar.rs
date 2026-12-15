@@ -2,22 +2,29 @@
 //! OCR action bar, and Screen Recording setup bar.
 //!
 //! Positioned via `captr_core::annotation::compute_toolbar_layout_with_insets`
-//! so the secondary options strip always expands away from the selection and
-//! never causes the primary bar to jump.
+//! with display safe-area insets and dynamic capsule width estimation so the
+//! secondary options strip always expands away from the selection and never
+//! causes the primary bar to jump.
 
 use captr_core::annotation::{
-    AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode, compute_toolbar_layout,
+    AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
+    compute_toolbar_layout_with_insets,
 };
 use captr_core::capture::CapturePhase;
 use captr_core::coords::LogicalSize;
 use captr_core::recording::{RecordingFormat, VideoCodec};
-use captr_core::settings::ToolbarToolId;
+use captr_core::settings::{ResolvedLanguage, ToolbarToolId};
+use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{
-    AnyElement, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
+    AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ParentElement, PressEvent, Styled, dynamic, px,
-    rgba, text, view,
+    rgba, svg, text, view,
 };
 
+use super::icons::{
+    ICON_CLOSE, ICON_COPY, ICON_DOWNLOAD, ICON_PIN, ICON_REDO, ICON_SCAN_TEXT, ICON_SCROLL,
+    ICON_UNDO, annotation_tool_icon, fill_mode_icon, stroke_icon,
+};
 use super::state::{COLOR_PALETTE, OcrUiState, OverlayController};
 use crate::bridge::OverlayMode;
 use crate::i18n::{resolve_language, strings};
@@ -25,8 +32,10 @@ use crate::theme::{
     SurfaceTheme, floating_capsule_shadow_for, metrics, reduced_transparency_enabled,
 };
 
-const PRIMARY_H: f64 = 38.0;
-const SECONDARY_H: f64 = 36.0;
+const CAPSULE_ITEM_GAP: f64 = 2.0;
+const DIVIDER_OUTER_WIDTH: f64 = 7.0; // 1px line + 3px horizontal margin on each side
+const SWATCH_BTN_SIZE: f32 = 24.0;
+const SIZE_DOT_DIAMETERS: [f32; 3] = [5.0, 8.0, 11.0];
 
 /// Maps a persisted [`ToolbarToolId`] to its runtime [`AnnotationTool`].
 #[must_use]
@@ -45,21 +54,57 @@ const fn tool_id_to_annotation(id: ToolbarToolId) -> AnnotationTool {
     }
 }
 
-/// Compact crisp glyph label for each annotation tool button.
+/// Stable `test_id` identifier for each annotation tool button.
 #[must_use]
-const fn tool_glyph(tool: AnnotationTool) -> &'static str {
+const fn tool_test_id(tool: AnnotationTool) -> &'static str {
     match tool {
-        AnnotationTool::Select => "↖",
-        AnnotationTool::Rectangle => "□",
-        AnnotationTool::Ellipse => "○",
-        AnnotationTool::Line => "╱",
-        AnnotationTool::Arrow => "↗",
-        AnnotationTool::Pen => "✎",
-        AnnotationTool::Highlighter => "🖍",
-        AnnotationTool::Mosaic => "▦",
-        AnnotationTool::Spotlight => "◎",
-        AnnotationTool::Numbered => "①",
-        AnnotationTool::Text => "T",
+        AnnotationTool::Select => "tool-select",
+        AnnotationTool::Rectangle => "tool-rect",
+        AnnotationTool::Ellipse => "tool-ellipse",
+        AnnotationTool::Line => "tool-line",
+        AnnotationTool::Arrow => "tool-arrow",
+        AnnotationTool::Pen => "tool-pen",
+        AnnotationTool::Highlighter => "tool-highlighter",
+        AnnotationTool::Mosaic => "tool-mosaic",
+        AnnotationTool::Spotlight => "tool-spotlight",
+        AnnotationTool::Numbered => "tool-numbered",
+        AnnotationTool::Text => "tool-text",
+    }
+}
+
+/// Localized label for the OCR "Select All" button.
+#[must_use]
+const fn ocr_select_all_label(lang: ResolvedLanguage) -> &'static str {
+    match lang {
+        ResolvedLanguage::En => "All",
+        ResolvedLanguage::ZhCn => "全选",
+    }
+}
+
+/// Localized tooltip for the OCR "Select All" button.
+#[must_use]
+const fn ocr_select_all_tip(lang: ResolvedLanguage) -> &'static str {
+    match lang {
+        ResolvedLanguage::En => "Select All (Cmd+A)",
+        ResolvedLanguage::ZhCn => "全选 (Cmd+A)",
+    }
+}
+
+/// Localized tooltip for closing the overlay.
+#[must_use]
+const fn close_overlay_tip(lang: ResolvedLanguage) -> &'static str {
+    match lang {
+        ResolvedLanguage::En => "Close (Esc)",
+        ResolvedLanguage::ZhCn => "关闭 (Esc)",
+    }
+}
+
+/// Localized tooltip for exiting OCR mode.
+#[must_use]
+const fn exit_ocr_tip(lang: ResolvedLanguage) -> &'static str {
+    match lang {
+        ResolvedLanguage::En => "Exit OCR (Esc)",
+        ResolvedLanguage::ZhCn => "退出 OCR (Esc)",
     }
 }
 
@@ -69,7 +114,7 @@ fn capsule_container(theme: SurfaceTheme) -> nsh_core::prelude::View {
     let mut box_view = view()
         .flex_row()
         .items_center()
-        .gap(px(2.0))
+        .gap(px(CAPSULE_ITEM_GAP as f32))
         .p(px(metrics::CAPSULE_PAD))
         .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
         .bg(rgba(theme.bg))
@@ -104,7 +149,113 @@ fn tooltip_pill(label: &str, theme: SurfaceTheme) -> AnyElement {
         .into_element()
 }
 
-/// Compact icon/label toolbar button with hover & active feedback.
+/// Square icon-only toolbar button (`30×30px`) with hover & `:active` feedback.
+#[allow(clippy::too_many_arguments)]
+fn icon_button(
+    test_id: &'static str,
+    icon_src: ImageSrc,
+    icon_size: f32,
+    tooltip: &str,
+    active: bool,
+    disabled: bool,
+    theme: SurfaceTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let bg_color = if active { theme.active_bg } else { 0x00000000 };
+    let border = if active {
+        theme.hairline_active
+    } else {
+        0x00000000
+    };
+
+    let mut btn = view()
+        .test_id(test_id)
+        .w(px(metrics::CAPSULE_BTN_SIZE))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(rgba(bg_color))
+        .border_1()
+        .border_color(rgba(border))
+        .tooltip(tooltip_pill(tooltip, theme))
+        .child(svg(icon_src).w(px(icon_size)).h(px(icon_size)));
+
+    if !disabled {
+        let hover_bg = if active {
+            theme.active_bg
+        } else {
+            theme.hover_bg
+        };
+        let press_bg = theme.press_bg;
+        btn = btn
+            .cursor(Cursor::Pointer)
+            .hover(move |s| s.bg(rgba(hover_bg)))
+            .active(move |s| s.bg(rgba(press_bg)))
+            .on_press(move |_: &PressEvent| on_press());
+    }
+
+    btn.into_element()
+}
+
+/// Icon + compact label toolbar button (e.g. OCR) with hover & `:active` feedback.
+#[allow(clippy::too_many_arguments)]
+fn icon_label_button(
+    test_id: &'static str,
+    icon_src: ImageSrc,
+    label: &str,
+    tooltip: &str,
+    active: bool,
+    theme: SurfaceTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let bg_color = if active { theme.active_bg } else { 0x00000000 };
+    let ink = if active {
+        theme.ink_strong
+    } else {
+        theme.ink_primary
+    };
+    let border = if active {
+        theme.hairline_active
+    } else {
+        0x00000000
+    };
+    let hover_bg = if active {
+        theme.active_bg
+    } else {
+        theme.hover_bg
+    };
+    let press_bg = theme.press_bg;
+
+    view()
+        .test_id(test_id)
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(rgba(bg_color))
+        .border_1()
+        .border_color(rgba(border))
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(rgba(hover_bg)))
+        .active(move |s| s.bg(rgba(press_bg)))
+        .tooltip(tooltip_pill(tooltip, theme))
+        .on_press(move |_: &PressEvent| on_press())
+        .child(svg(icon_src).w(px(14.0)).h(px(14.0)))
+        .child(
+            text(label.to_string())
+                .text_size(px(12.0))
+                .text_color(rgba(ink)),
+        )
+        .into_element()
+}
+
+/// Compact text pill toolbar button (e.g. `35%`, `MP4`, `Pixel`, `All`) with
+/// hover & `:active` feedback.
 fn tool_button(
     label: &str,
     tooltip: &str,
@@ -127,10 +278,10 @@ fn tool_button(
         0x00000000
     };
 
-    view()
+    let mut btn = view()
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .min_w(px(metrics::CAPSULE_BTN_SIZE))
-        .px(px(6.0))
+        .px(px(9.0))
         .flex()
         .items_center()
         .justify_center()
@@ -139,54 +290,319 @@ fn tool_button(
         .border_1()
         .border_color(rgba(border))
         .tooltip(tooltip_pill(tooltip, theme))
-        .on_press(move |_: &PressEvent| {
-            if !disabled {
-                on_press();
-            }
-        })
         .child(
             text(label.to_string())
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .text_color(rgba(ink)),
-        )
-        .into_element()
+        );
+
+    if !disabled {
+        let hover_bg = if active {
+            theme.active_bg
+        } else {
+            theme.hover_bg
+        };
+        let press_bg = theme.press_bg;
+        btn = btn
+            .cursor(Cursor::Pointer)
+            .hover(move |s| s.bg(rgba(hover_bg)))
+            .active(move |s| s.bg(rgba(press_bg)))
+            .on_press(move |_: &PressEvent| on_press());
+    }
+
+    btn.into_element()
 }
 
-/// Primary blue CTA button (Copy / Copy Text / Record).
-fn cta_button(
-    label: &str,
+/// Proportional dot button (`5px / 8px / 11px`) for stroke, brush, font, and
+/// mosaic block size presets.
+fn size_dot_button(
+    test_id: &'static str,
+    dot_diameter: f32,
     tooltip: &str,
+    active: bool,
     theme: SurfaceTheme,
-    accent_override: Option<u32>,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let bg_color = accent_override.unwrap_or(theme.cta_bg);
+    let bg_color = if active { theme.active_bg } else { 0x00000000 };
+    let border = if active {
+        theme.hairline_active
+    } else {
+        0x00000000
+    };
+    let dot_color = if active {
+        theme.ink_strong
+    } else {
+        theme.ink_primary
+    };
+    let hover_bg = if active {
+        theme.active_bg
+    } else {
+        theme.hover_bg
+    };
+    let press_bg = theme.press_bg;
+
     view()
+        .test_id(test_id)
+        .w(px(metrics::CAPSULE_BTN_SIZE))
         .h(px(metrics::CAPSULE_BTN_SIZE))
-        .px(px(10.0))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(rgba(bg_color))
+        .border_1()
+        .border_color(rgba(border))
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(rgba(hover_bg)))
+        .active(move |s| s.bg(rgba(press_bg)))
         .tooltip(tooltip_pill(tooltip, theme))
         .on_press(move |_: &PressEvent| on_press())
         .child(
-            text(label.to_string())
-                .text_size(px(12.0))
-                .text_color(rgba(theme.cta_ink)),
+            view()
+                .w(px(dot_diameter))
+                .h(px(dot_diameter))
+                .rounded(px(dot_diameter * 0.5))
+                .bg(rgba(dot_color)),
         )
         .into_element()
+}
+
+/// Primary CTA button (Copy / Copy Text / Start Recording) with optional icon,
+/// hover, and `:active` feedback.
+#[allow(clippy::too_many_arguments)]
+fn cta_button(
+    test_id: &'static str,
+    icon_src: Option<ImageSrc>,
+    label: &str,
+    tooltip: &str,
+    theme: SurfaceTheme,
+    accent_override: Option<(u32, u32, u32)>,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let (bg_color, hover_bg, press_bg) =
+        accent_override.unwrap_or((theme.cta_bg, theme.cta_hover_bg, theme.cta_press_bg));
+
+    let mut btn = view()
+        .test_id(test_id)
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(rgba(bg_color))
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(rgba(hover_bg)))
+        .active(move |s| s.bg(rgba(press_bg)))
+        .tooltip(tooltip_pill(tooltip, theme))
+        .on_press(move |_: &PressEvent| on_press());
+
+    if let Some(src) = icon_src {
+        btn = btn.child(svg(src).w(px(13.0)).h(px(13.0)));
+    }
+
+    btn.child(
+        text(label.to_string())
+            .text_size(px(12.0))
+            .text_color(rgba(theme.cta_ink)),
+    )
+    .into_element()
 }
 
 /// 1px vertical hairline divider inside a toolbar capsule.
 fn divider(theme: SurfaceTheme) -> AnyElement {
     view()
         .w(px(1.0))
-        .h(px(18.0))
+        .h(px(16.0))
         .mx(px(3.0))
         .bg(rgba(theme.divider))
         .into_element()
+}
+
+/// Estimates horizontal text width for ASCII and CJK labels in 12px system font.
+#[must_use]
+fn estimate_label_width(label: &str) -> f64 {
+    label
+        .chars()
+        .map(|ch| if ch.is_ascii() { 7.0 } else { 12.0 })
+        .sum()
+}
+
+#[must_use]
+fn estimate_icon_label_btn_width(label: &str) -> f64 {
+    18.0 + 14.0 + 5.0 + estimate_label_width(label)
+}
+
+#[must_use]
+fn estimate_text_btn_width(label: &str) -> f64 {
+    18.0 + estimate_label_width(label)
+}
+
+#[must_use]
+fn estimate_capsule_width(item_widths: &[f64]) -> f64 {
+    let outer_chrome = f64::from(metrics::CAPSULE_PAD * 2.0 + 2.0);
+    let gaps = CAPSULE_ITEM_GAP * item_widths.len().saturating_sub(1) as f64;
+    let items: f64 = item_widths.iter().sum();
+    (outer_chrome + gaps + items).ceil()
+}
+
+#[must_use]
+fn estimate_primary_toolbar_width(
+    visible_tool_count: usize,
+    ocr_label: &str,
+    copy_label: &str,
+) -> f64 {
+    let icon = f64::from(metrics::CAPSULE_BTN_SIZE);
+    let mut items = Vec::with_capacity(visible_tool_count + 10);
+    items.resize(visible_tool_count, icon);
+    if visible_tool_count > 0 {
+        items.push(DIVIDER_OUTER_WIDTH);
+    }
+    items.extend([
+        icon, // undo
+        icon, // redo
+        DIVIDER_OUTER_WIDTH,
+        estimate_icon_label_btn_width(ocr_label),
+        icon, // scroll
+        icon, // pin
+        icon, // save
+        estimate_icon_label_btn_width(copy_label),
+        icon, // close
+    ]);
+    estimate_capsule_width(&items)
+}
+
+#[must_use]
+fn estimate_style_subbar_width(show_fill_modes: bool) -> f64 {
+    let swatch = f64::from(SWATCH_BTN_SIZE);
+    let btn = f64::from(metrics::CAPSULE_BTN_SIZE);
+    let mut widths = Vec::with_capacity(COLOR_PALETTE.len() + 8);
+    widths.resize(COLOR_PALETTE.len(), swatch);
+    widths.push(DIVIDER_OUTER_WIDTH);
+    widths.extend([btn, btn, btn]);
+    if show_fill_modes {
+        widths.push(DIVIDER_OUTER_WIDTH);
+        widths.extend([btn, btn, btn]);
+    }
+    estimate_capsule_width(&widths)
+}
+
+#[must_use]
+fn estimate_mosaic_subbar_width(
+    pixel_label: &str,
+    blur_label: &str,
+    area_label: &str,
+    brush_label: &str,
+) -> f64 {
+    let dot = f64::from(metrics::CAPSULE_BTN_SIZE);
+    estimate_capsule_width(&[
+        estimate_text_btn_width(pixel_label),
+        estimate_text_btn_width(blur_label),
+        DIVIDER_OUTER_WIDTH,
+        estimate_text_btn_width(area_label),
+        estimate_text_btn_width(brush_label),
+        DIVIDER_OUTER_WIDTH,
+        dot,
+        dot,
+        dot,
+    ])
+}
+
+#[must_use]
+fn estimate_spotlight_subbar_width() -> f64 {
+    estimate_capsule_width(&[
+        estimate_text_btn_width("35%"),
+        estimate_text_btn_width("55%"),
+        estimate_text_btn_width("75%"),
+    ])
+}
+
+#[must_use]
+fn estimate_ocr_subbar_width(count_label: &str, all_label: &str, copy_text_label: &str) -> f64 {
+    let icon = f64::from(metrics::CAPSULE_BTN_SIZE);
+    estimate_capsule_width(&[
+        12.0 + estimate_label_width(count_label),
+        estimate_text_btn_width(all_label),
+        estimate_icon_label_btn_width(copy_text_label),
+        icon,
+    ])
+}
+
+#[must_use]
+fn estimate_recording_bar_width(
+    opts: captr_core::recording::RecordingOptions,
+    s: &crate::i18n::Strings,
+) -> f64 {
+    let icon = f64::from(metrics::CAPSULE_BTN_SIZE);
+    let fps_label = format!("{}fps", opts.fps);
+    let mut items = vec![
+        estimate_text_btn_width("MP4"),
+        estimate_text_btn_width("GIF"),
+    ];
+    if opts.format == RecordingFormat::Mp4 {
+        let codec_label = match opts.codec {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Hevc => "HEVC",
+        };
+        items.push(estimate_text_btn_width(codec_label));
+    }
+    items.push(estimate_text_btn_width(&fps_label));
+    items.push(DIVIDER_OUTER_WIDTH);
+    if opts.format == RecordingFormat::Mp4 {
+        items.push(estimate_text_btn_width(s.rec_sys_audio));
+        items.push(estimate_text_btn_width(s.rec_mic));
+    }
+    items.push(estimate_text_btn_width(s.rec_click_highlight));
+    items.push(estimate_text_btn_width(s.rec_keystrokes));
+    items.push(DIVIDER_OUTER_WIDTH);
+    items.push(estimate_text_btn_width(s.rec_start));
+    items.push(icon); // cancel
+    estimate_capsule_width(&items)
+}
+
+/// Returns the active size tier (`0` = S, `1` = M, `2` = L) for a given tool
+/// and [`AnnotationStyle`].
+#[must_use]
+fn active_size_tier(tool: AnnotationTool, style: AnnotationStyle) -> u8 {
+    match tool {
+        AnnotationTool::Mosaic => {
+            if style.mosaic_block_size <= 7 {
+                0
+            } else if style.mosaic_block_size <= 12 {
+                1
+            } else {
+                2
+            }
+        }
+        AnnotationTool::Highlighter => {
+            if style.highlighter_width <= 14.0 {
+                0
+            } else if style.highlighter_width <= 21.0 {
+                1
+            } else {
+                2
+            }
+        }
+        AnnotationTool::Text => {
+            if style.font_size <= 15.0 {
+                0
+            } else if style.font_size <= 21.0 {
+                1
+            } else {
+                2
+            }
+        }
+        _ => {
+            if style.stroke_width <= 2.5 {
+                0
+            } else if style.stroke_width <= 4.5 {
+                1
+            } else {
+                2
+            }
+        }
+    }
 }
 
 /// Renders the inline capture toolbar (and secondary options strip, OCR bar,
@@ -214,12 +630,14 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         let lang = resolve_language(settings.language);
         let s = strings(lang);
         let display_size = LogicalSize::new(ctrl.display.bounds.width, ctrl.display.bounds.height);
+        let safe_area = ctrl.safe_area_insets();
 
         if ctrl.mode == OverlayMode::Record {
             return render_recording_setup_bar(
                 &ctrl,
                 sel.rect(),
                 display_size,
+                safe_area,
                 rec_sig.get(),
                 theme,
                 s,
@@ -230,17 +648,56 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         let style = style_sig.get();
         let stack = ann_sig.get();
         let ocr_state = ocr_sig.get();
+        let selected_shape_tool = ctrl.selected_shape_tool();
+
+        // When in Select mode with a committed annotation selected, display
+        // that annotation's style options in the secondary subbar.
+        let subbar_tool = if active_tool == AnnotationTool::Select {
+            selected_shape_tool.unwrap_or(AnnotationTool::Select)
+        } else {
+            active_tool
+        };
+        let show_fill_modes = matches!(
+            subbar_tool,
+            AnnotationTool::Rectangle | AnnotationTool::Ellipse
+        );
 
         let visible_tools = &settings.toolbar.visible_tools;
+        let toolbar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
+        let max_w = (display_size.width - 16.0).max(200.0);
         let primary_w =
-            (visible_tools.len() as f64 * 32.0 + 290.0).clamp(360.0, display_size.width - 16.0);
-        let secondary_w = 300.0_f64.min(display_size.width - 16.0);
+            estimate_primary_toolbar_width(visible_tools.len(), s.tb_ocr, s.tb_copy).min(max_w);
 
-        let layout = compute_toolbar_layout(
+        let secondary_w = if let OcrUiState::Ready(ref layer) = ocr_state {
+            let count_label = if layer.has_selection() {
+                format!("{}/{}", layer.selected_count(), layer.len())
+            } else {
+                format!("{}", layer.len())
+            };
+            estimate_ocr_subbar_width(&count_label, ocr_select_all_label(lang), s.tb_copy_text)
+                .min(max_w)
+        } else {
+            match subbar_tool {
+                AnnotationTool::Mosaic => estimate_mosaic_subbar_width(
+                    s.tb_mosaic_pixel,
+                    s.tb_mosaic_blur,
+                    s.tb_mosaic_area,
+                    s.tb_mosaic_brush,
+                )
+                .min(max_w),
+                AnnotationTool::Spotlight => estimate_spotlight_subbar_width().min(max_w),
+                AnnotationTool::Select => 0.0,
+                _ => estimate_style_subbar_width(show_fill_modes).min(max_w),
+            }
+        };
+        let secondary_h = if secondary_w > 0.0 { toolbar_h } else { 0.0 };
+
+        let layout = compute_toolbar_layout_with_insets(
             sel.rect(),
             display_size,
-            LogicalSize::new(primary_w, PRIMARY_H),
-            LogicalSize::new(secondary_w, SECONDARY_H),
+            LogicalSize::new(primary_w, toolbar_h),
+            LogicalSize::new(secondary_w, secondary_h),
+            safe_area,
         );
 
         let mut primary = capsule_container(theme);
@@ -248,6 +705,12 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         // 1. Annotation tool buttons in user-configured order.
         for &tool_id in visible_tools {
             let tool = tool_id_to_annotation(tool_id);
+            let is_active = active_tool == tool;
+            let ink = if is_active {
+                theme.ink_strong
+            } else {
+                theme.ink_primary
+            };
             let tip = match tool {
                 AnnotationTool::Rectangle => s.tip_rect,
                 AnnotationTool::Ellipse => s.tip_ellipse,
@@ -262,34 +725,60 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
                 AnnotationTool::Select => "",
             };
             let c = ctrl.clone();
-            primary = primary.child(tool_button(
-                tool_glyph(tool),
+            primary = primary.child(icon_button(
+                tool_test_id(tool),
+                annotation_tool_icon(tool, ink, theme.icon_faint, 15),
+                15.0,
                 tip,
-                active_tool == tool,
+                is_active,
                 false,
                 theme,
                 move || c.select_tool(tool),
             ));
         }
 
-        primary = primary.child(divider(theme));
+        if !visible_tools.is_empty() {
+            primary = primary.child(divider(theme));
+        }
 
         // 2. Undo / Redo.
+        let can_undo = stack.can_undo();
+        let can_redo = stack.can_redo();
         let c_undo = ctrl.clone();
-        primary = primary.child(tool_button(
-            "↩",
+        primary = primary.child(icon_button(
+            "action-undo",
+            stroke_icon(
+                ICON_UNDO,
+                if can_undo {
+                    theme.ink_primary
+                } else {
+                    theme.ink_disabled
+                },
+                15,
+            ),
+            15.0,
             s.tip_undo,
             false,
-            !stack.can_undo(),
+            !can_undo,
             theme,
             move || c_undo.undo(),
         ));
         let c_redo = ctrl.clone();
-        primary = primary.child(tool_button(
-            "↪",
+        primary = primary.child(icon_button(
+            "action-redo",
+            stroke_icon(
+                ICON_REDO,
+                if can_redo {
+                    theme.ink_primary
+                } else {
+                    theme.ink_disabled
+                },
+                15,
+            ),
+            15.0,
             s.tip_redo,
             false,
-            !stack.can_redo(),
+            !can_redo,
             theme,
             move || c_redo.redo(),
         ));
@@ -298,18 +787,26 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
 
         // 3. OCR, Scroll, Pin, Save, Copy CTA, Close.
         let ocr_active = !matches!(ocr_state, OcrUiState::Idle);
+        let ocr_ink = if ocr_active {
+            theme.ink_strong
+        } else {
+            theme.ink_primary
+        };
         let c_ocr = ctrl.clone();
-        primary = primary.child(tool_button(
+        primary = primary.child(icon_label_button(
+            "action-ocr",
+            stroke_icon(ICON_SCAN_TEXT, ocr_ink, 14),
             s.tb_ocr,
             s.tip_ocr,
             ocr_active,
-            false,
             theme,
             move || c_ocr.trigger_ocr(),
         ));
         let c_scroll = ctrl.clone();
-        primary = primary.child(tool_button(
-            "↕",
+        primary = primary.child(icon_button(
+            "action-scroll",
+            stroke_icon(ICON_SCROLL, theme.ink_primary, 15),
+            15.0,
             s.tip_scroll,
             false,
             false,
@@ -317,8 +814,10 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             move || c_scroll.start_scroll(),
         ));
         let c_pin = ctrl.clone();
-        primary = primary.child(tool_button(
-            s.tb_pin,
+        primary = primary.child(icon_button(
+            "action-pin",
+            stroke_icon(ICON_PIN, theme.ink_primary, 15),
+            15.0,
             s.tip_pin,
             false,
             false,
@@ -326,8 +825,10 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             move || c_pin.spawn_pin(),
         ));
         let c_save = ctrl.clone();
-        primary = primary.child(tool_button(
-            s.tb_save,
+        primary = primary.child(icon_button(
+            "action-save",
+            stroke_icon(ICON_DOWNLOAD, theme.ink_primary, 15),
+            15.0,
             s.tip_save,
             false,
             false,
@@ -335,13 +836,23 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             move || c_save.save_png(),
         ));
         let c_copy = ctrl.clone();
-        primary = primary.child(cta_button(s.tb_copy, s.tip_copy, theme, None, move || {
-            c_copy.copy_to_clipboard();
-        }));
+        primary = primary.child(cta_button(
+            "action-copy",
+            Some(stroke_icon(ICON_COPY, theme.cta_ink, 13)),
+            s.tb_copy,
+            s.tip_copy,
+            theme,
+            None,
+            move || {
+                c_copy.copy_to_clipboard();
+            },
+        ));
         let c_close = ctrl.clone();
-        primary = primary.child(tool_button(
-            "✕",
-            "Close (Esc)",
+        primary = primary.child(icon_button(
+            "action-close",
+            stroke_icon(ICON_CLOSE, theme.ink_primary, 14),
+            14.0,
+            close_overlay_tip(lang),
             false,
             false,
             theme,
@@ -357,7 +868,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
                 .child(primary),
         );
 
-        // 4. Detached secondary bar (OCR actions OR active annotation tool options).
+        // 4. Detached secondary bar (OCR actions OR active / selected-shape annotation options).
         if let OcrUiState::Ready(ref layer) = ocr_state {
             let mut ocr_bar = capsule_container(theme);
             let count_label = if layer.has_selection() {
@@ -374,8 +885,8 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             );
             let c_all = ctrl.clone();
             ocr_bar = ocr_bar.child(tool_button(
-                "All",
-                "Select All (Cmd+A)",
+                ocr_select_all_label(lang),
+                ocr_select_all_tip(lang),
                 false,
                 false,
                 theme,
@@ -389,16 +900,20 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             ));
             let c_copy_txt = ctrl.clone();
             ocr_bar = ocr_bar.child(cta_button(
+                "action-ocr-copy",
+                Some(stroke_icon(ICON_COPY, theme.cta_ink, 13)),
                 s.tb_copy_text,
-                "Copy Recognized Text (Cmd+C)",
+                s.tb_copy_text,
                 theme,
                 None,
                 move || c_copy_txt.copy_ocr_text(),
             ));
             let c_exit = ctrl.clone();
-            ocr_bar = ocr_bar.child(tool_button(
-                "✕",
-                "Exit OCR (Esc)",
+            ocr_bar = ocr_bar.child(icon_button(
+                "action-ocr-exit",
+                stroke_icon(ICON_CLOSE, theme.ink_primary, 14),
+                14.0,
+                exit_ocr_tip(lang),
                 false,
                 false,
                 theme,
@@ -415,8 +930,8 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
                     .z_index(49)
                     .child(ocr_bar),
             );
-        } else if active_tool != AnnotationTool::Select {
-            let secondary = build_secondary_options_bar(&ctrl, active_tool, style, theme, s);
+        } else if subbar_tool != AnnotationTool::Select {
+            let secondary = build_secondary_options_bar(&ctrl, subbar_tool, style, theme, s);
             root = root.child(
                 view()
                     .absolute()
@@ -434,11 +949,12 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
 fn build_secondary_options_bar(
     ctrl: &OverlayController,
     tool: AnnotationTool,
-    style: captr_core::annotation::AnnotationStyle,
+    style: AnnotationStyle,
     theme: SurfaceTheme,
     s: &crate::i18n::Strings,
 ) -> AnyElement {
     let mut bar = capsule_container(theme);
+    let tier = active_size_tier(tool, style);
 
     match tool {
         AnnotationTool::Mosaic => {
@@ -480,7 +996,7 @@ fn build_secondary_options_bar(
                 move || c4.set_mosaic_draw_mode(MosaicDrawMode::Brush),
             ));
             bar = bar.child(divider(theme));
-            bar = append_size_presets(bar, ctrl, style.mosaic_block_size, theme, s);
+            bar = append_size_presets(bar, ctrl, tier, theme, s);
         }
         AnnotationTool::Spotlight => {
             for (label, tip, dim) in [
@@ -496,7 +1012,7 @@ fn build_secondary_options_bar(
             }
         }
         _ => {
-            // Color swatches.
+            // Color swatches with hover & active feedback.
             for &swatch in COLOR_PALETTE {
                 let packed = (u32::from(swatch.r) << 24)
                     | (u32::from(swatch.g) << 16)
@@ -506,56 +1022,76 @@ fn build_secondary_options_bar(
                 let ring = if is_selected {
                     theme.ink_strong
                 } else {
-                    theme.hairline
+                    0x00000000
                 };
+                let swatch_border = if theme.is_dark {
+                    if swatch.r < 48 && swatch.g < 48 && swatch.b < 48 {
+                        0xFFFFFF4D
+                    } else {
+                        0xFFFFFF29
+                    }
+                } else {
+                    0x00000026
+                };
+                let hover_bg = theme.hover_bg;
+                let press_bg = theme.press_bg;
                 let c = ctrl.clone();
                 bar = bar.child(
                     view()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .mx(px(2.0))
+                        .w(px(SWATCH_BTN_SIZE))
+                        .h(px(SWATCH_BTN_SIZE))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(11.0))
+                        .rounded(px(SWATCH_BTN_SIZE * 0.5))
                         .border_1()
                         .border_color(rgba(ring))
+                        .cursor(Cursor::Pointer)
+                        .hover(move |s| s.bg(rgba(hover_bg)))
+                        .active(move |s| s.bg(rgba(press_bg)))
                         .on_press(move |_: &PressEvent| c.set_color(swatch))
                         .child(
                             view()
-                                .w(px(14.0))
-                                .h(px(14.0))
+                                .w(px(13.0))
+                                .h(px(13.0))
                                 .rounded(px(7.0))
-                                .bg(rgba(packed)),
+                                .bg(rgba(packed))
+                                .border_1()
+                                .border_color(rgba(swatch_border)),
                         ),
                 );
             }
 
             bar = bar.child(divider(theme));
 
-            // Size presets (S / M / L).
-            let current_preset = if style.stroke_width <= 2.5 {
-                6
-            } else if style.stroke_width <= 4.5 {
-                10
-            } else {
-                16
-            };
-            bar = append_size_presets(bar, ctrl, current_preset, theme, s);
+            // Proportional dot size presets (5px / 8px / 11px).
+            bar = append_size_presets(bar, ctrl, tier, theme, s);
 
-            // Fill mode for Rectangle / Ellipse.
+            // Vector fill-mode icons for Rectangle / Ellipse.
             if matches!(tool, AnnotationTool::Rectangle | AnnotationTool::Ellipse) {
                 bar = bar.child(divider(theme));
-                for (label, tip, mode) in [
-                    ("☐", s.tip_fill_none, ShapeFillMode::None),
-                    ("◫", s.tip_fill_translucent, ShapeFillMode::Translucent),
-                    ("■", s.tip_fill_solid, ShapeFillMode::Solid),
+                for (id, tip, mode) in [
+                    ("fill-none", s.tip_fill_none, ShapeFillMode::None),
+                    (
+                        "fill-translucent",
+                        s.tip_fill_translucent,
+                        ShapeFillMode::Translucent,
+                    ),
+                    ("fill-solid", s.tip_fill_solid, ShapeFillMode::Solid),
                 ] {
+                    let is_active = style.fill_mode == mode;
+                    let ink = if is_active {
+                        theme.ink_strong
+                    } else {
+                        theme.ink_primary
+                    };
                     let c = ctrl.clone();
-                    bar = bar.child(tool_button(
-                        label,
+                    bar = bar.child(icon_button(
+                        id,
+                        fill_mode_icon(mode, ink, theme.icon_faint, 14),
+                        14.0,
                         tip,
-                        style.fill_mode == mode,
+                        is_active,
                         false,
                         theme,
                         move || c.set_fill_mode(mode),
@@ -571,28 +1107,22 @@ fn build_secondary_options_bar(
 fn append_size_presets(
     mut bar: nsh_core::prelude::View,
     ctrl: &OverlayController,
-    block_size_indicator: u32,
+    active_idx: u8,
     theme: SurfaceTheme,
     s: &crate::i18n::Strings,
 ) -> nsh_core::prelude::View {
-    let active_idx: u8 = if block_size_indicator <= 7 {
-        0
-    } else if block_size_indicator <= 12 {
-        1
-    } else {
-        2
-    };
-    for (idx, label, tip) in [
-        (0_u8, "S", s.tip_size_small),
-        (1_u8, "M", s.tip_size_medium),
-        (2_u8, "L", s.tip_size_large),
-    ] {
+    let specs: [(u8, &'static str, f32, &'static str); 3] = [
+        (0, "size-dot-s", SIZE_DOT_DIAMETERS[0], s.tip_size_small),
+        (1, "size-dot-m", SIZE_DOT_DIAMETERS[1], s.tip_size_medium),
+        (2, "size-dot-l", SIZE_DOT_DIAMETERS[2], s.tip_size_large),
+    ];
+    for (idx, test_id, diameter, tip) in specs {
         let c = ctrl.clone();
-        bar = bar.child(tool_button(
-            label,
+        bar = bar.child(size_dot_button(
+            test_id,
+            diameter,
             tip,
             active_idx == idx,
-            false,
             theme,
             move || c.set_size_preset(idx),
         ));
@@ -604,16 +1134,20 @@ fn render_recording_setup_bar(
     ctrl: &OverlayController,
     sel_rect: captr_core::coords::LogicalRect,
     display_size: LogicalSize,
+    safe_area: captr_core::coords::SafeAreaInsets,
     opts: captr_core::recording::RecordingOptions,
     theme: SurfaceTheme,
     s: &crate::i18n::Strings,
 ) -> AnyElement {
-    let bar_w = 500.0_f64.min(display_size.width - 16.0);
-    let layout = compute_toolbar_layout(
+    let bar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
+    let max_w = (display_size.width - 16.0).max(200.0);
+    let bar_w = estimate_recording_bar_width(opts, s).min(max_w);
+    let layout = compute_toolbar_layout_with_insets(
         sel_rect,
         display_size,
-        LogicalSize::new(bar_w, PRIMARY_H),
+        LogicalSize::new(bar_w, bar_h),
         LogicalSize::new(bar_w, 0.0),
+        safe_area,
     );
 
     let mut bar = capsule_container(theme);
@@ -646,7 +1180,7 @@ fn render_recording_setup_bar(
         bar = bar.child(tool_button(
             codec_label,
             "Toggle Video Codec",
-            false,
+            opts.codec == VideoCodec::Hevc,
             false,
             theme,
             move || c_codec.toggle_recording_codec(),
@@ -710,15 +1244,19 @@ fn render_recording_setup_bar(
 
     let c_start = ctrl.clone();
     bar = bar.child(cta_button(
+        "rec-start",
+        None,
         s.rec_start,
         "Start Recording (Enter)",
         theme,
-        Some(0xFF3B30FF),
+        Some((0xFF3B30FF, 0xFF5147FF, 0xD93025FF)),
         move || c_start.start_recording(),
     ));
     let c_cancel = ctrl.clone();
-    bar = bar.child(tool_button(
-        "✕",
+    bar = bar.child(icon_button(
+        "rec-cancel",
+        stroke_icon(ICON_CLOSE, theme.ink_primary, 14),
+        14.0,
         s.rec_cancel,
         false,
         false,

@@ -9,11 +9,13 @@
 use std::collections::HashSet;
 
 use captr_core::annotation::{
-    AnnotationShape, AnnotationTool, ShapeFillMode, arrow_head_wings, compute_loupe_layout,
-    contrasting_ink,
+    AnnotationShape, AnnotationTool, ShapeFillMode, arrow_head_wings,
+    compute_loupe_layout_with_insets, contrasting_ink,
 };
 use captr_core::capture::CapturePhase;
-use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalSize};
+use captr_core::coords::{
+    LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalSize, SafeAreaInsets,
+};
 use captr_core::image::{
     PixelFormat, RgbaColor, extract_loupe_grid_with_format, sample_pixel_with_format,
 };
@@ -128,10 +130,10 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
         p = p.restore();
 
         // 2b. Crisp selection border, 8-way resize handles, and dimension badge.
-        let accent = if ctrl.mode == OverlayMode::Record {
-            rgba(0xFF3B30FF)
+        let (border_color, handle_stroke) = if ctrl.mode == OverlayMode::Record {
+            (rgba(0xFF3B30FF).into(), rgba(0xFF3B30FF).into())
         } else {
-            rgba(0x0A84FFFF)
+            (rgba(0x38BDF8FF).into(), rgba(0x0284C7FF).into())
         };
         let show_handles = session.phase() == CapturePhase::Selected
             && active_tool == AnnotationTool::Select
@@ -139,26 +141,28 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
         p = paint_selection_chrome(
             p,
             sel_rect,
-            accent.into(),
+            border_color,
+            handle_stroke,
             show_handles,
             ctrl.display.scale_factor,
+            ctrl.safe_area_insets(),
         );
     } else if let Some(snap) = session.hovered_snap() {
-        // Smart Snap highlight border.
-        let accent: Hsla = if ctrl.mode == OverlayMode::Record {
-            rgba(0xFF3B30FF).into()
+        // Smart Snap highlight border (`#60A5FA` @ 93% alpha, 1px).
+        let hover_border: Hsla = if ctrl.mode == OverlayMode::Record {
+            rgba(0xFF3B30EE).into()
         } else {
-            rgba(0x0A84FFFF).into()
+            rgba(0x60A5FAEE).into()
         };
         p = p
             .save()
-            .stroke_color(accent)
-            .line_width(px(2.0))
+            .stroke_color(hover_border)
+            .line_width(px(1.0))
             .stroke_rect(to_bounds(snap))
             .restore();
     }
 
-    // 3. 11x11 Pixel Loupe when hovering or actively dragging/resizing a selection.
+    // 3. Circular 11x11 Pixel Loupe when hovering or actively dragging/resizing a selection.
     let show_loupe = pointer_inside
         && matches!(
             session.phase(),
@@ -172,6 +176,7 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
             session.cursor(),
             session.cursor_physical(),
             LogicalSize::new(display_w, display_h),
+            ctrl.safe_area_insets(),
             &ctrl.rgba_backdrop,
             ctrl.pixel_size,
             color_format,
@@ -211,23 +216,17 @@ fn paint_dimmed_backdrop(
 fn paint_selection_chrome(
     mut p: Painter,
     sel: LogicalRect,
-    accent: Hsla,
+    border_color: Hsla,
+    handle_stroke: Hsla,
     show_handles: bool,
     scale_factor: f64,
+    safe_area: SafeAreaInsets,
 ) -> Painter {
-    // Subtle outer hairline for contrast on dark wallpapers + crisp accent border.
+    // Crisp 1px selection border (`#38BDF8` in screenshot mode).
     p = p
         .save()
-        .stroke_color(rgba(0xFFFFFF66))
+        .stroke_color(border_color)
         .line_width(px(1.0))
-        .stroke_rect(to_bounds(LogicalRect::new(
-            sel.x - 1.0,
-            sel.y - 1.0,
-            sel.width + 2.0,
-            sel.height + 2.0,
-        )))
-        .stroke_color(accent)
-        .line_width(px(1.5))
         .stroke_rect(to_bounds(sel));
 
     if show_handles {
@@ -243,35 +242,53 @@ fn paint_selection_chrome(
             (sel.x, sel.max_y()),
             (sel.x, cy),
         ];
+        const HANDLE_R: f32 = 3.5;
         for (hx, hy) in handles {
+            let hx = hx as f32;
+            let hy = hy as f32;
+            // Subtle drop shadow halo behind each anchor dot.
             p = p
                 .begin_path()
                 .arc(
-                    px(hx as f32),
-                    px(hy as f32),
-                    px(4.0),
+                    px(hx),
+                    px(hy + 0.75),
+                    px(HANDLE_R + 0.5),
+                    Radians(0.0),
+                    Radians(std::f32::consts::TAU),
+                )
+                .fill_color(rgba(0x0000004D))
+                .fill();
+
+            // Crisp 3.5px white dot with 1px `#0284C7` stroke.
+            p = p
+                .begin_path()
+                .arc(
+                    px(hx),
+                    px(hy),
+                    px(HANDLE_R),
                     Radians(0.0),
                     Radians(std::f32::consts::TAU),
                 )
                 .fill_color(rgba(0xFFFFFFFF))
                 .fill()
-                .stroke_color(accent)
-                .line_width(px(1.5))
+                .stroke_color(handle_stroke)
+                .line_width(px(1.0))
                 .stroke();
         }
     }
 
-    // Dimension badge (W × H in physical pixels).
+    // Dimension badge (W × H in physical pixels), respecting top safe-area inset.
     let phys_w = (sel.width * scale_factor).round().max(1.0) as u32;
     let phys_h = (sel.height * scale_factor).round().max(1.0) as u32;
     let label = format!("{phys_w} × {phys_h}");
     let badge_w = (label.len() as f32 * 7.0 + 16.0).max(74.0);
     let badge_h = 22.0_f32;
+    let min_badge_y = (safe_area.top + 8.0).max(8.0) as f32;
     let badge_x = sel.x as f32;
-    let badge_y = if sel.y >= f64::from(badge_h) + 8.0 {
+    let badge_y = if sel.y as f32 >= min_badge_y + badge_h + 6.0 {
         sel.y as f32 - badge_h - 6.0
     } else {
-        sel.y as f32 + 6.0
+        (sel.y as f32 + 8.0).max(min_badge_y)
     };
     let badge_rect = Bounds {
         origin: point(px(badge_x), px(badge_y)),
@@ -809,32 +826,49 @@ fn paint_mosaic_brush(
 fn paint_selected_annotation_chrome(mut p: Painter, shape: &AnnotationShape) -> Painter {
     p = p.save();
     if let Some(bbox) = shape.bounding_box() {
+        const PAD: f64 = 4.0;
+        let outline = to_bounds(LogicalRect::new(
+            bbox.x - PAD,
+            bbox.y - PAD,
+            bbox.width.max(4.0) + PAD * 2.0,
+            bbox.height.max(4.0) + PAD * 2.0,
+        ));
         p = p
-            .stroke_color(rgba(0x0A84FFCC))
+            .begin_path()
+            .round_rect(outline, px(3.0))
+            .fill_color(rgba(0x38BDF814))
+            .fill()
+            .stroke_color(rgba(0x38BDF8D9))
             .line_width(px(1.0))
-            .line_dash(&[px(4.0), px(3.0)])
-            .stroke_rect(to_bounds(LogicalRect::new(
-                bbox.x - 3.0,
-                bbox.y - 3.0,
-                bbox.width + 6.0,
-                bbox.height + 6.0,
-            )))
-            .line_dash(&[]);
+            .stroke();
     }
+    const HANDLE_R: f32 = 4.0;
     for (_, anchor) in shape.endpoint_handles() {
+        let ax = anchor.x as f32;
+        let ay = anchor.y as f32;
         p = p
             .begin_path()
             .arc(
-                px(anchor.x as f32),
-                px(anchor.y as f32),
-                px(4.5),
+                px(ax),
+                px(ay + 0.75),
+                px(HANDLE_R + 0.5),
+                Radians(0.0),
+                Radians(std::f32::consts::TAU),
+            )
+            .fill_color(rgba(0x00000059))
+            .fill()
+            .begin_path()
+            .arc(
+                px(ax),
+                px(ay),
+                px(HANDLE_R),
                 Radians(0.0),
                 Radians(std::f32::consts::TAU),
             )
             .fill_color(rgba(0xFFFFFFFF))
             .fill()
-            .stroke_color(rgba(0x0A84FFFF))
-            .line_width(px(1.5))
+            .stroke_color(rgba(0x0284C7FF))
+            .line_width(px(1.0))
             .stroke();
     }
     p.restore()
@@ -874,22 +908,28 @@ fn paint_ocr_layer(mut p: Painter, layer: &OcrLayerState) -> Painter {
     p.restore()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_pixel_loupe(
     mut p: Painter,
     cursor: LogicalPoint,
     cursor_phys: PhysicalPoint,
     display_size: LogicalSize,
+    safe_area: SafeAreaInsets,
     rgba_backdrop: &[u8],
     pixel_size: PhysicalSize,
     color_format: ColorFormat,
 ) -> Painter {
-    let layout = compute_loupe_layout(
+    let layout = compute_loupe_layout_with_insets(
         cursor,
         display_size,
         LogicalSize::new(LOUPE_WIDGET_W, LOUPE_WIDGET_H),
+        safe_area,
     );
     let ox = layout.rect.x as f32;
     let oy = layout.rect.y as f32;
+    let loupe_r = LOUPE_GRID_PX * 0.5;
+    let cx = ox + loupe_r;
+    let cy = oy + loupe_r;
 
     let grid = extract_loupe_grid_with_format(
         rgba_backdrop,
@@ -904,15 +944,32 @@ fn paint_pixel_loupe(
         .copied()
         .unwrap_or_else(|| RgbaColor::new(0, 0, 0, 255));
 
-    // Magnified 11×11 pixel grid container.
-    let grid_bounds = Bounds {
-        origin: point(px(ox), px(oy)),
-        size: size(px(LOUPE_GRID_PX), px(LOUPE_GRID_PX)),
-    };
+    // Subtle circular drop shadow halo behind the loupe lens.
     p = p
         .save()
         .begin_path()
-        .round_rect(grid_bounds, px(8.0))
+        .arc(
+            px(cx),
+            px(cy + 2.0),
+            px(loupe_r + 1.5),
+            Radians(0.0),
+            Radians(std::f32::consts::TAU),
+        )
+        .fill_color(rgba(0x0000004D))
+        .fill()
+        .restore();
+
+    // Circular clip for the magnified 11×11 pixel grid.
+    p = p
+        .save()
+        .begin_path()
+        .arc(
+            px(cx),
+            px(cy),
+            px(loupe_r),
+            Radians(0.0),
+            Radians(std::f32::consts::TAU),
+        )
         .clip();
 
     for row in 0..LOUPE_GRID_DIM {
@@ -931,7 +988,7 @@ fn paint_pixel_loupe(
         }
     }
 
-    // Subtle pixel grid hairlines.
+    // Subtle pixel grid hairlines inside the circular lens.
     p = p
         .stroke_color(rgba(0xFFFFFF22))
         .line_width(px(0.5))
@@ -946,11 +1003,17 @@ fn paint_pixel_loupe(
     }
     p = p.stroke();
 
-    // Center pixel crosshair highlight.
+    // Centered pixel crosshair highlight (high-contrast dual stroke).
     let center_x = ox + LOUPE_RADIUS as f32 * LOUPE_CELL_PX;
     let center_y = oy + LOUPE_RADIUS as f32 * LOUPE_CELL_PX;
     p = p
-        .stroke_color(rgba(0x0A84FFFF))
+        .stroke_color(rgba(0x00000080))
+        .line_width(px(2.5))
+        .stroke_rect(Bounds {
+            origin: point(px(center_x), px(center_y)),
+            size: size(px(LOUPE_CELL_PX), px(LOUPE_CELL_PX)),
+        })
+        .stroke_color(rgba(0x38BDF8FF))
         .line_width(px(1.5))
         .stroke_rect(Bounds {
             origin: point(px(center_x), px(center_y)),
@@ -958,16 +1021,33 @@ fn paint_pixel_loupe(
         })
         .restore();
 
-    // Outer frame for the loupe grid.
+    // Crisp circular outer border ring (dark outer hairline + bright inner ring).
     p = p
         .save()
         .begin_path()
-        .round_rect(grid_bounds, px(8.0))
-        .stroke_color(rgba(0xFFFFFF4D))
+        .arc(
+            px(cx),
+            px(cy),
+            px(loupe_r + 0.5),
+            Radians(0.0),
+            Radians(std::f32::consts::TAU),
+        )
+        .stroke_color(rgba(0x00000066))
+        .line_width(px(1.5))
+        .stroke()
+        .begin_path()
+        .arc(
+            px(cx),
+            px(cy),
+            px(loupe_r - 0.5),
+            Radians(0.0),
+            Radians(std::f32::consts::TAU),
+        )
+        .stroke_color(rgba(0xFFFFFFCC))
         .line_width(px(1.5))
         .stroke();
 
-    // Readout pill beneath the grid.
+    // Readout pill beneath the circular loupe.
     let pill_y = oy + LOUPE_GRID_PX + 4.0;
     let pill_bounds = Bounds {
         origin: point(px(ox), px(pill_y)),

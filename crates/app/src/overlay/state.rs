@@ -11,18 +11,19 @@ use captr_core::annotation::{
     AnnotationHandle, AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool,
     MosaicDrawMode, MosaicStyle, ShapeFillMode, composite_annotations, simplify_polyline,
 };
-use captr_core::capture::{CapturePhase, CaptureSessionState};
-use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
+use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
+use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize, SafeAreaInsets};
 use captr_core::image::{
     PixelFormat, RgbaColor, RgbaImageData, crop_to_rgba, sample_pixel_with_format,
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::PinState;
 use captr_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
+use captr_core::selection::{ResizeHandle, SelectionHit};
 use captr_core::window::WindowSnapshot;
 use captr_platform::{CapturedFrame, PermissionStatus, save_rgba_as_png};
 use nsh_core::prelude::{
-    KeyEvent, Signal, SignalEquals, blocking, signal, signal_with, spawn, timer,
+    Cursor, KeyEvent, Signal, SignalEquals, blocking, signal, signal_with, spawn, timer,
 };
 
 use crate::bridge::{AppBridge, OverlayMode};
@@ -407,7 +408,9 @@ impl OverlayController {
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
                 if let Some(shape) = stack.get_mut(idx) {
-                    shape.set_stroke_width(stroke);
+                    let _ = shape.set_stroke_width(stroke);
+                    let _ = shape.set_highlighter_width(hl);
+                    let _ = shape.set_font_size(font);
                 }
             });
         }
@@ -420,9 +423,106 @@ impl OverlayController {
         }
     }
 
-    /// Updates closed-shape fill mode (`Rectangle`, `Ellipse`).
+    /// Updates closed-shape fill mode (`Rectangle`, `Ellipse`) and applies it
+    /// to any currently selected committed shape.
     pub fn set_fill_mode(&self, mode: ShapeFillMode) {
         self.style.update(|s| s.fill_mode = mode);
+        if let Some(idx) = self.selected_annotation.get_untracked() {
+            self.annotations.update(|stack| {
+                stack.snapshot_for_edit();
+                if let Some(shape) = stack.get_mut(idx) {
+                    let _ = shape.set_fill_mode(mode);
+                }
+            });
+        }
+    }
+
+    /// Returns the [`AnnotationTool`] corresponding to the currently selected
+    /// committed annotation, if any.
+    #[must_use]
+    pub fn selected_shape_tool(&self) -> Option<AnnotationTool> {
+        let idx = self.selected_annotation.get()?;
+        let stack = self.annotations.get();
+        stack.get(idx).map(annotation_shape_tool)
+    }
+
+    /// Returns display-appropriate safe-area insets (macOS menu bar / notch at
+    /// the top and Dock margin at the bottom on the primary display).
+    #[must_use]
+    pub const fn safe_area_insets(&self) -> SafeAreaInsets {
+        if self.display.is_primary {
+            SafeAreaInsets {
+                top: 38.0,
+                bottom: 12.0,
+                left: 0.0,
+                right: 0.0,
+            }
+        } else {
+            SafeAreaInsets::top_only(28.0)
+        }
+    }
+
+    /// Computes the reactive [`Cursor`] appropriate for the current pointer
+    /// position, capture phase, active tool, OCR state, and hovered handles.
+    #[must_use]
+    pub fn active_cursor(&self) -> Cursor {
+        if self.text_edit.get().is_some() {
+            return Cursor::Text;
+        }
+
+        let session = self.session.get();
+        let cursor = session.cursor();
+
+        if let OcrUiState::Ready(ref layer) = self.ocr.get() {
+            if layer.hovered_index().is_some() {
+                return Cursor::Text;
+            }
+            if session
+                .selection()
+                .is_some_and(|sel| sel.rect().contains_point(cursor))
+            {
+                return Cursor::Text;
+            }
+            return Cursor::Crosshair;
+        }
+
+        if let Some(drag) = self.editing_drag.get() {
+            return match drag.handle {
+                AnnotationHandle::Body => Cursor::Grabbing,
+                AnnotationHandle::Start | AnnotationHandle::End => Cursor::Crosshair,
+            };
+        }
+
+        match session.phase() {
+            CapturePhase::HoverSnap | CapturePhase::DraggingNew { .. } => Cursor::Crosshair,
+            CapturePhase::MovingSelection { .. } => Cursor::Grabbing,
+            CapturePhase::ResizingSelection { handle } => resize_handle_cursor(handle),
+            CapturePhase::Selected => {
+                let active_tool = self.active_tool.get();
+                if active_tool == AnnotationTool::Text {
+                    return Cursor::Text;
+                }
+                if active_tool != AnnotationTool::Select {
+                    return Cursor::Crosshair;
+                }
+                let stack = self.annotations.get();
+                if let Some((_, handle)) = stack.hit_test(cursor, 6.0) {
+                    return match handle {
+                        AnnotationHandle::Body => Cursor::Grab,
+                        AnnotationHandle::Start | AnnotationHandle::End => Cursor::Pointer,
+                    };
+                }
+                if let Some(sel) = session.selection() {
+                    match sel.hit_test(cursor, HANDLE_HIT_RADIUS) {
+                        SelectionHit::Handle(handle) => resize_handle_cursor(handle),
+                        SelectionHit::Interior => Cursor::Move,
+                        SelectionHit::Outside => Cursor::Crosshair,
+                    }
+                } else {
+                    Cursor::Crosshair
+                }
+            }
+        }
     }
 
     /// Updates mosaic effect style (`Pixelate` vs `GaussianBlur`).
@@ -1452,6 +1552,39 @@ pub fn finalize_draft_shape(shape: AnnotationShape) -> Option<AnnotationShape> {
             })
         }
         other => Some(other),
+    }
+}
+
+/// Maps a committed [`AnnotationShape`] back to the [`AnnotationTool`] whose
+/// secondary options subbar configures its style.
+#[must_use]
+pub const fn annotation_shape_tool(shape: &AnnotationShape) -> AnnotationTool {
+    match shape {
+        AnnotationShape::Rectangle { .. } => AnnotationTool::Rectangle,
+        AnnotationShape::Ellipse { .. } => AnnotationTool::Ellipse,
+        AnnotationShape::Line { .. } => AnnotationTool::Line,
+        AnnotationShape::Arrow { .. } => AnnotationTool::Arrow,
+        AnnotationShape::Freehand { .. } => AnnotationTool::Pen,
+        AnnotationShape::Highlighter { .. } => AnnotationTool::Highlighter,
+        AnnotationShape::Numbered { .. } => AnnotationTool::Numbered,
+        AnnotationShape::Text { .. } => AnnotationTool::Text,
+        AnnotationShape::Spotlight { .. } => AnnotationTool::Spotlight,
+        AnnotationShape::Mosaic { .. }
+        | AnnotationShape::MosaicBrush { .. }
+        | AnnotationShape::BlurRect { .. }
+        | AnnotationShape::BlurBrush { .. } => AnnotationTool::Mosaic,
+    }
+}
+
+/// Maps a selection [`ResizeHandle`] to its corresponding NSH directional
+/// resize [`Cursor`].
+#[must_use]
+pub const fn resize_handle_cursor(handle: ResizeHandle) -> Cursor {
+    match handle {
+        ResizeHandle::Top | ResizeHandle::Bottom => Cursor::NsResize,
+        ResizeHandle::Left | ResizeHandle::Right => Cursor::EwResize,
+        ResizeHandle::TopLeft | ResizeHandle::BottomRight => Cursor::NwseResize,
+        ResizeHandle::TopRight | ResizeHandle::BottomLeft => Cursor::NeswResize,
     }
 }
 

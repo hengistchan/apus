@@ -12,6 +12,7 @@
 //!   through [`AppBridge`].
 
 pub mod canvas;
+pub mod icons;
 pub mod state;
 pub mod text_edit;
 pub mod toast;
@@ -25,7 +26,7 @@ use nsh_core::desktop::{
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
-    AnyElement, Cursor, Interactive, IntoElement, KeyCapture, KeyEvent, MouseEvent, ParentElement,
+    AnyElement, Interactive, IntoElement, KeyCapture, KeyEvent, MouseEvent, ParentElement,
     PointerEvents, ResponderEvent, Styled, TouchClaim, canvas as nsh_canvas, each, image, on_key,
     point, px, size, view,
 };
@@ -143,6 +144,7 @@ pub fn overlay_display_content(ctrl: OverlayController) -> AnyElement {
     .size(size(px(logical_w), px(logical_h)));
 
     let ctrl_paint = ctrl.clone();
+    let ctrl_cursor = ctrl.clone();
     let ctrl_move = ctrl.clone();
     let ctrl_leave = ctrl.clone();
     let ctrl_grant = ctrl.clone();
@@ -156,7 +158,7 @@ pub fn overlay_display_content(ctrl: OverlayController) -> AnyElement {
         .top(px(0.0))
         .w(px(logical_w))
         .h(px(logical_h))
-        .cursor(Cursor::Crosshair)
+        .cursor(move || ctrl_cursor.active_cursor())
         .claim_touches(TouchClaim::on_start())
         .on_mouse_move(move |e: &MouseEvent| {
             ctrl_move.on_pointer_move(LogicalPoint::new(
@@ -290,6 +292,7 @@ mod tests {
 
             // Hover over Safari window -> Smart Snap hits (50, 40, 200, 150).
             ctrl.on_pointer_move(LogicalPoint::new(100.0, 100.0));
+            assert_eq!(ctrl.active_cursor(), nsh_core::prelude::Cursor::Crosshair);
             assert_eq!(
                 ctrl.session.get_untracked().hovered_snap(),
                 Some(LogicalRect::new(50.0, 40.0, 200.0, 150.0))
@@ -326,6 +329,7 @@ mod tests {
             let drawing = paint_overlay(&ctrl).finish();
             assert!(!drawing.ops.is_empty());
 
+            ctrl.select_tool(AnnotationTool::Spotlight);
             overlay_display_content(ctrl)
         }
     }
@@ -336,9 +340,9 @@ mod tests {
         let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
             OverlayHarness,
         >()))?;
-        // Verify both primary toolbar (Rectangle glyph) and secondary options bar ("S") mounted.
-        app.wait_for("□")?;
-        app.wait_for("S")?;
+        // Toolbar icons are SVGs (not text); the Spotlight subbar exposes text presets.
+        app.wait_for("35%")?;
+        app.wait_for("75%")?;
         Ok(())
     }
 }
