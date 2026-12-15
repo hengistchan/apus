@@ -2,24 +2,43 @@
 //!
 //! ## Module Contract
 //! - Entrypoint: [`preferences_host`] mounted once inside [`crate::CaptrApp`].
-//! - Subscribes to [`AppBridge::preferences_open`] and [`AppBridge::settings`].
-//! - Uses `nsh-base` controls (`Button`, `Switch`, `Select`, `Tabs`, etc.) styled
+//! - Inner view: [`preferences_content`] cleanly separated for `nsh-testing`
+//!   headless tests.
+//! - Subscribes to [`AppBridge::preferences_open`], [`AppBridge::preferences_check_updates`],
+//!   [`AppBridge::settings`], and [`AppBridge::theme_pref`].
+//! - Uses `nsh-base` controls (`button`, `switch`, `tabs`, `tab`, `link`) styled
 //!   with [`crate::theme::SurfaceTheme`] tokens and [`crate::i18n::strings`].
-//! - Persists changes via [`AppBridge::update_settings`] and uses NSH desktop APIs
-//!   for Launch-at-Login (`launch_at_login` / `set_launch_at_login`) and folder
-//!   selection (`AppBridge::prompt_pick_folder`).
 
+mod general;
+mod permissions;
+mod shortcuts;
+mod state;
+mod toolbar;
+mod ui;
+
+use nsh_base::{tab, tabs};
 use nsh_core::desktop::{WindowKind, WindowPosition};
 use nsh_core::element::desktop::window as desktop_window;
-use nsh_core::prelude::{AnyElement, IntoElement, ParentElement, Styled, px, size, text, view};
+use nsh_core::geometry::Axis;
+use nsh_core::prelude::{
+    AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, KeyEvent, ParentElement,
+    Styled, dynamic, effect, px, scroll, size, text, view,
+};
 
 use crate::bridge::AppBridge;
-use crate::i18n::{resolve_language, strings};
+use crate::i18n::{fmt_update_available, resolve_language, strings};
+
+use self::general::render_general_tab;
+use self::permissions::render_permissions_tab;
+use self::shortcuts::render_shortcuts_tab;
+use self::state::{PrefsState, UpdateCheckState};
+use self::toolbar::render_toolbar_tab;
+use self::ui::PrefsPalette;
 
 /// Active top-toolbar tab in the Preferences window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreferencesTab {
-    /// Capture shortcut, save location, appearance, and language.
+    /// Capture/record shortcuts, save location, appearance, language, diagnostics, and updates.
     #[default]
     General,
     /// Inline capture toolbar tool visibility and order.
@@ -45,7 +64,7 @@ pub fn preferences_host(bridge: AppBridge) -> AnyElement {
             strings(lang).prefs_window_title.to_string()
         })
         .default_position(WindowPosition::Center)
-        .default_size(size(px(640.0), px(480.0)))
+        .default_size(size(px(640.0), px(576.0)))
         .open(open_sig)
         .on_open_change(move |e| {
             if !e.open {
@@ -56,20 +75,250 @@ pub fn preferences_host(bridge: AppBridge) -> AnyElement {
         .into_element()
 }
 
-/// Inner content of the Preferences window (also directly mountable in headless tests).
+/// Inner content of the Preferences window (directly mountable in headless tests).
 pub fn preferences_content(bridge: AppBridge) -> AnyElement {
-    let settings_sig = bridge.settings;
+    let state = PrefsState::new(bridge.clone());
+
+    // React to "Check for Updates..." triggered from the system tray.
+    let check_updates_sig = bridge.preferences_check_updates;
+    let state_updates = state.clone();
+    effect(move || {
+        if check_updates_sig.get() {
+            state_updates.select_tab(PreferencesTab::General);
+            state_updates.trigger_update_check();
+            check_updates_sig.set(false);
+        }
+    });
+
+    let theme_sig = bridge.theme_pref;
+    let active_tab_sig = state.active_tab;
+    let state_keys = state.clone();
+    let state_tabs = state.clone();
+    let state_body = state.clone();
+    let state_footer = state.clone();
+
     view()
+        .test_id("captr-preferences-root")
+        .focusable(true)
         .size_full()
-        .p_6()
-        .gap_3()
-        .child(text(move || {
+        .overflow_hidden()
+        .flex_col()
+        .bg(move || PrefsPalette::resolve(theme_sig.get()).background)
+        .on_key_down(move |event: &KeyEvent| state_keys.handle_key_down(event))
+        .child(render_toolbar(state_tabs))
+        .child(
+            scroll()
+                .test_id("prefs-body-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(24.0))
+                        .py(px(16.0))
+                        .flex_col()
+                        .child(dynamic(move || match active_tab_sig.get() {
+                            PreferencesTab::General => render_general_tab(state_body.clone()),
+                            PreferencesTab::Toolbar => render_toolbar_tab(state_body.clone()),
+                            PreferencesTab::Permissions => {
+                                render_permissions_tab(state_body.clone())
+                            }
+                            PreferencesTab::Shortcuts => render_shortcuts_tab(state_body.clone()),
+                        })),
+                ),
+        )
+        .child(render_footer(state_footer))
+        .into_element()
+}
+
+fn render_toolbar(state: PrefsState) -> AnyElement {
+    let settings_sig = state.bridge.settings;
+    let theme_sig = state.bridge.theme_pref;
+    let active_tab_sig = state.active_tab;
+
+    view()
+        .flex_shrink_0()
+        .w_full()
+        .py(px(10.0))
+        .flex_col()
+        .items_center()
+        .gap(px(8.0))
+        .bg(move || PrefsPalette::resolve(theme_sig.get()).title_bar)
+        .border_b_1()
+        .border_b_color(move || PrefsPalette::resolve(theme_sig.get()).title_bar_border)
+        .child(
+            text(move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).prefs_window_title
+            })
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(move || PrefsPalette::resolve(theme_sig.get()).foreground),
+        )
+        .child(
+            tabs()
+                .orientation(Some(Axis::Horizontal))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(nav_tab_item(
+                    "tab-general",
+                    PreferencesTab::General,
+                    active_tab_sig,
+                    state.clone(),
+                    move || strings(resolve_language(settings_sig.get().language)).nav_general,
+                ))
+                .child(nav_tab_item(
+                    "tab-toolbar",
+                    PreferencesTab::Toolbar,
+                    active_tab_sig,
+                    state.clone(),
+                    move || strings(resolve_language(settings_sig.get().language)).nav_toolbar,
+                ))
+                .child(nav_tab_item(
+                    "tab-permissions",
+                    PreferencesTab::Permissions,
+                    active_tab_sig,
+                    state.clone(),
+                    move || strings(resolve_language(settings_sig.get().language)).nav_permissions,
+                ))
+                .child(nav_tab_item(
+                    "tab-shortcuts",
+                    PreferencesTab::Shortcuts,
+                    active_tab_sig,
+                    state,
+                    move || strings(resolve_language(settings_sig.get().language)).nav_shortcuts,
+                )),
+        )
+        .into_element()
+}
+
+fn nav_tab_item(
+    id: &'static str,
+    target: PreferencesTab,
+    active_tab_sig: nsh_core::prelude::Signal<PreferencesTab>,
+    state: PrefsState,
+    label: impl Fn() -> &'static str + Copy + 'static,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref;
+    tab()
+        .test_id(id)
+        .selected(move || active_tab_sig.get() == target)
+        .min_w(px(84.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded_md()
+        .bg(move || {
+            let p = PrefsPalette::resolve(theme_sig.get());
+            if active_tab_sig.get() == target {
+                p.accent
+            } else {
+                nsh_core::prelude::transparent_black()
+            }
+        })
+        .hover(move |s| s.bg(move || PrefsPalette::resolve(theme_sig.get()).accent))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .on_press(move |_: &()| state.select_tab(target))
+        .child(
+            text(label)
+                .text_xs()
+                .style_when(
+                    move || active_tab_sig.get() == target,
+                    |s| s.font_weight(FontWeight::SEMIBOLD),
+                )
+                .text_color(move || {
+                    let p = PrefsPalette::resolve(theme_sig.get());
+                    if active_tab_sig.get() == target {
+                        p.accent_foreground
+                    } else {
+                        p.muted_foreground
+                    }
+                }),
+        )
+        .into_element()
+}
+
+fn render_footer(state: PrefsState) -> AnyElement {
+    let settings_sig = state.bridge.settings;
+    let theme_sig = state.bridge.theme_pref;
+    let note_sig = state.status_note;
+    let update_sig = state.update_state;
+
+    view()
+        .flex_shrink_0()
+        .w_full()
+        .px(px(16.0))
+        .py(px(8.0))
+        .border_t_1()
+        .border_t_color(move || PrefsPalette::resolve(theme_sig.get()).title_bar_border)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            text(move || note_sig.get().unwrap_or_default())
+                .text_xs()
+                .text_color(move || PrefsPalette::resolve(theme_sig.get()).muted_foreground),
+        )
+        .child(dynamic(move || {
             let lang = resolve_language(settings_sig.get().language);
-            strings(lang).prefs_window_title
-        }))
-        .child(text(move || {
-            let lang = resolve_language(settings_sig.get().language);
-            strings(lang).prefs_subtitle
+            let t = strings(lang);
+            let mut status = view().flex_row().items_center().gap(px(6.0)).child(
+                text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .text_xs()
+                    .text_color(move || PrefsPalette::resolve(theme_sig.get()).muted_foreground),
+            );
+
+            match update_sig.get() {
+                UpdateCheckState::Idle
+                | UpdateCheckState::Failed(_)
+                | UpdateCheckState::InstallFailed(..) => {}
+                UpdateCheckState::Checking => {
+                    status = status.child(
+                        text(format!("· {}", t.updates_checking))
+                            .text_xs()
+                            .text_color(move || {
+                                PrefsPalette::resolve(theme_sig.get()).muted_foreground
+                            }),
+                    );
+                }
+                UpdateCheckState::Downloading(_) => {
+                    status = status.child(
+                        text(format!("· {}", t.updates_downloading))
+                            .text_xs()
+                            .text_color(move || {
+                                PrefsPalette::resolve(theme_sig.get()).muted_foreground
+                            }),
+                    );
+                }
+                UpdateCheckState::Installing(_) => {
+                    status = status.child(
+                        text(format!("· {}", t.updates_installing))
+                            .text_xs()
+                            .text_color(move || {
+                                PrefsPalette::resolve(theme_sig.get()).muted_foreground
+                            }),
+                    );
+                }
+                UpdateCheckState::UpToDate => {
+                    status = status.child(
+                        text(format!("· {}", t.status_up_to_date))
+                            .text_xs()
+                            .text_color(move || PrefsPalette::resolve(theme_sig.get()).success),
+                    );
+                }
+                UpdateCheckState::Available(info) => {
+                    status = status.child(
+                        text(fmt_update_available(lang, &info.tag_name))
+                            .text_xs()
+                            .text_color(move || PrefsPalette::resolve(theme_sig.get()).info),
+                    );
+                }
+            }
+
+            status.into_element()
         }))
         .into_element()
 }

@@ -1,38 +1,265 @@
-//! Headless NSH UI smoke tests for `captr-app` using `nsh-testing`.
+//! Headless NSH UI tests for `captr-app` Preferences using `nsh-testing`.
 //!
-//! Verifies that Captr's NSH components, reactive [`AppBridge`] signals, and
-//! localized strings mount and render cleanly under `cargo test --workspace`
-//! with zero GPU or display server required.
+//! Verifies that Captr's Preferences window, tab navigation, theme/language
+//! reactivity, save directory selection, toolbar customization, permissions
+//! toggles, and hotkey recorder mount and interact cleanly under
+//! `cargo test --workspace` with zero GPU or display server required.
 
-use captr_core::settings::{AppSettings, LanguagePreference};
-use nsh_core::prelude::{Component, IntoElement, NoEvent, Scope};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use captr_core::settings::{
+    AppSettings, LanguagePreference, SaveLocation, ThemePreference, ToolbarToolId,
+};
+use nsh_core::prelude::{Component, IntoElement, NoEvent, Prop, Props, Scope, effect};
 use nsh_engine::EngineConfig;
 
-use captr_app::bridge::AppBridge;
+use captr_app::bridge::{AppBridge, SharedSettings};
 use captr_app::settings::preferences_content;
 
-struct HeadlessPreferencesFixture;
+static FIXTURE_SLOTS: OnceLock<Mutex<Vec<SharedSettings>>> = OnceLock::new();
 
-impl Component for HeadlessPreferencesFixture {
-    type Props = ();
+fn register_fixture(settings: SharedSettings) -> usize {
+    let slots = FIXTURE_SLOTS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let idx = guard.len();
+    guard.push(settings);
+    idx
+}
+
+fn fixture_settings(slot: usize) -> SharedSettings {
+    let slots = FIXTURE_SLOTS.get_or_init(|| Mutex::new(Vec::new()));
+    let guard = slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.get(slot).cloned().unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct FixtureProps {
+    slot: Prop<usize>,
+}
+
+struct SharedFixture;
+
+impl Component for SharedFixture {
+    type Props = FixtureProps;
     type Event = NoEvent;
 
-    fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
-        let settings = AppSettings {
-            language: LanguagePreference::English,
-            ..AppSettings::default()
-        };
-        let bridge = AppBridge::headless(settings);
+    fn view(props: FixtureProps, _cx: Scope<Self::Event>) -> impl IntoElement {
+        let shared = fixture_settings(props.slot.get_untracked());
+        let bridge = AppBridge::headless(shared.get());
+        let bridge_settings = bridge.settings;
+        effect(move || {
+            let latest = bridge_settings.get();
+            shared.update(|slot| *slot = latest);
+        });
         preferences_content(bridge)
     }
 }
 
+fn start_preferences(
+    initial: AppSettings,
+) -> Result<(nsh_testing::Headless, SharedSettings), Box<dyn std::error::Error>> {
+    let shared = SharedSettings::in_memory(initial);
+    let slot = register_fixture(shared.clone());
+    let app = nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root_with::<
+        SharedFixture,
+    >(move || FixtureProps {
+        slot: Prop::from(slot),
+    })))?;
+    Ok((app, shared))
+}
+
 #[test]
-fn headless_preferences_renders_localized_title() -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
-        HeadlessPreferencesFixture,
-    >()))?;
+fn headless_preferences_renders_localized_title_and_general_controls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, _shared) = start_preferences(AppSettings {
+        language: LanguagePreference::English,
+        ..AppSettings::default()
+    })?;
 
     app.wait_for("Captr Preferences")?;
+    assert!(app.shows("General"));
+    assert!(app.shows("Toolbar"));
+    assert!(app.shows("Permissions"));
+    assert!(app.shows("Shortcuts"));
+    assert!(app.shows("Capture shortcut:"));
+    assert!(app.shows("Record shortcut:"));
+    assert!(app.shows("Save location:"));
+    assert!(app.shows("Appearance:"));
+    assert!(app.shows("Language:"));
+    assert!(app.shows("Check for updates"));
+    Ok(())
+}
+
+#[test]
+fn headless_preferences_switches_tabs_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, _shared) = start_preferences(AppSettings {
+        language: LanguagePreference::English,
+        ..AppSettings::default()
+    })?;
+
+    app.wait_for("Captr Preferences")?;
+
+    // Switch to Toolbar tab
+    app.press("id:tab-toolbar")?;
+    app.wait_for("Reset default")?;
+    assert!(app.shows("Rectangle (R)"));
+
+    // Switch to Permissions tab
+    app.press("id:tab-permissions")?;
+    app.wait_for("Screen Recording:")?;
+    assert!(app.shows("UI-Element Smart Snap:"));
+    assert!(app.shows("Mic:"));
+
+    // Switch to Shortcuts tab
+    app.press("id:tab-shortcuts")?;
+    app.wait_for("Capture Overlay")?;
+    assert!(app.shows("Smart Pin"));
+    assert!(app.shows("In-selection OCR"));
+
+    // Switch back to General tab
+    app.press("id:tab-general")?;
+    app.wait_for("Capture shortcut:")?;
+    Ok(())
+}
+
+#[test]
+fn headless_preferences_language_and_theme_react_immediately()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, shared) = start_preferences(AppSettings {
+        language: LanguagePreference::English,
+        theme: ThemePreference::Dark,
+        ..AppSettings::default()
+    })?;
+
+    app.wait_for("Captr Preferences")?;
+
+    // Switch language to Simplified Chinese
+    app.press("id:lang-pref-zh-cn")?;
+    app.wait_for("Captr 偏好设置")?;
+    assert!(app.shows("通用"));
+    assert!(app.shows("工具栏"));
+    assert!(app.shows("权限与吸附"));
+    assert_eq!(shared.get().language, LanguagePreference::SimplifiedChinese);
+
+    // Switch theme to Light
+    app.press("id:theme-pref-light")?;
+    app.settle();
+    assert_eq!(shared.get().theme, ThemePreference::Light);
+
+    // Switch theme to System
+    app.press("id:theme-pref-system")?;
+    app.settle();
+    assert_eq!(shared.get().theme, ThemePreference::System);
+
+    // Switch language back to English
+    app.press("id:lang-pref-en")?;
+    app.wait_for("Captr Preferences")?;
+    assert_eq!(shared.get().language, LanguagePreference::English);
+    Ok(())
+}
+
+#[test]
+fn headless_preferences_updates_save_location_and_custom_folder()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, shared) = start_preferences(AppSettings {
+        language: LanguagePreference::English,
+        save_location: SaveLocation::Desktop,
+        ..AppSettings::default()
+    })?;
+
+    app.wait_for("~/Desktop")?;
+
+    // Switch to Pictures preset
+    app.press("id:save-loc-pictures")?;
+    app.wait_for("~/Pictures")?;
+    assert_eq!(shared.get().save_location, SaveLocation::Pictures);
+    assert_eq!(shared.get().custom_save_dir, None);
+
+    // Pick a custom folder via mocked NSH pick_paths dialog
+    app.on_pick_paths(vec![PathBuf::from("/tmp/captr-custom-shots")])?;
+    app.press("id:choose-save-dir-btn")?;
+    app.wait_for("/tmp/captr-custom-shots")?;
+    assert_eq!(
+        shared.get().custom_save_dir.as_deref(),
+        Some("/tmp/captr-custom-shots")
+    );
+
+    // Reset back to preset
+    app.press("id:reset-save-dir-btn")?;
+    app.wait_for("~/Pictures")?;
+    assert_eq!(shared.get().custom_save_dir, None);
+    Ok(())
+}
+
+#[test]
+fn headless_preferences_updates_diagnostics_toolbar_and_permissions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, shared) = start_preferences(AppSettings {
+        language: LanguagePreference::English,
+        diagnostics_enabled: true,
+        ui_element_snap: false,
+        ..AppSettings::default()
+    })?;
+
+    app.wait_for("Captr Preferences")?;
+
+    // Toggle diagnostics off
+    app.press("id:diagnostics-switch")?;
+    app.settle();
+    assert!(!shared.get().diagnostics_enabled);
+
+    // Toggle a toolbar tool off and then reset defaults
+    app.press("id:tab-toolbar")?;
+    app.wait_for("Reset default")?;
+    app.press("id:tb-switch-vis-rect")?;
+    app.settle();
+    assert!(
+        !shared
+            .get()
+            .toolbar
+            .visible_tools
+            .contains(&ToolbarToolId::Rectangle)
+    );
+    app.press("id:tb-reset-default")?;
+    app.settle();
+    assert!(
+        shared
+            .get()
+            .toolbar
+            .visible_tools
+            .contains(&ToolbarToolId::Rectangle)
+    );
+
+    // Toggle UI-Element Smart Snap on in Permissions tab
+    app.press("id:tab-permissions")?;
+    app.wait_for("UI-Element Smart Snap:")?;
+    app.press("id:toggle-ui-snap")?;
+    app.wait_for("Grant Accessibility")?;
+    assert!(shared.get().ui_element_snap);
+    Ok(())
+}
+
+#[test]
+fn headless_preferences_hotkey_recorder_enters_and_cancels()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, _shared) = start_preferences(AppSettings {
+        language: LanguagePreference::English,
+        ..AppSettings::default()
+    })?;
+
+    app.wait_for("Click to record")?;
+
+    // Enter recording mode
+    app.press("id:capture-hotkey-recorder")?;
+    app.wait_for("Press shortcut… (Esc to cancel)")?;
+
+    // Clicking the recorder again cancels recording cleanly
+    app.press("id:capture-hotkey-recorder")?;
+    app.wait_for("Click to record")?;
     Ok(())
 }

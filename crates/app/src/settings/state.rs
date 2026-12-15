@@ -1,0 +1,704 @@
+//! Reactive state machine and platform action handlers for the Preferences window.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use captr_core::settings::{
+    AppSettings, Hotkey, HotkeyKey, HotkeyModifiers, LanguagePreference, SaveLocation,
+    ThemePreference, ToolbarToolId,
+};
+use captr_platform::{
+    PermissionStatus, ReleaseUpdateInfo, UpdateProgress, check_for_update, download_update,
+    install_update, open_file_in_default_app, relaunch_app,
+};
+use nsh_core::element::desktop::{
+    launch_at_login, quit, set_launch_at_login, unregister_all_global_shortcuts,
+};
+use nsh_core::prelude::{KeyEvent, Signal, blocking, signal, spawn};
+
+use crate::bridge::AppBridge;
+use crate::diagnostics;
+use crate::i18n::{
+    fmt_hotkey_conflict, fmt_hotkey_failed, fmt_hotkey_updated, fmt_record_hotkey_updated,
+    fmt_save_updated, resolve_language, strings,
+};
+
+use super::PreferencesTab;
+
+/// Which global shortcut slot is currently being recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HotkeyTarget {
+    /// Global screenshot capture hotkey (`AppSettings::capture_hotkey`).
+    Capture,
+    /// Global screen recording hotkey (`AppSettings::record_hotkey`).
+    Record,
+}
+
+/// Lifecycle state of the Signed In-App Updater.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum UpdateCheckState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseUpdateInfo),
+    Failed(String),
+    Downloading(ReleaseUpdateInfo),
+    Installing(ReleaseUpdateInfo),
+    InstallFailed(ReleaseUpdateInfo, String),
+}
+
+/// Reactive controller shared across all Preferences tabs and footer.
+#[derive(Clone)]
+pub(crate) struct PrefsState {
+    pub bridge: AppBridge,
+    pub active_tab: Signal<PreferencesTab>,
+    pub recording_target: Signal<Option<HotkeyTarget>>,
+    pub status_note: Signal<Option<String>>,
+    pub update_state: Signal<UpdateCheckState>,
+    pub update_progress: Signal<Option<UpdateProgress>>,
+    pub launch_at_login_enabled: Signal<bool>,
+    pub screen_recording_granted: Signal<bool>,
+    pub accessibility_granted: Signal<bool>,
+    pub microphone_granted: Signal<bool>,
+    update_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+}
+
+impl PrefsState {
+    /// Initializes reactive Preferences state from `bridge` and queries live OS
+    /// permission and Launch-at-Login status.
+    #[must_use]
+    pub(crate) fn new(bridge: AppBridge) -> Self {
+        let initial_settings = bridge.settings.get_untracked();
+        let initial_note = if captr_platform::startup_hotkey_failed() {
+            let lang = resolve_language(initial_settings.language);
+            let label = initial_settings.capture_hotkey.display_label();
+            Some(fmt_hotkey_failed(lang, &label))
+        } else {
+            None
+        };
+
+        let (screen_ok, ax_ok, mic_ok, login_fallback) = match &bridge.services {
+            Some(services) => (
+                services.permissions.screen_recording_status() == PermissionStatus::Granted,
+                services.permissions.accessibility_status() == PermissionStatus::Granted,
+                services.permissions.microphone_status() == PermissionStatus::Granted,
+                services.launch_at_login.is_enabled(),
+            ),
+            None => (false, false, false, false),
+        };
+
+        let state = Self {
+            bridge,
+            active_tab: signal(PreferencesTab::General),
+            recording_target: signal(None),
+            status_note: signal(initial_note),
+            update_state: signal(UpdateCheckState::Idle),
+            update_progress: signal(None),
+            launch_at_login_enabled: signal(login_fallback),
+            screen_recording_granted: signal(screen_ok),
+            accessibility_granted: signal(ax_ok),
+            microphone_granted: signal(mic_ok),
+            update_cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
+        };
+
+        // Query NSH desktop login-item status asynchronously (no-op in headless tests).
+        let state_login = state.clone();
+        spawn(async move {
+            let enabled = launch_at_login().await;
+            if enabled {
+                state_login.launch_at_login_enabled.set(true);
+            }
+        });
+
+        state
+    }
+
+    /// Switches the active Preferences tab and cancels any active hotkey recording.
+    pub(crate) fn select_tab(&self, tab: PreferencesTab) {
+        if self.active_tab.get_untracked() != tab {
+            self.cancel_recording_hotkey();
+            self.active_tab.set(tab);
+            self.status_note.set(None);
+            if tab == PreferencesTab::Permissions {
+                self.refresh_permission_statuses();
+            }
+        }
+    }
+
+    /// Re-queries Screen Recording, Accessibility, and Microphone statuses.
+    pub(crate) fn refresh_permission_statuses(&self) {
+        let Some(services) = &self.bridge.services else {
+            return;
+        };
+        self.screen_recording_granted
+            .set(services.permissions.screen_recording_status() == PermissionStatus::Granted);
+        self.accessibility_granted
+            .set(services.permissions.accessibility_status() == PermissionStatus::Granted);
+        self.microphone_granted
+            .set(services.permissions.microphone_status() == PermissionStatus::Granted);
+    }
+
+    /// Begins or cancels live shortcut recording for `target`.
+    pub(crate) fn toggle_recording_hotkey(&self, target: HotkeyTarget) {
+        if self.recording_target.get_untracked() == Some(target) {
+            self.cancel_recording_hotkey();
+            return;
+        }
+        self.recording_target.set(Some(target));
+        self.status_note.set(None);
+        unregister_all_global_shortcuts();
+        if let Some(services) = &self.bridge.services {
+            let _ = services.overlay.set_hotkeys_suspended(true);
+        }
+    }
+
+    /// Cancels an in-progress shortcut recording and resumes global shortcuts.
+    pub(crate) fn cancel_recording_hotkey(&self) {
+        if self.recording_target.get_untracked().is_some() {
+            self.recording_target.set(None);
+            self.bridge.sync_global_shortcuts();
+            if let Some(services) = &self.bridge.services {
+                let _ = services.overlay.set_hotkeys_suspended(false);
+            }
+        }
+    }
+
+    /// Validates, persists, and live-registers a new global shortcut.
+    pub(crate) fn apply_hotkey(&self, target: HotkeyTarget, hotkey: Hotkey) {
+        let current = self.bridge.settings.get_untracked();
+        let lang = resolve_language(current.language);
+        let label = hotkey.display_label();
+        let other = match target {
+            HotkeyTarget::Capture => current.record_hotkey,
+            HotkeyTarget::Record => current.capture_hotkey,
+        };
+        if hotkey == other {
+            self.status_note
+                .set(Some(fmt_hotkey_conflict(lang, &label)));
+            return;
+        }
+
+        if let Some(services) = &self.bridge.services {
+            let result = match target {
+                HotkeyTarget::Capture => services.overlay.set_capture_hotkey(hotkey),
+                HotkeyTarget::Record => services.overlay.set_record_hotkey(hotkey),
+            };
+            let _ = services.overlay.set_hotkeys_suspended(false);
+            if let Err(err) = result {
+                tracing::warn!(error = %err, hotkey = %label, "failed to register custom hotkey");
+                self.recording_target.set(None);
+                self.bridge.sync_global_shortcuts();
+                self.status_note.set(Some(fmt_hotkey_failed(lang, &label)));
+                return;
+            }
+        }
+
+        self.recording_target.set(None);
+        self.bridge.update_settings(|s| match target {
+            HotkeyTarget::Capture => s.capture_hotkey = hotkey,
+            HotkeyTarget::Record => s.record_hotkey = hotkey,
+        });
+        self.status_note.set(Some(match target {
+            HotkeyTarget::Capture => fmt_hotkey_updated(lang, &label),
+            HotkeyTarget::Record => fmt_record_hotkey_updated(lang, &label),
+        }));
+    }
+
+    /// Resets `target` back to its built-in default shortcut.
+    pub(crate) fn reset_hotkey(&self, target: HotkeyTarget) {
+        let default = match target {
+            HotkeyTarget::Capture => Hotkey::DEFAULT_CAPTURE,
+            HotkeyTarget::Record => Hotkey::DEFAULT_RECORD,
+        };
+        self.apply_hotkey(target, default);
+    }
+
+    /// Handles window-level key events (live hotkey recording + `Cmd+1..4` + `Esc`/`Cmd+W`).
+    pub(crate) fn handle_key_down(&self, event: &KeyEvent) {
+        let key_lower = event.key.to_ascii_lowercase();
+        let mods = HotkeyModifiers {
+            cmd: event.modifiers.cmd,
+            ctrl: event.modifiers.ctrl,
+            alt: event.modifiers.alt,
+            shift: event.modifiers.shift,
+        };
+
+        if let Some(target) = self.recording_target.get_untracked() {
+            if key_lower == "escape" && mods.is_empty() {
+                self.cancel_recording_hotkey();
+                return;
+            }
+            if is_modifier_only_key(&key_lower) {
+                return;
+            }
+            let lang = resolve_language(self.bridge.settings.get_untracked().language);
+            let t = strings(lang);
+            let Some(parsed_key) = parse_key_event(event) else {
+                self.status_note
+                    .set(Some(t.hotkey_unsupported_key.to_string()));
+                return;
+            };
+            let hotkey = Hotkey::new(mods, parsed_key);
+            if !hotkey.is_valid() {
+                self.status_note
+                    .set(Some(t.hotkey_need_modifier.to_string()));
+                return;
+            }
+            self.apply_hotkey(target, hotkey);
+            return;
+        }
+
+        if key_lower == "escape" || (event.modifiers.cmd && key_lower == "w") {
+            self.bridge.close_preferences();
+            return;
+        }
+
+        if event.modifiers.cmd {
+            match key_lower.as_str() {
+                "1" => self.select_tab(PreferencesTab::General),
+                "2" => self.select_tab(PreferencesTab::Toolbar),
+                "3" => self.select_tab(PreferencesTab::Permissions),
+                "4" => self.select_tab(PreferencesTab::Shortcuts),
+                _ => {}
+            }
+        }
+    }
+
+    /// Selects a preset save directory (`~/Desktop`, `~/Pictures`, or `~/Downloads`).
+    pub(crate) fn select_save_location(&self, loc: SaveLocation) {
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        self.bridge.update_settings(|s| {
+            s.save_location = loc;
+            s.custom_save_dir = None;
+        });
+        let display = format!("~/{}", loc.home_subdir());
+        self.status_note.set(Some(fmt_save_updated(lang, &display)));
+    }
+
+    /// Opens the native folder picker via `AppBridge::prompt_pick_folder` (`pick_paths`).
+    pub(crate) fn choose_custom_save_dir(&self) {
+        let state = self.clone();
+        spawn(async move {
+            let Ok(Some(chosen)) = state.bridge.prompt_pick_folder().await else {
+                return;
+            };
+            let raw = chosen.to_string_lossy().to_string();
+            let lang = resolve_language(state.bridge.settings.get_untracked().language);
+            state.bridge.update_settings(|s| {
+                s.custom_save_dir = Some(raw.clone());
+            });
+            let display = shorten_home_path(&raw);
+            state
+                .status_note
+                .set(Some(fmt_save_updated(lang, &display)));
+        });
+    }
+
+    /// Updates the active theme preference (immediately updates NSH color scheme).
+    pub(crate) fn select_theme(&self, pref: ThemePreference) {
+        self.bridge.update_settings(|s| s.theme = pref);
+    }
+
+    /// Updates the active UI language preference reactively.
+    pub(crate) fn select_language(&self, pref: LanguagePreference) {
+        self.bridge.update_settings(|s| s.language = pref);
+        let resolved = resolve_language(pref);
+        if let Some(services) = &self.bridge.services {
+            let _ = services.overlay.set_shell_language(resolved);
+        }
+        self.status_note.set(None);
+    }
+
+    /// Toggles Launch at Login using NSH's `set_launch_at_login` API (falling back
+    /// to `captr_platform`'s provider when running outside a packaged NSH bundle).
+    pub(crate) fn toggle_launch_at_login(&self, checked: bool) {
+        let state = self.clone();
+        spawn(async move {
+            match set_launch_at_login(checked).await {
+                Ok(()) => {
+                    state.launch_at_login_enabled.set(checked);
+                    state.status_note.set(None);
+                }
+                Err(nsh_err) => {
+                    if let Some(services) = &state.bridge.services {
+                        if let Err(plat_err) = services.launch_at_login.set_enabled(checked) {
+                            state.status_note.set(Some(plat_err.to_string()));
+                        } else {
+                            state.status_note.set(None);
+                        }
+                        state
+                            .launch_at_login_enabled
+                            .set(services.launch_at_login.is_enabled());
+                    } else {
+                        state.launch_at_login_enabled.set(checked);
+                        state.status_note.set(Some(nsh_err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Toggles anonymous crash/error diagnostics.
+    pub(crate) fn toggle_diagnostics(&self, checked: bool) {
+        self.bridge
+            .update_settings(|s| s.diagnostics_enabled = checked);
+    }
+
+    /// Exports scrubbed diagnostic logs into the user's save directory and opens them.
+    pub(crate) fn export_diagnostic_logs(&self) {
+        let save_dir = self.bridge.shared_settings.save_directory();
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        match diagnostics::export_diagnostic_logs(&save_dir) {
+            Ok(path) => {
+                let _ = open_file_in_default_app(&path);
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().to_string(),
+                );
+                self.status_note
+                    .set(Some(format!("{}: {name}", strings(lang).logs_exported)));
+            }
+            Err(err) => {
+                self.status_note.set(Some(err));
+            }
+        }
+    }
+
+    /// Copies the local diagnostics log directory path to the clipboard.
+    pub(crate) fn copy_log_directory(&self) {
+        let log_path = diagnostics::log_file_path();
+        let dir = log_path.parent().map_or_else(
+            || log_path.display().to_string(),
+            |p| p.display().to_string(),
+        );
+        self.bridge.copy_text(dir.clone());
+        self.status_note
+            .set(Some(format!("Copied {}", shorten_home_path(&dir))));
+    }
+
+    /// Checks GitHub Releases off-thread for a newer signed release.
+    pub(crate) fn trigger_update_check(&self) {
+        if matches!(
+            self.update_state.get_untracked(),
+            UpdateCheckState::Checking
+                | UpdateCheckState::Downloading(_)
+                | UpdateCheckState::Installing(_)
+        ) {
+            return;
+        }
+        self.update_state.set(UpdateCheckState::Checking);
+        let state = self.clone();
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        spawn(async move {
+            let result =
+                blocking(move || check_for_update("hengistchan/captr", &current_ver)).await;
+            let next = match result {
+                Ok(Ok(Some(info))) => UpdateCheckState::Available(info),
+                Ok(Ok(None)) => UpdateCheckState::UpToDate,
+                Ok(Err(err)) => UpdateCheckState::Failed(err.to_string()),
+                Err(join_err) => UpdateCheckState::Failed(join_err.to_string()),
+            };
+            state.update_state.set(next);
+        });
+    }
+
+    /// Downloads, verifies (Ed25519), and installs `info`, then quits to let
+    /// the detached helper swap the bundle and relaunch Captr.
+    pub(crate) fn start_update_install(&self, info: ReleaseUpdateInfo) {
+        if matches!(
+            self.update_state.get_untracked(),
+            UpdateCheckState::Downloading(_) | UpdateCheckState::Installing(_)
+        ) {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.update_cancel.lock() {
+            *guard = Arc::clone(&cancel);
+        }
+        self.update_progress.set(None);
+        self.update_state
+            .set(UpdateCheckState::Downloading(info.clone()));
+
+        let state = self.clone();
+        let tag = info.tag_name.clone();
+        let shared_progress = Arc::new(Mutex::new(None::<UpdateProgress>));
+        let progress_writer = Arc::clone(&shared_progress);
+        let progress_reader = Arc::clone(&shared_progress);
+
+        // Background progress publisher.
+        let state_poll = self.clone();
+        spawn(async move {
+            loop {
+                nsh_core::prelude::timer(std::time::Duration::from_millis(200)).await;
+                if !matches!(
+                    state_poll.update_state.get_untracked(),
+                    UpdateCheckState::Downloading(_)
+                ) {
+                    break;
+                }
+                if let Ok(guard) = progress_reader.lock() {
+                    state_poll.update_progress.set(*guard);
+                }
+            }
+        });
+
+        spawn(async move {
+            let result = blocking(move || {
+                download_update(
+                    "hengistchan/captr",
+                    &tag,
+                    &mut |p| {
+                        if let Ok(mut guard) = progress_writer.lock() {
+                            *guard = Some(p);
+                        }
+                    },
+                    &cancel,
+                )
+            })
+            .await;
+
+            match result {
+                Ok(Ok(staged)) => {
+                    state
+                        .update_state
+                        .set(UpdateCheckState::Installing(info.clone()));
+                    match install_update(&staged) {
+                        Ok(()) => quit(),
+                        Err(err) => {
+                            state
+                                .update_state
+                                .set(UpdateCheckState::InstallFailed(info, err.to_string()));
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    state
+                        .update_state
+                        .set(UpdateCheckState::InstallFailed(info, err.to_string()));
+                }
+                Err(join_err) => {
+                    state
+                        .update_state
+                        .set(UpdateCheckState::InstallFailed(info, join_err.to_string()));
+                }
+            }
+        });
+    }
+
+    /// Cancels an active update download.
+    pub(crate) fn cancel_update_install(&self) {
+        if let Ok(guard) = self.update_cancel.lock() {
+            guard.store(true, Ordering::Relaxed);
+        }
+        if let UpdateCheckState::Downloading(info) = self.update_state.get_untracked() {
+            self.update_state.set(UpdateCheckState::Available(info));
+        }
+    }
+
+    /// Copies the Homebrew cask upgrade command to the system clipboard.
+    pub(crate) fn copy_brew_upgrade(&self) {
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        self.bridge.copy_text("brew upgrade --cask captr");
+        self.status_note
+            .set(Some(strings(lang).updates_brew_copied.to_string()));
+    }
+
+    /// Requests Screen Recording permission or refreshes status if already granted.
+    pub(crate) fn request_screen_recording(&self) {
+        if let Some(services) = &self.bridge.services {
+            if services.permissions.screen_recording_status() != PermissionStatus::Granted {
+                let _ = services.permissions.request_screen_recording();
+            }
+            self.refresh_permission_statuses();
+        }
+    }
+
+    /// Toggles opt-in `AXUIElement` UI-element Smart Snap.
+    pub(crate) fn toggle_ui_element_snap(&self, enabled: bool) {
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let t = strings(lang);
+        self.bridge.update_settings(|s| s.ui_element_snap = enabled);
+        let ax_ok = self.accessibility_granted.get_untracked();
+        if enabled && !ax_ok {
+            self.status_note.set(Some(t.note_ax_needed.to_string()));
+        } else {
+            self.status_note.set(Some(
+                if enabled {
+                    t.note_ui_snap_on
+                } else {
+                    t.note_ui_snap_off
+                }
+                .to_string(),
+            ));
+        }
+    }
+
+    /// Prompts macOS Accessibility permission for UI-element Smart Snap.
+    pub(crate) fn request_accessibility(&self) {
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        if let Some(services) = &self.bridge.services {
+            let _ = services.permissions.request_accessibility();
+            self.refresh_permission_statuses();
+        }
+        self.status_note
+            .set(Some(strings(lang).note_ax_prompted.to_string()));
+    }
+
+    /// Requests Microphone permission or refreshes status if already granted.
+    pub(crate) fn request_microphone(&self) {
+        if let Some(services) = &self.bridge.services {
+            if services.permissions.microphone_status() != PermissionStatus::Granted {
+                let _ = services.permissions.request_microphone();
+            }
+            self.refresh_permission_statuses();
+        }
+    }
+
+    /// Clears stale macOS TCC permission records for Captr.
+    pub(crate) fn reset_permission_records(&self) {
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let t = strings(lang);
+        let Some(services) = &self.bridge.services else {
+            self.status_note.set(Some(t.perm_reset_failed.to_string()));
+            return;
+        };
+        match services.permissions.reset_permission_records() {
+            Ok(()) => self.status_note.set(Some(t.perm_reset_done.to_string())),
+            Err(err) => self
+                .status_note
+                .set(Some(format!("{}: {err}", t.perm_reset_failed))),
+        }
+        self.refresh_permission_statuses();
+    }
+
+    /// Relaunches Captr after permission changes.
+    pub(crate) fn restart_app(&self) {
+        match relaunch_app() {
+            Ok(()) => quit(),
+            Err(_) => {
+                let lang = resolve_language(self.bridge.settings.get_untracked().language);
+                self.status_note
+                    .set(Some(strings(lang).restart_unavailable.to_string()));
+            }
+        }
+    }
+
+    /// Toggles visibility of a customizable annotation tool in the inline toolbar.
+    pub(crate) fn toggle_toolbar_tool(&self, tool: ToolbarToolId) {
+        self.bridge.update_settings(|s| s.toolbar.toggle(tool));
+    }
+
+    /// Moves a visible annotation tool one position earlier in the inline toolbar.
+    pub(crate) fn move_toolbar_tool_up(&self, tool: ToolbarToolId) {
+        self.bridge.update_settings(|s| {
+            s.toolbar.move_up(tool);
+        });
+    }
+
+    /// Moves a visible annotation tool one position later in the inline toolbar.
+    pub(crate) fn move_toolbar_tool_down(&self, tool: ToolbarToolId) {
+        self.bridge.update_settings(|s| {
+            s.toolbar.move_down(tool);
+        });
+    }
+
+    /// Restores the default inline annotation toolbar order and visibility.
+    pub(crate) fn reset_toolbar_tools(&self) {
+        self.bridge.update_settings(|s| s.toolbar.reset());
+    }
+}
+
+/// Formats a shortened display path (replacing `$HOME` prefix with `~`).
+#[must_use]
+pub(crate) fn shorten_home_path(raw: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(rest) = raw.strip_prefix(&home)
+    {
+        if rest.is_empty() {
+            return "~".to_string();
+        }
+        return format!("~{rest}");
+    }
+    raw.to_string()
+}
+
+/// Formats the active save destination path for display in Preferences.
+#[must_use]
+pub(crate) fn format_save_display(current: &AppSettings) -> String {
+    if let Some(custom) = &current.custom_save_dir {
+        shorten_home_path(custom)
+    } else {
+        format!("~/{}", current.save_location.home_subdir())
+    }
+}
+
+fn is_modifier_only_key(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "shift"
+            | "control"
+            | "alt"
+            | "meta"
+            | "super"
+            | "command"
+            | "option"
+            | "platform"
+            | "capslock"
+            | "fn"
+            | "altgraph"
+    )
+}
+
+/// Parses an NSH [`KeyEvent`] into a [`HotkeyKey`], preferring the physical DOM
+/// `code` when present (so `Option+X` on macOS maps cleanly to `X` instead of `≈`).
+fn parse_key_event(event: &KeyEvent) -> Option<HotkeyKey> {
+    if let Some(from_code) = parse_dom_code(event.code.as_str()) {
+        return Some(from_code);
+    }
+    HotkeyKey::from_token(event.key.as_str())
+}
+
+fn parse_dom_code(code: &str) -> Option<HotkeyKey> {
+    if let Some(letter) = code.strip_prefix("Key") {
+        return HotkeyKey::from_token(letter);
+    }
+    if let Some(digit) = code.strip_prefix("Digit") {
+        return HotkeyKey::from_token(digit);
+    }
+    match code {
+        "F1" => Some(HotkeyKey::F1),
+        "F2" => Some(HotkeyKey::F2),
+        "F3" => Some(HotkeyKey::F3),
+        "F4" => Some(HotkeyKey::F4),
+        "F5" => Some(HotkeyKey::F5),
+        "F6" => Some(HotkeyKey::F6),
+        "F7" => Some(HotkeyKey::F7),
+        "F8" => Some(HotkeyKey::F8),
+        "F9" => Some(HotkeyKey::F9),
+        "F10" => Some(HotkeyKey::F10),
+        "F11" => Some(HotkeyKey::F11),
+        "F12" => Some(HotkeyKey::F12),
+        "Space" => Some(HotkeyKey::Space),
+        "Tab" => Some(HotkeyKey::Tab),
+        "Enter" => Some(HotkeyKey::Enter),
+        "Backspace" => Some(HotkeyKey::Backspace),
+        "Delete" => Some(HotkeyKey::Delete),
+        "Minus" => Some(HotkeyKey::Minus),
+        "Equal" => Some(HotkeyKey::Equal),
+        "BracketLeft" => Some(HotkeyKey::BracketLeft),
+        "BracketRight" => Some(HotkeyKey::BracketRight),
+        "Backslash" => Some(HotkeyKey::Backslash),
+        "Semicolon" => Some(HotkeyKey::Semicolon),
+        "Quote" => Some(HotkeyKey::Quote),
+        "Comma" => Some(HotkeyKey::Comma),
+        "Period" => Some(HotkeyKey::Period),
+        "Slash" => Some(HotkeyKey::Slash),
+        "Backquote" => Some(HotkeyKey::Backquote),
+        "ArrowUp" => Some(HotkeyKey::Up),
+        "ArrowDown" => Some(HotkeyKey::Down),
+        "ArrowLeft" => Some(HotkeyKey::Left),
+        "ArrowRight" => Some(HotkeyKey::Right),
+        _ => None,
+    }
+}

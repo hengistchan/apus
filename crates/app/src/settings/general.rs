@@ -1,424 +1,466 @@
-//! General tab rendering (hotkeys, save location, appearance, language, updates).
+//! General Preferences tab: hotkeys, save destination, appearance, language,
+//! Launch at Login, diagnostics, and Signed In-App Updater.
 
-use captr_core::settings::{
-    AppSettings, Hotkey, LanguagePreference, ResolvedLanguage, SaveLocation, ThemePreference,
-};
+use captr_core::settings::{Hotkey, LanguagePreference, SaveLocation, ThemePreference};
 use captr_platform::UpdateProgress;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
-use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::link::Link;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::theme::ActiveTheme;
-use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
-use gpui_kit::{
-    BoxShadow, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, div, point, px, svg,
+use nsh_base::button;
+use nsh_core::prelude::{
+    AnyElement, ComponentBuilder, IntoElement, ParentElement, Styled, dynamic, px, text, view,
 };
 
-use crate::i18n::Strings;
+use crate::diagnostics;
+use crate::i18n::{Strings, resolve_language, strings};
 
-use super::widgets::{caption_text, form_row, format_preset_label, format_save_display};
-use super::{HotkeyTarget, PreferencesView, UpdateCheckState};
+use super::state::{
+    HotkeyTarget, PrefsState, UpdateCheckState, format_save_display, shorten_home_path,
+};
+use super::ui::{
+    PrefsPalette, caption_text, external_link, form_row, keycap, outline_button, primary_button,
+    segment_button, styled_switch,
+};
 
-impl PreferencesView {
-    fn render_hotkey_recorder(
-        &self,
-        target: HotkeyTarget,
-        hotkey: Hotkey,
-        default_hotkey: Hotkey,
-        t: &'static Strings,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let is_recording = self.recording_target == Some(target);
-        let is_custom = hotkey != default_hotkey;
-        let (recorder_id, recorder_focus) = match target {
-            HotkeyTarget::Capture => ("capture-hotkey-recorder", &self.hotkey_focus_handles[0]),
-            HotkeyTarget::Record => ("record-hotkey-recorder", &self.hotkey_focus_handles[1]),
-        };
-        let reset_id = match target {
-            HotkeyTarget::Capture => "capture-hotkey-reset",
-            HotkeyTarget::Record => "record-hotkey-reset",
-        };
-        let recording_bg = theme.primary.opacity(0.14);
-        let recording_hover = theme.primary.opacity(0.22);
-        let recording_border = theme.primary.opacity(0.38);
-        let hover_bg = theme.accent;
-        let ring = theme.ring;
+/// Renders the General Preferences tab reactively.
+pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
+    let settings_sig = state.bridge.settings;
+    let theme_sig = state.bridge.theme_pref;
+    let rec_sig = state.recording_target;
+    let login_sig = state.launch_at_login_enabled;
 
-        let mut row = div()
-            .w_full()
-            .p_1()
-            .rounded_lg()
-            .bg(if is_recording {
-                recording_bg
-            } else {
-                theme.muted
-            })
-            .border_1()
-            .border_color(if is_recording {
-                recording_border
-            } else {
-                theme.border
-            })
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_1p5()
-            .child(
-                div()
-                    .id(recorder_id)
-                    .track_focus(recorder_focus)
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .hover(move |s| {
-                        s.bg(if is_recording {
-                            recording_hover
-                        } else {
-                            hover_bg
-                        })
-                    })
-                    .focus_visible(move |s| {
-                        s.shadow(vec![BoxShadow {
-                            color: ring,
-                            offset: point(px(0.0), px(0.0)),
-                            blur_radius: px(0.0),
-                            spread_radius: px(2.0),
-                            inset: true,
-                        }])
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        if this.recording_target.is_none()
-                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                        {
-                            this.start_recording_hotkey(target, window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_recording_hotkey(target, window, cx);
-                    }))
-                    .child(if is_recording {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                svg()
-                                    .path("icons/keyboard.svg")
-                                    .size_3p5()
-                                    .text_color(theme.primary),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.primary)
-                                    .child(t.hotkey_press_prompt),
-                            )
-                    } else {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Kbd::label(hotkey.display_label()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(t.hotkey_click_to_record),
-                            )
-                    }),
-            );
+    dynamic(move || {
+        let current = settings_sig.get();
+        let lang = resolve_language(current.language);
+        let t = strings(lang);
+        let recording = rec_sig.get();
+        let launch_enabled = login_sig.get();
 
-        if is_custom && !is_recording {
-            row = row.child(
-                Button::new(reset_id)
-                    .small()
-                    .outline()
-                    .label(t.hotkey_reset)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.reset_hotkey(target, cx);
-                    })),
-            );
-        }
-
-        row
-    }
-
-    pub(super) fn render_general_tab(
-        &self,
-        current: &AppSettings,
-        lang: ResolvedLanguage,
-        t: &'static Strings,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let capture_recorder = self.render_hotkey_recorder(
+        let capture_recorder = render_hotkey_recorder(
+            state.clone(),
             HotkeyTarget::Capture,
             current.capture_hotkey,
             Hotkey::DEFAULT_CAPTURE,
+            recording == Some(HotkeyTarget::Capture),
             t,
-            cx,
         );
-        let record_recorder = self.render_hotkey_recorder(
+        let record_recorder = render_hotkey_recorder(
+            state.clone(),
             HotkeyTarget::Record,
             current.record_hotkey,
             Hotkey::DEFAULT_RECORD,
+            recording == Some(HotkeyTarget::Record),
             t,
-            cx,
         );
 
-        let save_display = format_save_display(current, lang, t);
-        let current_loc = current.save_location;
-        let has_custom_dir = current.custom_save_dir.is_some();
-        let view_entity = cx.entity().downgrade();
+        let save_row = render_save_location_row(state.clone(), &current, t);
+        let theme_row = render_theme_row(state.clone(), current.theme, t);
+        let lang_row = render_language_row(state.clone(), current.language, t);
 
-        let save_dropdown = Button::new("save-location-dropdown-trigger")
-            .small()
-            .outline()
-            .icon(Icon::empty().path("icons/folder.svg"))
-            .label(save_display)
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                for loc in SaveLocation::all().iter().copied() {
-                    let selected = !has_custom_dir && current_loc == loc;
-                    let item_label = format_preset_label(loc, lang, t);
-                    let weak = view_entity.clone();
-                    menu = menu.item(PopupMenuItem::new(item_label).checked(selected).on_click(
-                        move |_, _, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.select_save_location(loc, cx);
-                            });
-                        },
-                    ));
-                }
-                menu
-            });
-
-        let save_row = div()
-            .w_full()
-            .flex()
+        let state_login = state.clone();
+        let launch_row = view()
             .flex_col()
             .items_start()
-            .gap_1p5()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(save_dropdown)
-                    .child(
-                        Button::new("choose-save-dir-btn")
-                            .small()
-                            .outline()
-                            .label(t.btn_choose_dir)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.choose_custom_save_dir(cx);
-                            })),
-                    ),
-            )
-            .child(caption_text(t.save_location_desc, cx));
-
-        let theme_prefs = ThemePreference::all();
-        let mut theme_group = ButtonGroup::new("theme-pref-group").small().outline();
-        for pref in theme_prefs.iter().copied() {
-            let active = current.theme == pref;
-            theme_group = theme_group.child(
-                Button::new(("theme-pref", pref as usize))
-                    .label(t.theme_label(pref))
-                    .selected(active),
-            );
-        }
-        let theme_group =
-            theme_group.on_click(cx.listener(move |this, clicks: &Vec<usize>, window, cx| {
-                if let Some(&idx) = clicks.first()
-                    && let Some(&pref) = theme_prefs.get(idx)
-                {
-                    this.select_theme(pref, window, cx);
-                }
-            }));
-
-        let lang_prefs = LanguagePreference::all();
-        let mut lang_group = ButtonGroup::new("lang-pref-group").small().outline();
-        for pref in lang_prefs.iter().copied() {
-            let active = current.language == pref;
-            lang_group = lang_group.child(
-                Button::new(("lang-pref", pref as usize))
-                    .label(t.language_label(pref))
-                    .selected(active),
-            );
-        }
-        let lang_group =
-            lang_group.on_click(cx.listener(move |this, clicks: &Vec<usize>, window, cx| {
-                if let Some(&idx) = clicks.first()
-                    && let Some(&pref) = lang_prefs.get(idx)
-                {
-                    this.select_language(pref, window, cx);
-                }
-            }));
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(form_row(
-                t.capture_shortcut,
-                t.colon,
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap_1p5()
-                    .child(capture_recorder)
-                    .child(caption_text(t.capture_shortcut_desc, cx)),
-                cx,
-            ))
-            .child(form_row(
-                t.record_shortcut,
-                t.colon,
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap_1p5()
-                    .child(record_recorder)
-                    .child(caption_text(t.record_shortcut_desc, cx)),
-                cx,
-            ))
-            .child(form_row(t.save_location, t.colon, save_row, cx))
-            .child(form_row(
-                t.appearance,
-                t.colon,
-                div().flex().items_start().child(theme_group),
-                cx,
-            ))
-            .child(form_row(
-                t.language,
-                t.colon,
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap_1p5()
-                    .child(lang_group)
-                    .child(caption_text(t.language_desc, cx)),
-                cx,
-            ))
-            .child(form_row(
+            .gap(px(6.0))
+            .child(styled_switch(
+                "launch-at-login-switch",
+                launch_enabled,
                 t.launch_at_login,
-                t.colon,
-                div()
-                    .flex()
+                theme_sig,
+                move |checked| state_login.toggle_launch_at_login(checked),
+            ))
+            .child(caption_text(t.launch_at_login_desc, theme_sig))
+            .into_element();
+
+        let diagnostics_row = render_diagnostics_row(state.clone(), current.diagnostics_enabled, t);
+        let updates_row = render_updates_row(state.clone(), t);
+
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(16.0))
+            .child(form_row(
+                format!("{}{}", t.capture_shortcut, t.colon),
+                view()
+                    .w_full()
                     .flex_col()
                     .items_start()
-                    .gap_1p5()
-                    .child(
-                        Switch::new("launch-at-login-switch")
-                            .checked(self.launch_at_login_enabled)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.toggle_launch_at_login(*checked, cx);
-                            })),
-                    )
-                    .child(caption_text(t.launch_at_login_desc, cx)),
-                cx,
+                    .gap(px(6.0))
+                    .child(capture_recorder)
+                    .child(caption_text(t.capture_shortcut_desc, theme_sig))
+                    .into_element(),
+                theme_sig,
             ))
             .child(form_row(
-                t.diagnostics_label,
-                t.colon,
-                div()
-                    .flex()
+                format!("{}{}", t.record_shortcut, t.colon),
+                view()
+                    .w_full()
                     .flex_col()
                     .items_start()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2p5()
-                            .child(
-                                Switch::new("diagnostics-switch")
-                                    .checked(current.diagnostics_enabled)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.toggle_diagnostics(*checked, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("export-diagnostic-logs-btn")
-                                    .small()
-                                    .outline()
-                                    .label(t.btn_export_logs)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.export_diagnostic_logs(cx);
-                                    })),
-                            ),
-                    )
-                    .child(caption_text(t.diagnostics_desc, cx)),
-                cx,
+                    .gap(px(6.0))
+                    .child(record_recorder)
+                    .child(caption_text(t.record_shortcut_desc, theme_sig))
+                    .into_element(),
+                theme_sig,
             ))
             .child(form_row(
-                t.updates_label,
-                t.colon,
-                self.render_updates_control(t, cx),
-                cx,
+                format!("{}{}", t.save_location, t.colon),
+                save_row,
+                theme_sig,
             ))
+            .child(form_row(
+                format!("{}{}", t.appearance, t.colon),
+                theme_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.language, t.colon),
+                lang_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.launch_at_login, t.colon),
+                launch_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.diagnostics_label, t.colon),
+                diagnostics_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.updates_label, t.colon),
+                updates_row,
+                theme_sig,
+            ))
+            .into_element()
+    })
+}
+
+fn render_hotkey_recorder(
+    state: PrefsState,
+    target: HotkeyTarget,
+    hotkey: Hotkey,
+    default_hotkey: Hotkey,
+    is_recording: bool,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref;
+    let is_custom = hotkey != default_hotkey;
+    let (recorder_id, reset_id) = match target {
+        HotkeyTarget::Capture => ("capture-hotkey-recorder", "capture-hotkey-reset"),
+        HotkeyTarget::Record => ("record-hotkey-recorder", "record-hotkey-reset"),
+    };
+
+    let state_click = state.clone();
+    let trigger = button()
+        .test_id(recorder_id)
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded_md()
+        .hover(move |s| {
+            s.bg(move || {
+                let p = PrefsPalette::resolve(theme_sig.get());
+                if is_recording {
+                    p.primary_tint
+                } else {
+                    p.accent
+                }
+            })
+        })
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .on_press(move |_: &()| state_click.toggle_recording_hotkey(target))
+        .child(if is_recording {
+            text(t.hotkey_press_prompt)
+                .text_xs()
+                .text_color(move || PrefsPalette::resolve(theme_sig.get()).primary)
+                .into_element()
+        } else {
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(keycap(hotkey.display_label(), theme_sig))
+                .child(
+                    text(t.hotkey_click_to_record)
+                        .text_xs()
+                        .text_color(move || {
+                            PrefsPalette::resolve(theme_sig.get()).muted_foreground
+                        }),
+                )
+                .into_element()
+        });
+
+    let mut row = view()
+        .w_full()
+        .p(px(4.0))
+        .rounded_lg()
+        .border_1()
+        .border_color(move || {
+            let p = PrefsPalette::resolve(theme_sig.get());
+            if is_recording {
+                p.primary_border
+            } else {
+                p.border
+            }
+        })
+        .bg(move || {
+            let p = PrefsPalette::resolve(theme_sig.get());
+            if is_recording {
+                p.primary_tint
+            } else {
+                p.muted
+            }
+        })
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(trigger);
+
+    if is_custom && !is_recording {
+        let state_reset = state.clone();
+        row = row.child(outline_button(
+            reset_id,
+            t.hotkey_reset,
+            false,
+            theme_sig,
+            move || state_reset.reset_hotkey(target),
+        ));
     }
 
-    fn render_updates_control(
-        &self,
-        t: &'static Strings,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let mut row = div().flex().items_center().gap_2().flex_wrap();
-        let checking = matches!(self.update_state, UpdateCheckState::Checking);
+    row.into_element()
+}
+
+fn render_save_location_row(
+    state: PrefsState,
+    current: &captr_core::settings::AppSettings,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref;
+    let has_custom = current.custom_save_dir.is_some();
+    let display_path = format_save_display(current);
+
+    let mut presets = view().flex_row().items_center().gap(px(6.0)).flex_wrap();
+    for &loc in SaveLocation::all() {
+        let selected = !has_custom && current.save_location == loc;
+        let state_loc = state.clone();
+        presets = presets.child(segment_button(
+            format!("save-loc-{}", loc.id()),
+            t.save_location_label(loc),
+            selected,
+            theme_sig,
+            move || state_loc.select_save_location(loc),
+        ));
+    }
+
+    let state_choose = state.clone();
+    let mut actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .flex_wrap()
+        .child(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded_md()
+                .border_1()
+                .border_color(move || PrefsPalette::resolve(theme_sig.get()).border)
+                .bg(move || PrefsPalette::resolve(theme_sig.get()).muted)
+                .child(
+                    text(display_path)
+                        .text_xs()
+                        .text_color(move || PrefsPalette::resolve(theme_sig.get()).foreground),
+                ),
+        )
+        .child(outline_button(
+            "choose-save-dir-btn",
+            t.btn_choose_dir,
+            false,
+            theme_sig,
+            move || state_choose.choose_custom_save_dir(),
+        ));
+
+    if has_custom {
+        let state_reset = state.clone();
+        let fallback_loc = current.save_location;
+        actions = actions.child(outline_button(
+            "reset-save-dir-btn",
+            t.hotkey_reset,
+            false,
+            theme_sig,
+            move || state_reset.select_save_location(fallback_loc),
+        ));
+    }
+
+    view()
+        .w_full()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(presets)
+        .child(actions)
+        .child(caption_text(t.save_location_desc, theme_sig))
+        .into_element()
+}
+
+fn render_theme_row(
+    state: PrefsState,
+    current_theme: ThemePreference,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref;
+    let mut group = view().flex_row().items_center().gap(px(6.0));
+    for &pref in ThemePreference::all() {
+        let state_pref = state.clone();
+        group = group.child(segment_button(
+            format!("theme-pref-{}", pref.id()),
+            t.theme_label(pref),
+            current_theme == pref,
+            theme_sig,
+            move || state_pref.select_theme(pref),
+        ));
+    }
+    view()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(group)
+        .child(caption_text(t.appearance_desc, theme_sig))
+        .into_element()
+}
+
+fn render_language_row(
+    state: PrefsState,
+    current_lang: LanguagePreference,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref;
+    let mut group = view().flex_row().items_center().gap(px(6.0));
+    for &pref in LanguagePreference::all() {
+        let state_lang = state.clone();
+        group = group.child(segment_button(
+            format!("lang-pref-{}", pref.id()),
+            t.language_label(pref),
+            current_lang == pref,
+            theme_sig,
+            move || state_lang.select_language(pref),
+        ));
+    }
+    view()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(group)
+        .child(caption_text(t.language_desc, theme_sig))
+        .into_element()
+}
+
+fn render_diagnostics_row(
+    state: PrefsState,
+    diagnostics_enabled: bool,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref;
+    let state_toggle = state.clone();
+    let state_export = state.clone();
+    let state_copy = state.clone();
+
+    let log_dir_display = diagnostics::log_file_path().parent().map_or_else(
+        || shorten_home_path(&diagnostics::log_file_path().display().to_string()),
+        |p| shorten_home_path(&p.display().to_string()),
+    );
+
+    view()
+        .w_full()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .flex_wrap()
+                .child(styled_switch(
+                    "diagnostics-switch",
+                    diagnostics_enabled,
+                    t.diagnostics_label,
+                    theme_sig,
+                    move |checked| state_toggle.toggle_diagnostics(checked),
+                ))
+                .child(outline_button(
+                    "export-diagnostic-logs-btn",
+                    t.btn_export_logs,
+                    false,
+                    theme_sig,
+                    move || state_export.export_diagnostic_logs(),
+                ))
+                .child(outline_button(
+                    "copy-log-dir-btn",
+                    log_dir_display,
+                    false,
+                    theme_sig,
+                    move || state_copy.copy_log_directory(),
+                )),
+        )
+        .child(caption_text(t.diagnostics_desc, theme_sig))
+        .into_element()
+}
+
+fn render_updates_row(state: PrefsState, t: &'static Strings) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref;
+    let update_sig = state.update_state;
+    let progress_sig = state.update_progress;
+
+    dynamic(move || {
+        let update_state = update_sig.get();
+        let snapshot = progress_sig.get();
+        let checking = matches!(update_state, UpdateCheckState::Checking);
         let busy = checking
             || matches!(
-                self.update_state,
+                update_state,
                 UpdateCheckState::Downloading(_) | UpdateCheckState::Installing(_)
             );
-        row = row.child(
-            Button::new("check-updates-btn")
-                .small()
-                .outline()
-                .loading(checking)
-                .disabled(busy)
-                .label(if checking {
+
+        let state_check = state.clone();
+        let mut row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_wrap()
+            .child(outline_button(
+                "check-updates-btn",
+                if checking {
                     t.updates_checking
                 } else {
                     t.btn_check_updates
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.trigger_update_check(cx);
-                })),
-        );
+                },
+                busy,
+                theme_sig,
+                move || state_check.trigger_update_check(),
+            ));
 
-        match &self.update_state {
+        match update_state {
             UpdateCheckState::Idle | UpdateCheckState::Checking => {}
             UpdateCheckState::UpToDate => {
                 row = row.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "{} (v{})",
-                            t.updates_up_to_date,
-                            env!("CARGO_PKG_VERSION")
-                        )),
+                    text(format!(
+                        "{} (v{})",
+                        t.updates_up_to_date,
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .text_xs()
+                    .text_color(move || PrefsPalette::resolve(theme_sig.get()).muted_foreground),
                 );
             }
             UpdateCheckState::Downloading(info) | UpdateCheckState::Installing(info) => {
-                let installing = matches!(self.update_state, UpdateCheckState::Installing(_));
-                let snapshot = self.update_progress.lock().ok().and_then(|g| *g);
+                let installing =
+                    matches!(update_sig.get_untracked(), UpdateCheckState::Installing(_));
                 let label = if installing {
                     t.updates_installing.to_string()
                 } else {
@@ -440,95 +482,85 @@ impl PreferencesView {
                     }
                 };
                 row = row.child(
-                    div()
+                    text(label)
                         .text_xs()
-                        .font_family("Menlo")
-                        .text_color(theme.info)
-                        .child(label),
+                        .text_color(move || PrefsPalette::resolve(theme_sig.get()).info),
                 );
                 if !installing {
-                    row = row.child(
-                        Button::new("cancel-update-btn")
-                            .small()
-                            .outline()
-                            .label(t.btn_cancel_update)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_update_install(cx);
-                            })),
-                    );
+                    let state_cancel = state.clone();
+                    row = row.child(outline_button(
+                        "cancel-update-btn",
+                        t.btn_cancel_update,
+                        false,
+                        theme_sig,
+                        move || state_cancel.cancel_update_install(),
+                    ));
                 }
             }
             UpdateCheckState::InstallFailed(info, err) => {
                 let url = info.html_url.clone();
-                let retry_info = info.clone();
+                let state_retry = state.clone();
                 row = row
                     .child(
-                        div()
+                        text(format!("{} ({err})", t.updates_failed_hint))
                             .text_xs()
-                            .text_color(theme.danger)
-                            .child(format!("{} ({err})", t.updates_failed_hint)),
+                            .text_color(move || PrefsPalette::resolve(theme_sig.get()).danger),
                     )
-                    .child(
-                        Button::new("retry-update-btn")
-                            .small()
-                            .outline()
-                            .label(t.btn_update_now)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_update_install(retry_info.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Link::new("open-release-url-link-failed")
-                            .href(url)
-                            .text_xs()
-                            .child(t.btn_open_release),
-                    );
+                    .child(outline_button(
+                        "retry-update-btn",
+                        t.btn_update_now,
+                        false,
+                        theme_sig,
+                        move || state_retry.start_update_install(info.clone()),
+                    ))
+                    .child(external_link(
+                        "open-release-url-link-failed",
+                        url,
+                        t.btn_open_release,
+                        theme_sig,
+                    ));
             }
             UpdateCheckState::Available(info) => {
                 let url = info.html_url.clone();
-                let copied_msg = t.updates_brew_copied;
-                let install_info = info.clone();
+                let tag_label = info.tag_name.clone();
+                let state_install = state.clone();
+                let state_brew = state.clone();
                 row = row
                     .child(
-                        div()
+                        text(tag_label)
                             .text_xs()
-                            .text_color(theme.info)
-                            .child(info.tag_name.clone()),
+                            .text_color(move || PrefsPalette::resolve(theme_sig.get()).info),
                     )
-                    .child(
-                        Button::new("install-update-btn")
-                            .small()
-                            .primary()
-                            .label(t.btn_update_now)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_update_install(install_info.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("copy-brew-upgrade-btn")
-                            .small()
-                            .outline()
-                            .label(t.btn_copy_brew)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this
-                                    .services
-                                    .clipboard
-                                    .write_text("brew upgrade --cask captr");
-                                this.status_note = Some(copied_msg.to_string());
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Link::new("open-release-url-link")
-                            .href(url)
-                            .text_xs()
-                            .child(t.btn_open_release),
-                    );
+                    .child(primary_button(
+                        "install-update-btn",
+                        t.btn_update_now,
+                        false,
+                        theme_sig,
+                        move || state_install.start_update_install(info.clone()),
+                    ))
+                    .child(outline_button(
+                        "copy-brew-upgrade-btn",
+                        t.btn_copy_brew,
+                        false,
+                        theme_sig,
+                        move || state_brew.copy_brew_upgrade(),
+                    ))
+                    .child(external_link(
+                        "open-release-url-link",
+                        url,
+                        t.btn_open_release,
+                        theme_sig,
+                    ));
             }
             UpdateCheckState::Failed(err) => {
-                row = row.child(div().text_xs().text_color(theme.danger).child(err.clone()));
+                row = row.child(
+                    text(err)
+                        .text_xs()
+                        .text_color(move || PrefsPalette::resolve(theme_sig.get()).danger),
+                );
             }
         }
-        row
-    }
+
+        row.into_element()
+    })
 }
