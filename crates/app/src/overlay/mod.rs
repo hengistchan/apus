@@ -1,5 +1,6 @@
 //! Per-display capture overlay module (Smart Snap, pixel loupe & color picker,
-//! dimension ruler, inline frosted-glass toolbar, vector annotations, OCR).
+//! dimension ruler, inline frosted-glass toolbar, vector annotations, OCR, and
+//! recording region setup).
 //!
 //! ## Module Contract
 //! - Entrypoint: [`overlay_host`] mounted once inside [`crate::CaptrApp`].
@@ -10,15 +11,30 @@
 //! - All capture actions (Copy, Save, Pin, Scroll, Record, Cancel) dispatch back
 //!   through [`AppBridge`].
 
+pub mod canvas;
+pub mod state;
+pub mod text_edit;
+pub mod toast;
+pub mod toolbar;
+
+use captr_core::coords::LogicalPoint;
 use nsh_core::desktop::{
     WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPointerEvents,
     WindowPosition, Workspaces,
 };
+use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
-    AnyElement, IntoElement, ParentElement, Styled, each, point, px, size, view,
+    AnyElement, Cursor, Interactive, IntoElement, KeyCapture, KeyEvent, MouseEvent, ParentElement,
+    PointerEvents, ResponderEvent, Styled, TouchClaim, canvas as nsh_canvas, each, image, on_key,
+    point, px, size, view,
 };
 
+use self::canvas::paint_overlay;
+use self::state::OverlayController;
+use self::text_edit::inline_text_editor;
+use self::toast::overlay_toast;
+use self::toolbar::overlay_toolbar;
 use crate::bridge::AppBridge;
 
 /// Reactive host rendering one borderless NSH `WindowKind::Overlay` per display
@@ -62,9 +78,18 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
                 attrs.resizable = Some(false);
                 attrs.movable = Some(false);
                 attrs.pointer_events = Some(WindowPointerEvents::Auto);
-                attrs.close_on_escape = Some(true);
+                // Escape is handled inside the overlay so it first exits text edit,
+                // OCR, or active annotation tools before dismissing the session.
+                attrs.close_on_escape = Some(false);
 
+                let ctrl = OverlayController::new(
+                    bridge.clone(),
+                    session.mode,
+                    frame,
+                    session.windows.clone(),
+                );
                 let bridge_close = bridge.clone();
+
                 desktop_window()
                     .id(format!("captr-overlay-{session_id}-{}", frame.display.id))
                     .kind(WindowKind::Overlay)
@@ -79,14 +104,241 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
                             bridge_close.close_overlay();
                         }
                     })
-                    .content(move || {
-                        // Foundation stub: full frozen backdrop, Smart Snap, loupe,
-                        // inline toolbar, vector annotations, and OCR layer will be
-                        // implemented in this module.
-                        view().size_full()
-                    })
+                    .content(move || overlay_display_content(ctrl.clone()))
                     .into_element()
             },
         ))
         .into_element()
+}
+
+/// Renders the full-display interactive capture surface (frozen Retina backdrop,
+/// high-FPS `Painter` canvas, inline toolbar, inline text editor, and toasts).
+///
+/// Directly mountable in headless `nsh-testing` tests without requiring a live
+/// macOS window server.
+pub fn overlay_display_content(ctrl: OverlayController) -> AnyElement {
+    let logical_w = ctrl.display.bounds.width as f32;
+    let logical_h = ctrl.display.bounds.height as f32;
+
+    // Register window-scoped keymap shortcuts for reliable Esc / Cmd+C / Cmd+S / Cmd+Z.
+    let c_esc = ctrl.clone();
+    on_key("Escape", move |_| c_esc.handle_escape());
+    let c_undo = ctrl.clone();
+    on_key("mod+z", move |_| c_undo.undo());
+    let c_redo = ctrl.clone();
+    on_key("mod+shift+z", move |_| c_redo.redo());
+    let c_save = ctrl.clone();
+    on_key("mod+s", move |_| {
+        if c_save.session.get_untracked().selection().is_some() {
+            c_save.save_png();
+        }
+    });
+
+    // Frozen Retina backdrop image sized to exact display logical bounds.
+    let backdrop_src = ImageSrc::rgba(
+        ctrl.pixel_size.width.max(1),
+        ctrl.pixel_size.height.max(1),
+        ctrl.rgba_backdrop.clone(),
+    )
+    .size(size(px(logical_w), px(logical_h)));
+
+    let ctrl_paint = ctrl.clone();
+    let ctrl_move = ctrl.clone();
+    let ctrl_leave = ctrl.clone();
+    let ctrl_grant = ctrl.clone();
+    let ctrl_drag = ctrl.clone();
+    let ctrl_release = ctrl.clone();
+    let ctrl_key = ctrl.clone();
+
+    let interactive_canvas = view()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .w(px(logical_w))
+        .h(px(logical_h))
+        .cursor(Cursor::Crosshair)
+        .claim_touches(TouchClaim::on_start())
+        .on_mouse_move(move |e: &MouseEvent| {
+            ctrl_move.on_pointer_move(LogicalPoint::new(
+                f64::from(e.position.x.0),
+                f64::from(e.position.y.0),
+            ));
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            ctrl_leave.on_mouse_leave();
+        })
+        .on_responder_grant(move |e: &ResponderEvent| {
+            ctrl_grant.on_pointer_down(LogicalPoint::new(
+                f64::from(e.location.x.0),
+                f64::from(e.location.y.0),
+            ));
+        })
+        .on_responder_move(move |e: &ResponderEvent| {
+            ctrl_drag.on_pointer_move(LogicalPoint::new(
+                f64::from(e.location.x.0),
+                f64::from(e.location.y.0),
+            ));
+        })
+        .on_responder_release(move |e: &ResponderEvent| {
+            ctrl_release.on_pointer_up(LogicalPoint::new(
+                f64::from(e.location.x.0),
+                f64::from(e.location.y.0),
+            ));
+        })
+        .child(
+            nsh_canvas(move || paint_overlay(&ctrl_paint))
+                .w(px(logical_w))
+                .h(px(logical_h))
+                .pointer_events(PointerEvents::None),
+        );
+
+    view()
+        .relative()
+        .w(px(logical_w))
+        .h(px(logical_h))
+        .overflow_hidden()
+        .focusable(true)
+        .capture_keys(KeyCapture::None)
+        .on_key_down(move |e: &KeyEvent| ctrl_key.on_key_down(e))
+        // 1. Frozen Retina display backdrop
+        .child(
+            image(backdrop_src)
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(logical_w))
+                .h(px(logical_h))
+                .pointer_events(PointerEvents::None),
+        )
+        // 2. Interactive 120fps Painter canvas (dim, Smart Snap, selection, annotations, OCR, loupe)
+        .child(interactive_canvas)
+        // 3. Inline native text editor for Text annotations
+        .child(inline_text_editor(ctrl.clone()))
+        // 4. Inline frosted-glass toolbar / secondary options / OCR bar / Recording setup bar
+        .child(overlay_toolbar(ctrl.clone()))
+        // 5. Floating status toast pill
+        .child(overlay_toast(ctrl))
+        .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use captr_core::annotation::{AnnotationShape, AnnotationTool};
+    use captr_core::capture::CapturePhase;
+    use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
+    use captr_core::image::RgbaColor;
+    use captr_core::settings::{AppSettings, LanguagePreference};
+    use captr_core::window::{WindowInfo, WindowSnapshot};
+    use captr_platform::CapturedFrame;
+    use nsh_core::prelude::Component;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    use super::*;
+    use crate::bridge::OverlayMode;
+
+    fn sample_frame() -> CapturedFrame {
+        let display = DisplayInfo {
+            id: 1,
+            bounds: LogicalRect::new(0.0, 0.0, 960.0, 600.0),
+            scale_factor: 2.0,
+            is_primary: true,
+        };
+        let size = PhysicalSize::new(1920, 1200);
+        let mut bgra = vec![0_u8; 1920 * 1200 * 4];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[0] = 40; // B
+            px[1] = 80; // G
+            px[2] = 120; // R
+            px[3] = 255; // A
+        }
+        CapturedFrame::from_bgra(display, size, bgra)
+    }
+
+    fn sample_windows() -> Arc<WindowSnapshot> {
+        Arc::new(WindowSnapshot::new(vec![WindowInfo {
+            id: 7,
+            owner_pid: 999,
+            owner_name: "Safari".to_string(),
+            title: "Captr".to_string(),
+            bounds: LogicalRect::new(50.0, 40.0, 200.0, 150.0),
+            layer: 0,
+            is_on_screen: true,
+        }]))
+    }
+
+    struct OverlayHarness;
+
+    impl Component for OverlayHarness {
+        type Props = ();
+        type Event = nsh_core::prelude::NoEvent;
+
+        fn view(_props: (), _cx: nsh_core::prelude::Scope<Self::Event>) -> impl IntoElement {
+            let settings = AppSettings {
+                language: LanguagePreference::English,
+                ..AppSettings::default()
+            };
+            let bridge = AppBridge::headless(settings);
+            let ctrl = OverlayController::new(
+                bridge,
+                OverlayMode::Screenshot,
+                &sample_frame(),
+                sample_windows(),
+            );
+
+            // Hover over Safari window -> Smart Snap hits (50, 40, 200, 150).
+            ctrl.on_pointer_move(LogicalPoint::new(100.0, 100.0));
+            assert_eq!(
+                ctrl.session.get_untracked().hovered_snap(),
+                Some(LogicalRect::new(50.0, 40.0, 200.0, 150.0))
+            );
+
+            // Single click locks in Smart Snap selection.
+            ctrl.on_pointer_down(LogicalPoint::new(100.0, 100.0));
+            ctrl.on_pointer_up(LogicalPoint::new(100.0, 100.0));
+            assert_eq!(ctrl.session.get_untracked().phase(), CapturePhase::Selected);
+
+            // Select Rectangle tool, draw a rect, verify undo/redo.
+            ctrl.select_tool(AnnotationTool::Rectangle);
+            ctrl.set_color(RgbaColor::new(255, 0, 0, 255));
+            ctrl.on_pointer_down(LogicalPoint::new(60.0, 50.0));
+            ctrl.on_pointer_move(LogicalPoint::new(140.0, 110.0));
+            ctrl.on_pointer_up(LogicalPoint::new(140.0, 110.0));
+            assert_eq!(ctrl.annotations.get_untracked().items().len(), 1);
+            assert!(matches!(
+                ctrl.annotations.get_untracked().get(0),
+                Some(AnnotationShape::Rectangle { .. })
+            ));
+
+            ctrl.undo();
+            assert_eq!(ctrl.annotations.get_untracked().items().len(), 0);
+            ctrl.redo();
+            assert_eq!(ctrl.annotations.get_untracked().items().len(), 1);
+
+            // Export composites at 2x Retina physical dimensions (400x300 px).
+            let exported = ctrl.build_exported_rgba().expect("exported RGBA image");
+            assert_eq!(exported.size, PhysicalSize::new(400, 300));
+            assert_eq!(exported.rgba.len(), 400 * 300 * 4);
+
+            // Paint overlay produces a non-empty Painter drawing.
+            let drawing = paint_overlay(&ctrl).finish();
+            assert!(!drawing.ops.is_empty());
+
+            overlay_display_content(ctrl)
+        }
+    }
+
+    #[test]
+    fn overlay_smart_snap_annotation_undo_and_export_work_headless()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            OverlayHarness,
+        >()))?;
+        // Verify both primary toolbar (Rectangle glyph) and secondary options bar ("S") mounted.
+        app.wait_for("□")?;
+        app.wait_for("S")?;
+        Ok(())
+    }
 }
