@@ -431,6 +431,9 @@ impl PreviewController {
     }
 
     fn schedule_speculative_prebake(&self, delay: Duration) {
+        if self.exporting.get_untracked() {
+            return;
+        }
         self.cancel_and_cleanup_prebaked_gif();
         if !self.is_eligible_for_speculative_prebake() {
             return;
@@ -1147,6 +1150,7 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
                     });
                 }
                 if trim.get_untracked() != prev_trim
+                    && !ctrl_decode.exporting.get_untracked()
                     && ctrl_decode.format.get_untracked() == RecordingFormat::Gif
                 {
                     ctrl_decode.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
