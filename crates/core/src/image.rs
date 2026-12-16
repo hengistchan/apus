@@ -265,6 +265,22 @@ pub fn extract_loupe_grid(
     extract_loupe_grid_with_format(rgba, size, PixelFormat::Rgba8, center, radius)
 }
 
+/// Minimum byte buffer size (`4 MiB`) to fan out BGRA↔RGBA channel swizzling
+/// across worker threads via `std::thread::scope`.
+const PARALLEL_SWIZZLE_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn swizzle_rb_copy_chunk(src: &[u8], dst: &mut [u8]) {
+    let (src_px, src_rem) = src.as_chunks::<4>();
+    let (dst_px, dst_rem) = dst.as_chunks_mut::<4>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+        *d = [s[2], s[1], s[0], s[3]];
+    }
+    if !src_rem.is_empty() {
+        dst_rem.copy_from_slice(src_rem);
+    }
+}
+
 /// Swaps red and blue channels in place for a tightly packed 32-bit buffer
 /// (`RGBA8 <-> BGRA8`, lossless).
 pub fn swap_red_blue_in_place(pixels: &mut [u8]) {
@@ -273,19 +289,57 @@ pub fn swap_red_blue_in_place(pixels: &mut [u8]) {
     }
 }
 
+/// Converts a tightly packed BGRA8 buffer into a newly allocated RGBA8 buffer
+/// in a single copy-and-swizzle pass (lossless).
+///
+/// Buffers smaller than `4 MiB` take a deterministic single-threaded 4-byte
+/// chunked fast path; buffers `>= 4 MiB` parallelize across worker threads via
+/// `std::thread::scope`.
+#[must_use]
+pub fn bgra_to_rgba_vec(bgra: &[u8]) -> Vec<u8> {
+    if bgra.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![0_u8; bgra.len()];
+    if bgra.len() < PARALLEL_SWIZZLE_THRESHOLD_BYTES {
+        swizzle_rb_copy_chunk(bgra, &mut out);
+        return out;
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 8);
+    if threads <= 1 {
+        swizzle_rb_copy_chunk(bgra, &mut out);
+        return out;
+    }
+
+    let total_pixels = bgra.len() / 4;
+    let chunk_pixels = total_pixels.div_ceil(threads).max(16);
+    let chunk_bytes = chunk_pixels * 4;
+
+    std::thread::scope(|s| {
+        for (src_chunk, dst_chunk) in bgra.chunks(chunk_bytes).zip(out.chunks_mut(chunk_bytes)) {
+            s.spawn(move || {
+                swizzle_rb_copy_chunk(src_chunk, dst_chunk);
+            });
+        }
+    });
+
+    out
+}
+
 /// Converts a tightly packed RGBA8 buffer into BGRA8 (as required by GPUI's
 /// `RenderImage` texture upload on Metal).
 #[must_use]
 pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
-    let mut bgra = rgba.to_vec();
-    swap_red_blue_in_place(&mut bgra);
-    bgra
+    bgra_to_rgba_vec(rgba)
 }
 
 /// Converts a tightly packed BGRA8 buffer into RGBA8 (lossless).
 #[must_use]
 pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
-    rgba_to_bgra(bgra)
+    bgra_to_rgba_vec(bgra)
 }
 
 /// Single-pass exact 2:1 box-average downsampler from tightly packed **BGRA8**
@@ -812,6 +866,39 @@ mod tests {
         let bgra = rgba_to_bgra(&[10, 20, 30, 255, 1, 2, 3, 128]);
         assert_eq!(bgra, vec![30, 20, 10, 255, 3, 2, 1, 128]);
         assert_eq!(bgra_to_rgba(&bgra), vec![10, 20, 30, 255, 1, 2, 3, 128]);
+        assert_eq!(bgra_to_rgba_vec(&bgra), vec![10, 20, 30, 255, 1, 2, 3, 128]);
+        assert!(bgra_to_rgba_vec(&[]).is_empty());
+    }
+
+    #[test]
+    fn bgra_to_rgba_vec_parallel_large_buffer_matches_sequential() {
+        // 5 MiB (> 4 MiB parallel threshold) + non-aligned trailing pixel count check.
+        let len = 5 * 1024 * 1024 + 4;
+        let mut bgra = vec![0_u8; len];
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [
+                (i & 0xFF) as u8,
+                ((i >> 3) & 0xFF) as u8,
+                ((i >> 6) & 0xFF) as u8,
+                255,
+            ];
+        }
+        let rgba = bgra_to_rgba_vec(&bgra);
+        assert_eq!(rgba.len(), len);
+        for (i, (src, dst)) in bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                *dst,
+                [src[2], src[1], src[0], src[3]],
+                "mismatch at pixel {i}"
+            );
+        }
+        assert_eq!(bgra_to_rgba_vec(&rgba), bgra);
     }
 
     #[test]
