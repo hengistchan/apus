@@ -75,7 +75,7 @@ impl PermissionChecker for MacPermissionChecker {
 
     fn reset_permission_records(&self) -> Result<(), PlatformError> {
         let mut failures = Vec::new();
-        for service in ["ScreenCapture", "Accessibility"] {
+        for service in ["ScreenCapture", "Accessibility", "Microphone"] {
             let out = Command::new("/usr/bin/tccutil")
                 .args(["reset", service, crate::macos::updater::BUNDLE_ID])
                 .output()

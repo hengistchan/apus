@@ -15,7 +15,7 @@ use captr_core::gif_quant::{
     GIF_PALETTE_DRIFT_OKLAB_THRESHOLD, GIF_TRANSPARENT_INDEX, GifHistogramAccumulator,
     GifPaletteQuantizer,
 };
-use captr_core::image::{resize_bgra_strided_to_rgba, swap_red_blue_in_place};
+use captr_core::image::resize_bgra_strided_to_rgba;
 use captr_core::recording::{
     DEFAULT_GIF_MAX_WIDTH, RecordingFormat, VideoCodec, compute_gif_delta_patch,
     compute_gif_output_size, even_physical_dimensions,
@@ -47,7 +47,7 @@ use objc2_screen_capture_kit::{
 use crate::GifExportOptions;
 use crate::error::PlatformError;
 use crate::macos::capture::{
-    MacScreenCapturer, cg_image_to_bgra, compute_display_signature, excluding_windows_for_pid,
+    MacScreenCapturer, cg_image_to_rgba, compute_display_signature, excluding_windows_for_pid,
 };
 use crate::traits::{
     ActiveRecording, PreviewFrame, RecordingRequest, ScreenCapturer, ScreenRecorder,
@@ -971,8 +971,7 @@ fn decode_mp4_preview_stream_inner(
                     return true;
                 }
                 let phys = PhysicalSize::new(w, h);
-                if let Ok((mut pixels, _)) = cg_image_to_bgra(&cg_img, phys) {
-                    swap_red_blue_in_place(&mut pixels);
+                if let Ok((pixels, _)) = cg_image_to_rgba(&cg_img, phys) {
                     return on_frame(PreviewFrame {
                         size: phys,
                         rgba: pixels,
@@ -1141,7 +1140,7 @@ fn trim_mp4_inner(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1201,5 +1200,183 @@ mod tests {
         assert!(frame.palette.is_none());
         assert!(frame.transparent.is_none());
         assert_eq!(frame.buffer.len(), 64);
+    }
+
+    pub(crate) fn write_synthetic_mp4(path: &Path, width: u32, height: u32, frames: u32, fps: i32) {
+        use objc2_av_foundation::{
+            AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor,
+            AVAssetWriterStatus, AVFileTypeMPEG4, AVVideoCodecKey, AVVideoHeightKey,
+            AVVideoWidthKey,
+        };
+        use objc2_core_foundation::CFRetained;
+        use objc2_core_video::CVPixelBufferPool;
+
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        let ns_path = NSString::from_str(&path.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&ns_path);
+
+        // SAFETY: Standard `AVAssetWriter` setup on a test worker thread with
+        // valid output settings and `CVPixelBufferPool` buffers.
+        unsafe {
+            let writer = AVAssetWriter::assetWriterWithURL_fileType_error(
+                &url,
+                AVFileTypeMPEG4.expect("AVFileTypeMPEG4"),
+            )
+            .expect("AVAssetWriter should initialize");
+
+            let codec_key = AVVideoCodecKey.expect("AVVideoCodecKey");
+            let width_key = AVVideoWidthKey.expect("AVVideoWidthKey");
+            let height_key = AVVideoHeightKey.expect("AVVideoHeightKey");
+            let w_num = NSNumber::new_u32(width);
+            let h_num = NSNumber::new_u32(height);
+            let codec_str = AVVideoCodecTypeH264.expect("AVVideoCodecTypeH264");
+            let codec_val: &AnyObject = codec_str;
+            let w_val: &AnyObject = &w_num;
+            let h_val: &AnyObject = &h_num;
+            let output_settings = NSDictionary::from_slices(
+                &[codec_key, width_key, height_key],
+                &[codec_val, w_val, h_val],
+            );
+
+            let input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
+                AVMediaTypeVideo.expect("AVMediaTypeVideo"),
+                Some(&output_settings),
+            );
+            input.setExpectsMediaDataInRealTime(false);
+
+            let px_key: &NSString =
+                &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
+            let w_pb_key: &NSString = &*(kCVPixelBufferWidthKey as *const _ as *const NSString);
+            let h_pb_key: &NSString = &*(kCVPixelBufferHeightKey as *const _ as *const NSString);
+            let fmt_num = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
+            let pb_vals: [&AnyObject; 3] = [&fmt_num, &w_num, &h_num];
+            let pb_attrs = NSDictionary::from_slices(&[px_key, w_pb_key, h_pb_key], &pb_vals);
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor::assetWriterInputPixelBufferAdaptorWithAssetWriterInput_sourcePixelBufferAttributes(
+                &input,
+                Some(&pb_attrs),
+            );
+
+            assert!(writer.canAddInput(&input));
+            writer.addInput(&input);
+            assert!(writer.startWriting());
+            writer.startSessionAtSourceTime(CMTime {
+                value: 0,
+                timescale: fps,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            });
+
+            let pool = adaptor.pixelBufferPool().expect("pixelBufferPool");
+            for frame_idx in 0..frames {
+                while !input.isReadyForMoreMediaData() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let mut pb_ptr: *mut objc2_core_video::CVBuffer = std::ptr::null_mut();
+                let rc = CVPixelBufferPool::create_pixel_buffer(
+                    None,
+                    &pool,
+                    std::ptr::NonNull::from(&mut pb_ptr),
+                );
+                assert_eq!(rc, 0, "CVPixelBufferPool::create_pixel_buffer failed: {rc}");
+                let pb = CFRetained::from_raw(
+                    std::ptr::NonNull::new(pb_ptr).expect("non-null CVPixelBuffer"),
+                );
+
+                assert_eq!(
+                    CVPixelBufferLockBaseAddress(&pb, CVPixelBufferLockFlags(0)),
+                    0
+                );
+                let stride = CVPixelBufferGetBytesPerRow(&pb);
+                let base = CVPixelBufferGetBaseAddress(&pb).cast::<u8>();
+                let bar_x = ((frame_idx * 32) % width) as usize;
+                for y in 0..height as usize {
+                    let row =
+                        std::slice::from_raw_parts_mut(base.add(y * stride), width as usize * 4);
+                    for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let in_bar = x >= bar_x && x < (bar_x + 96).min(width as usize);
+                        let checker = ((x / 32) + (y / 32)) % 2 == 0;
+                        if in_bar {
+                            px[0] = 240;
+                            px[1] = 120;
+                            px[2] = 40;
+                        } else if checker {
+                            px[0] = 36;
+                            px[1] = 38;
+                            px[2] = 42;
+                        } else {
+                            px[0] = 200;
+                            px[1] = 204;
+                            px[2] = 210;
+                        }
+                        px[3] = 255;
+                    }
+                }
+                let _ = CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags(0));
+
+                let pts = CMTime {
+                    value: i64::from(frame_idx),
+                    timescale: fps,
+                    flags: CMTimeFlags::Valid,
+                    epoch: 0,
+                };
+                assert!(adaptor.appendPixelBuffer_withPresentationTime(&pb, pts));
+            }
+
+            input.markAsFinished();
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            let tx_slot = Mutex::new(Some(tx));
+            let block = RcBlock::new(move || {
+                if let Ok(mut g) = tx_slot.lock()
+                    && let Some(sender) = g.take()
+                {
+                    let _ = sender.send(());
+                }
+            });
+            writer.finishWritingWithCompletionHandler(&block);
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("AVAssetWriter finishWriting timed out");
+            assert_eq!(
+                writer.status(),
+                AVAssetWriterStatus::Completed,
+                "AVAssetWriter failed: {:?}",
+                writer.error()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "run in --release to benchmark 2-pass MP4-to-GIF export"]
+    fn perf_export_mp4_to_gif() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir();
+        let src_mp4 = dir.join(format!("captr-perf-src-{pid}.mp4"));
+        let dst_gif = dir.join(format!("captr-perf-dst-{pid}.gif"));
+
+        // 30 frames @ 15fps = 2.0s synthetic 1280x720 MP4.
+        write_synthetic_mp4(&src_mp4, 1280, 720, 30, 15);
+
+        let cancel = AtomicBool::new(false);
+        let opts = GifExportOptions {
+            start_ms: 0,
+            end_ms: 2_000,
+            fps: 15,
+            max_width: 1280,
+            scale_factor: 1.0,
+        };
+
+        let t = std::time::Instant::now();
+        let gif_bytes = export_mp4_to_gif(&src_mp4, &dst_gif, opts, &cancel, |_| {})
+            .expect("export_mp4_to_gif should succeed");
+        let elapsed_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        let _ = std::fs::remove_file(&src_mp4);
+        let _ = std::fs::remove_file(&dst_gif);
+
+        assert!(gif_bytes > 0);
+        eprintln!(
+            "[Perf] export_mp4_to_gif (30f 1280x720 @ 15fps): elapsed={elapsed_ms:.2} ms, gif_bytes={gif_bytes}"
+        );
     }
 }

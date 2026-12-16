@@ -298,4 +298,91 @@ mod tests {
 
         (rgba, PhysicalSize::new(width, height))
     }
+
+    #[test]
+    #[ignore = "run in --release to benchmark Apple Vision warm OCR recognition"]
+    fn perf_vision_ocr_warm_recognition() {
+        let engine = MacVisionOcrEngine;
+        let prewarm_t = std::time::Instant::now();
+        engine.prewarm();
+        let prewarm_ms = prewarm_t.elapsed().as_secs_f64() * 1000.0;
+
+        let (rgba, size) = render_multiblock_document_rgba(1600, 1000, 16);
+        // Prime one recognition pass before timing warm steady state.
+        let warmup_blocks = engine.recognize_rgba(&rgba, size).expect("warmup OCR");
+        assert!(
+            !warmup_blocks.is_empty(),
+            "expected Vision OCR to detect text blocks in synthetic 1600x1000 image"
+        );
+
+        let mut samples = Vec::with_capacity(5);
+        let mut last_blocks = 0usize;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let blocks = engine.recognize_rgba(&rgba, size).expect("warm OCR");
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            last_blocks = blocks.len();
+        }
+        let avg_ms = samples.iter().sum::<f64>() / samples.len() as f64;
+        let min_ms = samples.iter().copied().fold(f64::INFINITY, f64::min);
+        eprintln!(
+            "[Perf] MacVisionOcrEngine (1600x1000, blocks={last_blocks}): prewarm={prewarm_ms:.1} ms, warm_avg={avg_ms:.2} ms, warm_min={min_ms:.2} ms"
+        );
+    }
+
+    fn render_multiblock_document_rgba(
+        width: u32,
+        height: u32,
+        lines: u32,
+    ) -> (Vec<u8>, PhysicalSize) {
+        const GLYPHS: [&[&str]; 5] = [
+            &[
+                "#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",
+            ],
+            &[
+                "#####", "#....", "#....", "####.", "#....", "#....", "#####",
+            ],
+            &[
+                "#....", "#....", "#....", "#....", "#....", "#....", "#####",
+            ],
+            &[
+                "#....", "#....", "#....", "#....", "#....", "#....", "#####",
+            ],
+            &[
+                ".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###.",
+            ],
+        ];
+        let mut rgba = vec![255u8; (width * height * 4) as usize];
+        let scale = 4u32;
+        let line_step = (height.saturating_sub(80)) / lines.max(1);
+        for line_idx in 0..lines {
+            let start_y = 40 + line_idx * line_step;
+            for col_word in 0..4u32 {
+                let start_x = 60 + col_word * 360;
+                for (gi, glyph) in GLYPHS.iter().enumerate() {
+                    let gx = start_x + (gi as u32) * 7 * scale;
+                    for (row, line) in glyph.iter().enumerate() {
+                        for (col, ch) in line.bytes().enumerate() {
+                            if ch == b'#' {
+                                for dy in 0..scale {
+                                    for dx in 0..scale {
+                                        let x = gx + (col as u32) * scale + dx;
+                                        let y = start_y + (row as u32) * scale + dy;
+                                        if x < width && y < height {
+                                            let idx = ((y * width + x) * 4) as usize;
+                                            rgba[idx] = 15;
+                                            rgba[idx + 1] = 15;
+                                            rgba[idx + 2] = 15;
+                                            rgba[idx + 3] = 255;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (rgba, PhysicalSize::new(width, height))
+    }
 }

@@ -5,9 +5,10 @@
 //! - Caches `SCShareableContent` keyed by active display IDs & physical sizes
 //!   so repeated captures skip the 30–80ms XPC enumeration round-trip.
 //! - Extracts native 32-bit BGRA8 pixels directly from `CGImage`'s
-//!   `CGDataProvider` (lossless, zero colorspace redraw, zero RGBA↔BGRA
-//!   double-conversion) and falls back cleanly to a BGRA8 `CGBitmapContext` for
-//!   exotic pixel formats (e.g. 10-bit/HDR).
+//!   `CGDataProvider` and swizzles to tightly packed RGBA8 in a single pass
+//!   (parallelized across row chunks for buffers >= 4 MiB; zero colorspace
+//!   redraw, zero intermediate duplicate buffer), falling back cleanly to a
+//!   `CGBitmapContext` render for exotic pixel formats (e.g. 10-bit/HDR).
 
 use std::ffi::c_void;
 use std::sync::{Mutex, mpsc};
@@ -36,6 +37,7 @@ use crate::traits::{CapturedFrame, RegionFrameStream, ScreenCapturer};
 
 const MAX_DISPLAYS: u32 = 16;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+const PARALLEL_SWIZZLE_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 
 type DisplaySignature = Vec<(CGDirectDisplayID, u32, u32)>;
 
@@ -254,16 +256,16 @@ impl MacScreenCapturer {
         };
         let sc_capture_ms = sc_started.elapsed().as_millis();
 
-        // Extract lossless native BGRA8 pixel buffers in parallel across cores.
+        // Extract lossless RGBA8 pixel buffers in parallel across cores.
         let extract_started = Instant::now();
         let (frames, all_fast_path): (Vec<CapturedFrame>, bool) = std::thread::scope(|scope| {
             let handles: Vec<_> = captured_images
                 .into_iter()
                 .map(|(info, physical, cg_image)| {
                     scope.spawn(move || {
-                        let (bgra, fast_path) = cg_image_to_bgra(&cg_image, physical)?;
+                        let (rgba, fast_path) = cg_image_to_rgba(&cg_image, physical)?;
                         Ok::<(CapturedFrame, bool), PlatformError>((
-                            CapturedFrame::from_bgra(info, physical, bgra),
+                            CapturedFrame::from_rgba(info, physical, rgba),
                             fast_path,
                         ))
                     })
@@ -281,7 +283,7 @@ impl MacScreenCapturer {
                     Ok(Err(err)) => return Err(err),
                     Err(_) => {
                         return Err(PlatformError::Backend(
-                            "display BGRA extraction thread panicked".to_string(),
+                            "display RGBA extraction thread panicked".to_string(),
                         ));
                     }
                 }
@@ -373,8 +375,7 @@ impl MacScreenCapturer {
             }
             Err(err) => return Err(err),
         };
-        let (mut pixels, _) = cg_image_to_bgra(&cg_image, region_size)?;
-        swap_red_blue_in_place(&mut pixels);
+        let (pixels, _) = cg_image_to_rgba(&cg_image, region_size)?;
         Ok(RgbaImageData {
             size: region_size,
             rgba: pixels,
@@ -654,14 +655,15 @@ fn dispatch_display_capture(
     rx
 }
 
-/// Extracts lossless tightly packed 32-bit **BGRA8** pixels from `image`.
+/// Extracts lossless tightly packed 32-bit **RGBA8** pixels from `image`.
 ///
-/// Returns `(pixels, used_fast_path)`. When the `CGImage` is already native
-/// 32-bit little-endian BGRA at the exact physical resolution (the standard
-/// macOS `SCScreenshotManager` format), copies raw pixel bytes directly from
-/// `CGDataProvider` with zero colorspace redraw. Otherwise falls back to a
-/// lossless BGRA8 `CGBitmapContext` render.
-pub(crate) fn cg_image_to_bgra(
+/// Returns `(pixels, used_fast_path)`. When the `CGImage` is native 32-bit
+/// little-endian BGRA at the exact physical resolution (the standard macOS
+/// `SCScreenshotManager` format), copies and swizzles BGRA→RGBA directly from
+/// `CGDataProvider` in a single pass (parallelized across row chunks via
+/// `std::thread::scope` when `total_bytes >= 4 MiB`). Otherwise falls back to
+/// a BGRA8 `CGBitmapContext` render plus in-place R/B swap.
+pub(crate) fn cg_image_to_rgba(
     image: &CGImage,
     size: PhysicalSize,
 ) -> Result<(Vec<u8>, bool), PlatformError> {
@@ -674,25 +676,25 @@ pub(crate) fn cg_image_to_bgra(
         .checked_mul(height)
         .ok_or_else(|| PlatformError::Backend("image buffer size overflow".to_string()))?;
 
-    if let Some(bgra) = try_extract_native_bgra_direct(image, width, height, row_bytes, total_bytes)
+    if let Some(rgba) = try_extract_native_rgba_direct(image, width, height, row_bytes, total_bytes)
     {
-        return Ok((bgra, true));
+        return Ok((rgba, true));
     }
 
-    // Fallback for non-BGRA8 / 10-bit / mismatched-size images: render directly
-    // into a native BGRA8 CGBitmapContext (still avoids a second RGBA->BGRA pass).
-    let mut bgra = vec![0u8; total_bytes];
+    // Fallback for non-BGRA8 / 10-bit / mismatched-size images: render into
+    // a native BGRA8 CGBitmapContext and swap R/B in-place.
+    let mut pixels = vec![0u8; total_bytes];
     // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics global string constant.
     let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
         .ok_or_else(|| PlatformError::Backend("failed to create sRGB CGColorSpace".to_string()))?;
     let bitmap_info =
         CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
 
-    // SAFETY: `bgra` has exact capacity `row_bytes * height` and lives for the
-    // entire lifetime of `ctx`, which is dropped before returning `bgra`.
+    // SAFETY: `pixels` has exact capacity `row_bytes * height` and lives for the
+    // entire lifetime of `ctx`, which is dropped before swizzling `pixels`.
     let ctx = unsafe {
         CGBitmapContextCreate(
-            bgra.as_mut_ptr().cast::<c_void>(),
+            pixels.as_mut_ptr().cast::<c_void>(),
             width,
             height,
             8,
@@ -710,16 +712,20 @@ pub(crate) fn cg_image_to_bgra(
     CGContext::draw_image(Some(&ctx), rect, Some(image));
     drop(ctx);
 
-    Ok((bgra, false))
+    swap_red_blue_in_place(&mut pixels);
+    Ok((pixels, false))
 }
 
-fn try_extract_native_bgra_direct(
+fn try_extract_native_rgba_direct(
     image: &CGImage,
     width: usize,
     height: usize,
     row_bytes: usize,
     total_bytes: usize,
 ) -> Option<Vec<u8>> {
+    if total_bytes == 0 {
+        return Some(Vec::new());
+    }
     if CGImage::width(Some(image)) != width
         || CGImage::height(Some(image)) != height
         || CGImage::bits_per_component(Some(image)) != 8
@@ -750,7 +756,7 @@ fn try_extract_native_bgra_direct(
     let required_src_bytes = src_stride.checked_mul(height)?;
 
     // Pre-allocate destination BEFORE borrowing `cf_data` bytes.
-    let mut bgra = Vec::with_capacity(total_bytes);
+    let mut rgba = vec![0u8; total_bytes];
 
     // SAFETY: `cf_data` is an immutable `CFData` returned by `CGDataProviderCopyData`
     // and is not mutated while `src` is borrowed.
@@ -759,22 +765,70 @@ fn try_extract_native_bgra_direct(
         return None;
     }
 
-    if src_stride == row_bytes {
-        bgra.extend_from_slice(&src[..total_bytes]);
+    if total_bytes >= PARALLEL_SWIZZLE_THRESHOLD_BYTES && height > 1 {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .clamp(2, 8);
+        let rows_per_chunk = height.div_ceil(workers).max(1);
+        let chunk_bytes = rows_per_chunk * row_bytes;
+        std::thread::scope(|scope| {
+            for (chunk_idx, dst_chunk) in rgba.chunks_mut(chunk_bytes).enumerate() {
+                let start_row = chunk_idx * rows_per_chunk;
+                scope.spawn(move || {
+                    copy_bgra_chunk_to_rgba(
+                        src,
+                        src_stride,
+                        start_row,
+                        row_bytes,
+                        force_opaque_alpha,
+                        dst_chunk,
+                    );
+                });
+            }
+        });
     } else {
-        for row in 0..height {
-            let start = row * src_stride;
-            bgra.extend_from_slice(&src[start..start + row_bytes]);
-        }
+        copy_bgra_chunk_to_rgba(src, src_stride, 0, row_bytes, force_opaque_alpha, &mut rgba);
     }
 
+    Some(rgba)
+}
+
+fn copy_bgra_chunk_to_rgba(
+    src: &[u8],
+    src_stride: usize,
+    start_row: usize,
+    row_bytes: usize,
+    force_opaque_alpha: bool,
+    dst_chunk: &mut [u8],
+) {
+    let chunk_rows = dst_chunk.len() / row_bytes;
+    for row in 0..chunk_rows {
+        let src_off = (start_row + row) * src_stride;
+        let src_row = &src[src_off..src_off + row_bytes];
+        let dst_row = &mut dst_chunk[row * row_bytes..(row + 1) * row_bytes];
+        swizzle_bgra_row_to_rgba(src_row, dst_row, force_opaque_alpha);
+    }
+}
+
+#[inline]
+fn swizzle_bgra_row_to_rgba(src_row: &[u8], dst_row: &mut [u8], force_opaque_alpha: bool) {
+    let (src_px, _) = src_row.as_chunks::<4>();
+    let (dst_px, _) = dst_row.as_chunks_mut::<4>();
     if force_opaque_alpha {
-        for pixel in bgra.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
+        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+    } else {
+        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
         }
     }
-
-    Some(bgra)
 }
 
 #[cfg(test)]
@@ -807,7 +861,7 @@ mod tests {
         assert!(!cold_frames.is_empty());
         assert_eq!(cold_frames.len(), warm_frames.len());
         for frame in &warm_frames {
-            assert_eq!(frame.format, captr_core::image::PixelFormat::Bgra8);
+            assert_eq!(frame.format, captr_core::image::PixelFormat::Rgba8);
             assert_eq!(
                 frame.pixels.len(),
                 (frame.size.width as usize) * (frame.size.height as usize) * 4
@@ -821,6 +875,112 @@ mod tests {
             warm_ms,
             warm_frames[0].size.width,
             warm_frames[0].size.height
+        );
+    }
+
+    fn make_bgra_cg_image(width: usize, height: usize, bgra: &mut [u8]) -> CFRetained<CGImage> {
+        use objc2_core_graphics::CGBitmapContextCreateImage;
+        // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics constant.
+        let cs =
+            CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).expect("sRGB colorspace");
+        let bitmap_info =
+            CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        // SAFETY: `bgra` has exact byte length `width * 4 * height` and remains valid for `ctx`.
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                bgra.as_mut_ptr().cast::<c_void>(),
+                width,
+                height,
+                8,
+                width * 4,
+                Some(&cs),
+                bitmap_info,
+            )
+        }
+        .expect("CGBitmapContextCreate");
+        CGBitmapContextCreateImage(Some(&ctx)).expect("CGBitmapContextCreateImage")
+    }
+
+    #[test]
+    fn cg_image_to_rgba_swizzles_small_and_parallel_4mib_buffers() {
+        // 1. Small buffer (< 4 MiB, sequential path).
+        let mut small_bgra = vec![
+            10, 20, 30, 255, // B=10, G=20, R=30, A=255 -> RGBA [30, 20, 10, 255]
+            40, 50, 60, 128, // B=40, G=50, R=60, A=128 -> RGBA [60, 50, 40, 128]
+            70, 80, 90, 255, //
+            100, 110, 120, 200,
+        ];
+        let small_img = make_bgra_cg_image(2, 2, &mut small_bgra);
+        let (small_rgba, small_fast) =
+            cg_image_to_rgba(&small_img, PhysicalSize::new(2, 2)).expect("small extract");
+        assert!(small_fast);
+        assert_eq!(
+            small_rgba,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 128, 90, 80, 70, 255, 120, 110, 100, 200
+            ]
+        );
+
+        // 2. Large buffer (>= 4 MiB, parallel `std::thread::scope` path: 1600x800 = 5.12 MiB).
+        let w = 1600usize;
+        let h = 800usize;
+        let mut large_bgra = vec![0u8; w * h * 4];
+        for (i, px) in large_bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8; // B
+            px[1] = ((i * 3) % 251) as u8; // G
+            px[2] = ((i * 7) % 251) as u8; // R
+            px[3] = 255; // A
+        }
+        let large_img = make_bgra_cg_image(w, h, &mut large_bgra);
+        let (large_rgba, large_fast) =
+            cg_image_to_rgba(&large_img, PhysicalSize::new(w as u32, h as u32))
+                .expect("large extract");
+        assert!(large_fast);
+        assert_eq!(large_rgba.len(), w * h * 4);
+        for (i, px) in large_rgba.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(px[0], ((i * 7) % 251) as u8);
+            assert_eq!(px[1], ((i * 3) % 251) as u8);
+            assert_eq!(px[2], (i % 251) as u8);
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    #[test]
+    #[ignore = "run in --release with Screen Recording permission to benchmark live display capture"]
+    fn perf_capture_all_displays_cold_warm() {
+        if MacPermissionChecker.screen_recording_status() != PermissionStatus::Granted {
+            eprintln!(
+                "skipping perf_capture_all_displays_cold_warm (Screen Recording not granted)"
+            );
+            return;
+        }
+
+        let capturer = MacScreenCapturer::new();
+        let cold_t = Instant::now();
+        let cold_frames = capturer.capture_all_displays().expect("cold capture");
+        let cold_ms = cold_t.elapsed().as_secs_f64() * 1000.0;
+
+        let mut warm_ms_samples = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t = Instant::now();
+            let frames = capturer.capture_all_displays().expect("warm capture");
+            assert_eq!(frames.len(), cold_frames.len());
+            warm_ms_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let warm_avg_ms = warm_ms_samples.iter().sum::<f64>() / warm_ms_samples.len() as f64;
+        let warm_min_ms = warm_ms_samples
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let total_mp: f64 = cold_frames
+            .iter()
+            .map(|f| f64::from(f.size.width) * f64::from(f.size.height) / 1_000_000.0)
+            .sum();
+
+        eprintln!(
+            "[Perf] MacScreenCapturer::capture_all_displays (displays={}, total_mp={total_mp:.2} MP, format={:?}): cold={cold_ms:.2} ms, warm_avg={warm_avg_ms:.2} ms, warm_min={warm_min_ms:.2} ms",
+            cold_frames.len(),
+            cold_frames[0].format
         );
     }
 }

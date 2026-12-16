@@ -64,6 +64,108 @@ pub fn prefers_reduced_transparency() -> bool {
     }
 }
 
+/// Inspects on-screen OS windows for a stuck `WindowManager`
+/// `"Gesture Blocking Overlay"` intersecting any live Smart Pin bounds.
+#[must_use]
+pub fn probe_stuck_pin_overlay(pin_bounds: &[captr_core::coords::LogicalRect]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::probe_stuck_pin_overlay(pin_bounds)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pin_bounds;
+        false
+    }
+}
+
+/// User-initiated recovery action for unresponsive Smart Pins: restarts macOS
+/// `WindowManager` (`launchd` relaunches it immediately without affecting open
+/// app windows). Never invoked automatically.
+pub fn recover_unresponsive_pins() -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::recover_unresponsive_pins()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+/// Lightweight audio player synchronized with the post-recording preview scrubber.
+#[derive(Debug)]
+pub struct PreviewAudioPlayer {
+    #[cfg(target_os = "macos")]
+    inner: macos::MacPreviewAudioPlayer,
+}
+
+impl PreviewAudioPlayer {
+    /// Opens a local media file (e.g. `.mp4`) for synchronized audio playback.
+    pub fn open(path: &std::path::Path) -> Result<Self, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                inner: macos::MacPreviewAudioPlayer::open(path)?,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            Err(PlatformError::Unimplemented("preview audio player"))
+        }
+    }
+
+    /// Starts or resumes playback at the configured rate.
+    pub fn play(&self) {
+        #[cfg(target_os = "macos")]
+        self.inner.play();
+    }
+
+    /// Pauses playback.
+    pub fn pause(&self) {
+        #[cfg(target_os = "macos")]
+        self.inner.pause();
+    }
+
+    /// Seeks playback to `ms` milliseconds.
+    pub fn seek_ms(&self, ms: u64) {
+        #[cfg(target_os = "macos")]
+        self.inner.seek_ms(ms);
+        #[cfg(not(target_os = "macos"))]
+        let _ = ms;
+    }
+
+    /// Mutes or unmutes audio output.
+    pub fn set_muted(&self, muted: bool) {
+        #[cfg(target_os = "macos")]
+        self.inner.set_muted(muted);
+        #[cfg(not(target_os = "macos"))]
+        let _ = muted;
+    }
+
+    /// Updates playback rate.
+    pub fn set_rate(&self, rate: f32) {
+        #[cfg(target_os = "macos")]
+        self.inner.set_rate(rate);
+        #[cfg(not(target_os = "macos"))]
+        let _ = rate;
+    }
+
+    /// Returns the current playback position in milliseconds, or `None` if unavailable.
+    #[must_use]
+    pub fn current_time_ms(&self) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.current_time_ms()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+}
+
 /// Streams up to `max_frames` decoded preview frames from a recorded `.mp4` or
 /// `.gif` file via `on_frame` so Frame 0 displays immediately (< 100ms).
 /// Returns the exact total media duration in milliseconds.

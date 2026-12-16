@@ -655,7 +655,40 @@ mod tests {
         }
         let gpu_large_ms = t_gpu.elapsed().as_secs_f64() * 1000.0 / 5.0;
 
-        // 3. Benchmark 30x background-thread GPU filter calls for RSS stability.
+        // 3. Measure 30x background-thread GPU filter calls in an isolated child
+        // process so parallel `cargo test` allocations never skew process RSS.
+        let exe = std::env::current_exe().expect("current_exe should resolve");
+        let output = std::process::Command::new(exe)
+            .env("CAPTR_RSS_PROBE_CHILD", "1")
+            .args([
+                "--exact",
+                "macos::filter::tests::gpu_coreimage_rss_probe_child",
+                "--nocapture",
+            ])
+            .output()
+            .expect("isolated RSS probe child process should launch");
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!(
+            "[Perf] 2560x1440 BlurRect+Mosaic (2x Retina): CPU={cpu_large_ms:.2} ms vs CoreImage GPU={gpu_large_ms:.2} ms ({:.1}x speedup)",
+            cpu_large_ms / gpu_large_ms.max(0.01)
+        );
+        if !child_stderr.trim().is_empty() {
+            eprintln!("{}", child_stderr.trim_end());
+        }
+        assert!(
+            output.status.success(),
+            "isolated CoreImage GPU RSS probe failed (status={:?}):\nstdout={}\nstderr={child_stderr}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+        );
+    }
+
+    #[test]
+    fn gpu_coreimage_rss_probe_child() {
+        if std::env::var_os("CAPTR_RSS_PROBE_CHILD").is_none() {
+            return;
+        }
+
         let (gpu_rss_ms, warmup_mib, final_mib, delta_mib) = std::thread::spawn(move || {
             let base = checkerboard_image(1280, 800);
             let shapes = vec![AnnotationShape::BlurRect {
@@ -688,10 +721,6 @@ mod tests {
         .join()
         .expect("gpu stress thread");
 
-        eprintln!(
-            "[Perf] 2560x1440 BlurRect+Mosaic (2x Retina): CPU={cpu_large_ms:.2} ms vs CoreImage GPU={gpu_large_ms:.2} ms ({:.1}x speedup)",
-            cpu_large_ms / gpu_large_ms.max(0.01)
-        );
         eprintln!(
             "[Perf] CoreImage GPU 30x background-thread (1280x800): avg {gpu_rss_ms:.2} ms/iter, RSS warmup={warmup_mib:.1} MiB -> final={final_mib:.1} MiB (delta {delta_mib:+.1} MiB)"
         );

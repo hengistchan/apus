@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use captr_core::coords::LogicalRect;
+use captr_core::pin::rect_intersects;
 use captr_core::window::{WindowInfo, WindowSnapshot};
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{
@@ -274,6 +275,98 @@ pub(crate) fn dict_rect(dict: &CFDictionary, key: &'static str) -> Option<Logica
     })
 }
 
+/// Returns `true` when an on-screen `WindowManager` `"Gesture Blocking Overlay"`
+/// window intersects any rectangle in `pin_bounds`.
+#[must_use]
+pub fn probe_stuck_pin_overlay(pin_bounds: &[LogicalRect]) -> bool {
+    if pin_bounds.is_empty() {
+        return false;
+    }
+
+    let Some(list) =
+        CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID)
+    else {
+        return false;
+    };
+
+    let count = list.count();
+    let mut blocked = false;
+    for index in 0..count {
+        // SAFETY: `index < list.count()`, and `CGWindowListCopyWindowInfo`
+        // returns an array of `CFDictionary` entries.
+        let raw_ptr = unsafe { list.value_at_index(index) };
+        if raw_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: Each entry in `CGWindowListCopyWindowInfo` is a valid `CFDictionary`.
+        let dict = unsafe { &*raw_ptr.cast::<CFDictionary>() };
+        let Some(owner) = dict_string(dict, "kCGWindowOwnerName") else {
+            continue;
+        };
+        if owner != "WindowManager" {
+            continue;
+        }
+        let Some(name) = dict_string(dict, "kCGWindowName") else {
+            continue;
+        };
+        if name != "Gesture Blocking Overlay" {
+            continue;
+        }
+        let Some(overlay_frame) = dict_rect(dict, "kCGWindowBounds") else {
+            continue;
+        };
+        if is_gesture_blocking_overlay_hit(&owner, &name, overlay_frame, pin_bounds) {
+            blocked = true;
+            break;
+        }
+    }
+
+    let _: CFRetained<CFArray> = list;
+    blocked
+}
+
+fn is_gesture_blocking_overlay_hit(
+    owner: &str,
+    name: &str,
+    overlay_frame: LogicalRect,
+    pin_bounds: &[LogicalRect],
+) -> bool {
+    owner == "WindowManager"
+        && name == "Gesture Blocking Overlay"
+        && pin_bounds
+            .iter()
+            .any(|&pin_rect| rect_intersects(overlay_frame, pin_rect))
+}
+
+/// User-triggered recovery action for unresponsive Smart Pins: restarts macOS
+/// `WindowManager` (`launchd` relaunches it immediately without affecting open
+/// app windows). Never invoked automatically.
+pub fn recover_unresponsive_pins() -> Result<(), PlatformError> {
+    tracing::info!(
+        target: "captr::pin",
+        "user triggered Fix Unresponsive Pins; restarting WindowManager"
+    );
+    let status = std::process::Command::new("/usr/bin/killall")
+        .arg("WindowManager")
+        .status()
+        .map_err(|err| {
+            PlatformError::Backend(format!("failed to invoke killall WindowManager: {err}"))
+        })?;
+    if status.success() {
+        tracing::info!(
+            target: "captr::pin",
+            "WindowManager restarted cleanly for pin recovery"
+        );
+    } else {
+        tracing::warn!(
+            target: "captr::pin",
+            exit_code = ?status.code(),
+            "killall WindowManager exited with non-zero status"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +496,38 @@ mod tests {
             "Window Server",
             None
         ));
+    }
+
+    #[test]
+    fn gesture_blocking_overlay_hit_requires_window_manager_and_intersection() {
+        let pins = [LogicalRect::new(100.0, 100.0, 200.0, 150.0)];
+        let covering = LogicalRect::new(0.0, 0.0, 400.0, 400.0);
+        let disjoint = LogicalRect::new(500.0, 500.0, 200.0, 200.0);
+
+        assert!(is_gesture_blocking_overlay_hit(
+            "WindowManager",
+            "Gesture Blocking Overlay",
+            covering,
+            &pins
+        ));
+        assert!(!is_gesture_blocking_overlay_hit(
+            "WindowManager",
+            "Gesture Blocking Overlay",
+            disjoint,
+            &pins
+        ));
+        assert!(!is_gesture_blocking_overlay_hit(
+            "Finder",
+            "Gesture Blocking Overlay",
+            covering,
+            &pins
+        ));
+        assert!(!is_gesture_blocking_overlay_hit(
+            "WindowManager",
+            "Other Overlay",
+            covering,
+            &pins
+        ));
+        assert!(!probe_stuck_pin_overlay(&[]));
     }
 }

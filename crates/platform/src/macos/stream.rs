@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use captr_core::coords::{PhysicalRect, PhysicalSize};
-use captr_core::image::RgbaImageData;
+use captr_core::image::{RgbaImageData, swap_red_blue_in_place};
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -32,8 +32,13 @@ use objc2_screen_capture_kit::{
 use crate::error::PlatformError;
 use crate::traits::RegionFrameStream;
 
+struct RawBgraSample {
+    size: PhysicalSize,
+    bgra: Vec<u8>,
+}
+
 struct StreamOutputIvars {
-    tx: Mutex<mpsc::SyncSender<RgbaImageData>>,
+    tx: Mutex<mpsc::SyncSender<RawBgraSample>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -65,7 +70,7 @@ define_class!(
                 return;
             }
             objc2::rc::autoreleasepool(|_| {
-                if let Some(frame) = extract_rgba_from_sample_buffer(sample_buffer)
+                if let Some(frame) = extract_bgra_from_sample_buffer(sample_buffer)
                     && let Ok(tx) = self.ivars().tx.lock()
                 {
                     let _ = tx.try_send(frame);
@@ -76,7 +81,7 @@ define_class!(
 );
 
 impl StreamOutputDelegate {
-    fn new(tx: mpsc::SyncSender<RgbaImageData>, stopped: Arc<AtomicBool>) -> Retained<Self> {
+    fn new(tx: mpsc::SyncSender<RawBgraSample>, stopped: Arc<AtomicBool>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(StreamOutputIvars {
             tx: Mutex::new(tx),
             stopped,
@@ -90,7 +95,7 @@ impl StreamOutputDelegate {
 pub struct MacRegionStream {
     stream: Retained<SCStream>,
     output: Retained<StreamOutputDelegate>,
-    rx: Mutex<mpsc::Receiver<RgbaImageData>>,
+    rx: Mutex<mpsc::Receiver<RawBgraSample>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -155,7 +160,7 @@ impl MacRegionStream {
         let needs_scale =
             output_size.width != phys_rect.width || output_size.height != phys_rect.height;
 
-        let (tx, rx) = mpsc::sync_channel::<RgbaImageData>(3);
+        let (tx, rx) = mpsc::sync_channel::<RawBgraSample>(3);
         let stopped = Arc::new(AtomicBool::new(false));
         let output = StreamOutputDelegate::new(tx, Arc::clone(&stopped));
 
@@ -271,7 +276,13 @@ impl RegionFrameStream for MacRegionStream {
         while let Ok(newer) = rx.try_recv() {
             latest = newer;
         }
-        Some(latest)
+        // Swizzle BGRA -> RGBA in-place only on the winning frame returned to
+        // the stitcher, skipping dropped/stale frames completely.
+        swap_red_blue_in_place(&mut latest.bgra);
+        Some(RgbaImageData {
+            size: latest.size,
+            rgba: latest.bgra,
+        })
     }
 
     fn stop(&self) {
@@ -302,7 +313,7 @@ impl Drop for MacRegionStream {
     }
 }
 
-fn extract_rgba_from_sample_buffer(sample_buffer: &CMSampleBuffer) -> Option<RgbaImageData> {
+fn extract_bgra_from_sample_buffer(sample_buffer: &CMSampleBuffer) -> Option<RawBgraSample> {
     // SAFETY: `CMSampleBuffer::image_buffer` returns a retained `CVImageBuffer`
     // (`CVPixelBuffer`) when the sample contains a video frame.
     let pixel_buffer = unsafe { sample_buffer.image_buffer()? };
@@ -319,26 +330,20 @@ fn extract_rgba_from_sample_buffer(sample_buffer: &CMSampleBuffer) -> Option<Rgb
 
         let result = if !base.is_null() && width > 0 && height > 0 && stride >= width * 4 {
             let row_bytes = width * 4;
-            let mut rgba = vec![0u8; row_bytes * height];
-            for y in 0..height {
-                let src_row = std::slice::from_raw_parts(base.add(y * stride), row_bytes);
-                let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
-                for (src_px, dst_px) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    // BGRA8 -> RGBA8 inline during copy (single pass).
-                    dst_px[0] = src_px[2];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[0];
-                    dst_px[3] = 255;
+            let total_bytes = row_bytes * height;
+            let mut bgra = Vec::with_capacity(total_bytes);
+            if stride == row_bytes {
+                let src = std::slice::from_raw_parts(base, total_bytes);
+                bgra.extend_from_slice(src);
+            } else {
+                for y in 0..height {
+                    let src_row = std::slice::from_raw_parts(base.add(y * stride), row_bytes);
+                    bgra.extend_from_slice(src_row);
                 }
             }
-            Some(RgbaImageData {
+            Some(RawBgraSample {
                 size: PhysicalSize::new(width as u32, height as u32),
-                rgba,
+                bgra,
             })
         } else {
             None

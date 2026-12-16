@@ -257,9 +257,10 @@ pub trait PermissionChecker: Send + Sync {
     /// user enables UI-element Smart Snap in Preferences).
     fn request_accessibility(&self) -> Result<(), PlatformError>;
 
-    /// Clears this app's stale Screen Recording and Accessibility grants so the
-    /// system prompts again. Needed when a switch of code-signing identity left
-    /// an orphaned "enabled" entry that no longer matches the running binary.
+    /// Clears this app's stale Screen Recording, Accessibility, and Microphone
+    /// grants so the system prompts again. Needed when a switch of code-signing
+    /// identity left an orphaned "enabled" entry that no longer matches the
+    /// running binary.
     fn reset_permission_records(&self) -> Result<(), PlatformError> {
         Err(PlatformError::Unimplemented("permission reset"))
     }
