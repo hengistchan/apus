@@ -42,6 +42,12 @@ pub fn pin_hover_trigger(ctrl: PinController) -> AnyElement {
     let theme = ctrl.bridge.surface_theme();
     let lang = resolve_language(ctrl.bridge.settings.get().language);
     let t = strings(lang);
+    let pin_w = ctrl
+        .live_size
+        .get()
+        .width
+        .max(ctrl.pin_state.get().current_size().width);
+    let edge_inset = if pin_w < 56.0 { 4.0 } else { 6.0 };
 
     let trigger = view()
         .test_id("pin-menu-trigger")
@@ -66,8 +72,8 @@ pub fn pin_hover_trigger(ctrl: PinController) -> AnyElement {
 
     view()
         .absolute()
-        .top(px(6.0))
-        .right(px(6.0))
+        .top(px(edge_inset as f32))
+        .right(px(edge_inset as f32))
         .window_drag(false)
         .child(trigger)
         .into_element()
@@ -89,10 +95,16 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
     let lang = resolve_language(ctrl.bridge.settings.get().language);
     let t = strings(lang);
     let state = ctrl.pin_state.get();
+    let pin_w = ctrl.live_size.get().width.max(state.current_size().width);
     let ocr_active = state.is_ocr_active();
     let ocr_loading = ctrl.ocr_loading.get();
     let opacity_pct = state.opacity_percent();
     let is_transformed = state.scale_percent() != 100 || opacity_pct != 100;
+
+    let edge_inset = if pin_w < 56.0 { 4.0 } else { 6.0 };
+    let avail_w = (pin_w - edge_inset * 2.0).max(38.0) as f32;
+    let needs_wrap = avail_w < if is_transformed { 216.0 } else { 134.0 };
+    let compact_reset = avail_w < 110.0;
 
     let ctrl_ocr = ctrl.clone();
     let ctrl_copy = ctrl.clone();
@@ -112,7 +124,13 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
         .bg(rgba(theme.bg))
         .border_1()
         .border_color(rgba(theme.hairline))
-        .shadow(floating_capsule_shadow_for(theme.is_dark))
+        .shadow(floating_capsule_shadow_for(theme.is_dark));
+
+    if needs_wrap {
+        bar = bar.max_w(px(avail_w)).flex_wrap().justify_end();
+    }
+
+    bar = bar
         .child(pin_toolbar_button(
             "pin-btn-ocr",
             ICON_OCR,
@@ -142,20 +160,25 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
         ));
 
     if is_transformed {
-        bar = bar
-            .child(
+        if !compact_reset {
+            bar = bar.child(
                 view()
                     .w(px(1.0))
                     .h(px(14.0))
                     .mx(px(2.0))
                     .bg(rgba(theme.divider)),
-            )
-            .child(reset_transform_badge(
-                t.pin_reset_transform,
-                t.sc_pin_reset,
-                theme,
-                move || ctrl_reset.reset_transform(),
-            ));
+            );
+        }
+        bar = bar.child(reset_transform_badge(
+            if compact_reset {
+                "100%"
+            } else {
+                t.pin_reset_transform
+            },
+            t.sc_pin_reset,
+            theme,
+            move || ctrl_reset.reset_transform(),
+        ));
     }
 
     bar = bar.child(pin_toolbar_button(
@@ -170,8 +193,8 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
 
     view()
         .absolute()
-        .top(px(6.0))
-        .right(px(6.0))
+        .top(px(edge_inset as f32))
+        .right(px(edge_inset as f32))
         .window_drag(false)
         .child(bar)
         .into_element()

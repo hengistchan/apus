@@ -132,7 +132,29 @@ impl ScrollStitcher {
     /// multi-megabyte scroll capture on every frame.
     #[must_use]
     pub fn preview(&self, max_edge: u32) -> RgbaImageData {
-        let max_edge = max_edge.max(1);
+        self.preview_with_filter(max_edge, max_edge, false)
+    }
+
+    /// Renders a viewport-fitted preview bounded independently by `max_width`
+    /// and `max_height` while strictly preserving aspect ratio.
+    ///
+    /// Unlike square `max_edge` thumbnails, tall scroll captures retain crisp
+    /// horizontal detail (e.g. `max_width = 744px`, `max_height = 4096px`) and
+    /// use 2×2–4×4 area box filtering so long pages stay sharp rather than
+    /// aliasing into vertical slivers.
+    #[must_use]
+    pub fn preview_for_viewport(&self, max_width: u32, max_height: u32) -> RgbaImageData {
+        self.preview_with_filter(max_width, max_height, true)
+    }
+
+    fn preview_with_filter(
+        &self,
+        max_width: u32,
+        max_height: u32,
+        area_filter: bool,
+    ) -> RgbaImageData {
+        let max_width = max_width.max(1);
+        let max_height = max_height.max(1);
         let src_w = self.width;
         let src_h = self.total_height;
         if src_w == 0 || src_h == 0 {
@@ -142,11 +164,11 @@ impl ScrollStitcher {
             };
         }
 
-        let scale = (f64::from(max_edge) / f64::from(src_w))
-            .min(f64::from(max_edge) / f64::from(src_h))
+        let scale = (f64::from(max_width) / f64::from(src_w))
+            .min(f64::from(max_height) / f64::from(src_h))
             .min(1.0);
-        let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_edge);
-        let dst_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_edge);
+        let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_width);
+        let dst_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_height);
 
         let spans = self.strip_spans();
         let row_bytes = src_w as usize * 4;
@@ -158,23 +180,77 @@ impl ScrollStitcher {
             };
         }
 
-        for dy in 0..dst_h {
-            let src_y = sample_index(dy, dst_h, src_h);
-            let Some((start, bytes)) = span_at(&spans, src_y) else {
-                continue;
-            };
-            let local = (src_y - start) as usize;
-            let rows = bytes.len() / row_bytes;
-            if local >= rows {
-                continue;
+        if !area_filter || (dst_w == src_w && dst_h == src_h) {
+            for dy in 0..dst_h {
+                let src_y = sample_index(dy, dst_h, src_h);
+                let Some((start, bytes)) = span_at(&spans, src_y) else {
+                    continue;
+                };
+                let local = (src_y - start) as usize;
+                let rows = bytes.len() / row_bytes;
+                if local >= rows {
+                    continue;
+                }
+                let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
+                let dst_row = dy as usize * dst_w as usize * 4;
+                for dx in 0..dst_w {
+                    let src_x = sample_index(dx, dst_w, src_w) as usize;
+                    let src_off = src_x * 4;
+                    let dst_off = dst_row + dx as usize * 4;
+                    rgba[dst_off..dst_off + 4].copy_from_slice(&src_row[src_off..src_off + 4]);
+                }
             }
-            let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
-            let dst_row = dy as usize * dst_w as usize * 4;
-            for dx in 0..dst_w {
-                let src_x = sample_index(dx, dst_w, src_w) as usize;
-                let src_off = src_x * 4;
-                let dst_off = dst_row + dx as usize * 4;
-                rgba[dst_off..dst_off + 4].copy_from_slice(&src_row[src_off..src_off + 4]);
+        } else {
+            let taps_x = ((src_w / dst_w).clamp(1, 4)) as usize;
+            let taps_y = ((src_h / dst_h).clamp(1, 4)) as usize;
+            let x_step = f64::from(src_w) / f64::from(dst_w);
+            let y_step = f64::from(src_h) / f64::from(dst_h);
+
+            for dy in 0..dst_h {
+                let y0 = f64::from(dy) * y_step;
+                let dst_row = dy as usize * dst_w as usize * 4;
+                for dx in 0..dst_w {
+                    let x0 = f64::from(dx) * x_step;
+                    let mut sum_r = 0_u32;
+                    let mut sum_g = 0_u32;
+                    let mut sum_b = 0_u32;
+                    let mut sum_a = 0_u32;
+                    let mut count = 0_u32;
+
+                    for sy_i in 0..taps_y {
+                        let frac_y = (sy_i as f64 + 0.5) / taps_y as f64;
+                        let src_y = ((y0 + frac_y * y_step).floor() as u32).min(src_h - 1);
+                        let Some((start, bytes)) = span_at(&spans, src_y) else {
+                            continue;
+                        };
+                        let local = (src_y - start) as usize;
+                        let rows = bytes.len() / row_bytes;
+                        if local >= rows {
+                            continue;
+                        }
+                        let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
+                        for sx_i in 0..taps_x {
+                            let frac_x = (sx_i as f64 + 0.5) / taps_x as f64;
+                            let src_x =
+                                ((x0 + frac_x * x_step).floor() as usize).min(src_w as usize - 1);
+                            let off = src_x * 4;
+                            sum_r += u32::from(src_row[off]);
+                            sum_g += u32::from(src_row[off + 1]);
+                            sum_b += u32::from(src_row[off + 2]);
+                            sum_a += u32::from(src_row[off + 3]);
+                            count += 1;
+                        }
+                    }
+
+                    if let Some(nz) = std::num::NonZeroU32::new(count) {
+                        let div = nz.get();
+                        let dst_off = dst_row + dx as usize * 4;
+                        rgba[dst_off] = (sum_r / div) as u8;
+                        rgba[dst_off + 1] = (sum_g / div) as u8;
+                        rgba[dst_off + 2] = (sum_b / div) as u8;
+                        rgba[dst_off + 3] = (sum_a / div) as u8;
+                    }
+                }
             }
         }
 

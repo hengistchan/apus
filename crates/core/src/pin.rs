@@ -70,14 +70,19 @@ impl PinState {
         self.ocr_active
     }
 
-    /// Returns the current scaled logical window size.
+    /// Returns the current scaled logical window size, scaling proportionally
+    /// above the [`MIN_PIN_DIMENSION`] floor so zooming never distorts aspect ratio.
     #[must_use]
     pub fn current_size(&self) -> LogicalSize {
         let min_w = MIN_PIN_DIMENSION.min(self.base_size.width);
         let min_h = MIN_PIN_DIMENSION.min(self.base_size.height);
+        let min_scale = (min_w / self.base_size.width)
+            .max(min_h / self.base_size.height)
+            .min(self.max_scale());
+        let effective_scale = self.scale.max(min_scale);
         LogicalSize::new(
-            (self.base_size.width * self.scale).max(min_w).round(),
-            (self.base_size.height * self.scale).max(min_h).round(),
+            (self.base_size.width * effective_scale).max(min_w).round(),
+            (self.base_size.height * effective_scale).max(min_h).round(),
         )
     }
 
@@ -369,6 +374,30 @@ impl StuckOverlayTracker {
     }
 }
 
+/// Computes a proportional initial Smart Pin logical size for a (potentially
+/// super-tall) scroll capture inside `max_height`, avoiding independent
+/// single-axis clamping that would distort aspect ratio.
+#[must_use]
+pub fn fit_scroll_pin_size(logical_w: f64, logical_h: f64, max_height: f64) -> LogicalSize {
+    let w = logical_w.max(1.0);
+    let h = logical_h.max(1.0);
+    let max_h = max_height.max(MIN_PIN_DIMENSION);
+    let fit_scale = if h > max_h { max_h / h } else { 1.0 };
+    let mut pin_w = w * fit_scale;
+    let mut pin_h = h * fit_scale;
+    // Keep narrow/small captures above the interactive minimum without
+    // breaking aspect ratio unless height itself would exceed `max_h`.
+    if pin_w < MIN_PIN_DIMENSION && w >= MIN_PIN_DIMENSION {
+        let min_scale = (MIN_PIN_DIMENSION / w).min(max_h / h);
+        pin_w = w * min_scale;
+        pin_h = h * min_scale;
+    }
+    LogicalSize::new(
+        pin_w.max(MIN_PIN_DIMENSION).round(),
+        pin_h.max(MIN_PIN_DIMENSION).round(),
+    )
+}
+
 /// Clamps a candidate Smart Pin origin (in AppKit or top-left global screen
 /// coordinates — both are axis-aligned) against the set of active display
 /// frames so at least `min_visible_margin` points of the pin remain reachable
@@ -571,5 +600,18 @@ mod tests {
             clamp_pin_origin_to_displays(LogicalPoint::new(100.0, -1500.0), size, &displays, 48.0);
         assert_eq!(off_top.x, 100.0);
         assert_eq!(off_top.y, -1080.0 + 48.0 - 200.0);
+    }
+
+    #[test]
+    fn fit_scroll_pin_size_and_current_size_preserve_tall_aspect_ratio() {
+        let size = fit_scroll_pin_size(500.0, 5000.0, 720.0);
+        assert_eq!(size, LogicalSize::new(72.0, 720.0));
+
+        // Proportional zoom-out never stretches one axis independently.
+        let mut pin = PinState::new(size);
+        pin.zoom_by_factor(0.3);
+        let zoomed = pin.current_size();
+        assert_eq!(zoomed.width, 48.0);
+        assert_eq!(zoomed.height, 480.0);
     }
 }

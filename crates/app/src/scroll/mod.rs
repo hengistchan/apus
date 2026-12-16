@@ -18,19 +18,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use captr_core::coords::{
-    LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize, display_local_to_physical,
+    LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, display_local_to_physical,
 };
 use captr_core::image::RgbaImageData;
-use captr_core::pin::PinState;
+use captr_core::pin::{PinState, fit_scroll_pin_size};
 use captr_core::settings::ResolvedLanguage;
 use captr_platform::save_rgba_as_png;
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::prelude::{
-    AnyElement, Cursor, Interactive, IntoElement, KeyEvent, MacOsBackdrop, MacOsBackdropBlending,
-    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, Signal, Styled, batch, blocking,
-    cleanup, each, image, point, px, set_interval, signal, size, spawn, text, view, when,
+    AnyElement, Cursor, Element, Interactive, IntoElement, KeyEvent, MacOsBackdrop,
+    MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, ParentElement, ResizeMode,
+    Signal, Styled, batch, blocking, cleanup, dynamic, each, effect, element_ref, image, point, px,
+    scroll, set_interval, signal, size, spawn, text, view,
 };
 
 use crate::bridge::{AppBridge, ScrollSession};
@@ -40,8 +41,8 @@ use crate::icons::{
 };
 use crate::scroll::pipeline::{
     CARD_GAP, CONTROLS_H, HUD_CHROME_PAD, HUD_OUTER_RADIUS, HUD_WIDTH, PREVIEW_WELL_H, ScrollPhase,
-    ScrollPipeline, ScrollProgress, compute_scroll_guide_bounds, compute_scroll_hud_bounds,
-    default_scroll_save_path, fitted_logical_size,
+    ScrollPipeline, ScrollProgress, compute_preview_presentation, compute_scroll_guide_bounds,
+    compute_scroll_hud_bounds, default_scroll_save_path,
 };
 use crate::theme::{SurfaceTheme, metrics, reduced_motion_enabled, reduced_transparency_enabled};
 
@@ -69,6 +70,7 @@ pub struct ScrollHudState {
     pub(crate) pipeline: ScrollPipeline,
     pub(crate) scale_factor: f64,
     pub(crate) global_origin: LogicalPoint,
+    pub(crate) max_pin_height: f64,
 }
 
 impl ScrollHudState {
@@ -89,6 +91,7 @@ impl ScrollHudState {
             pipeline,
             scale_factor: scale_factor.max(1.0),
             global_origin,
+            max_pin_height: 720.0,
         }
     }
 
@@ -267,6 +270,7 @@ impl ScrollHudState {
 
         let scale = self.scale_factor.max(1.0);
         let origin = self.global_origin;
+        let max_pin_h = self.max_pin_height.max(720.0);
         let state = self.clone();
         self.spawn_in_window(async move {
             let pipeline = state.pipeline.clone();
@@ -276,15 +280,7 @@ impl ScrollHudState {
             if let Ok(Some(image)) = image_res {
                 let logical_w = f64::from(image.size.width) / scale;
                 let logical_h = f64::from(image.size.height) / scale;
-                let fit_scale = if logical_h > 720.0 {
-                    720.0 / logical_h
-                } else {
-                    1.0
-                };
-                let pin_size = LogicalSize::new(
-                    (logical_w * fit_scale).max(48.0),
-                    (logical_h * fit_scale).max(48.0),
-                );
+                let pin_size = fit_scroll_pin_size(logical_w, logical_h, max_pin_h);
                 let pin_state = PinState::new(pin_size);
                 let rgba_arc: Arc<[u8]> = Arc::from(image.rgba);
                 bridge.open_pin(rgba_arc, image.size, origin, pin_state);
@@ -354,7 +350,8 @@ fn mount_scroll_session(bridge: AppBridge, session: ScrollSession) -> AnyElement
         },
     };
 
-    let state = ScrollHudState::new(pipeline.clone(), scale, global_origin);
+    let mut state = ScrollHudState::new(pipeline.clone(), scale, global_origin);
+    state.max_pin_height = (session.display.bounds.height * 0.85).clamp(720.0, 1080.0);
     if let Some(progress) = state.pipeline.take_latest_progress() {
         state.apply_progress(progress);
     } else if let Some(snapshot) = state.pipeline.snapshot_preview(scale) {
@@ -485,6 +482,17 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
     let state_key = state.clone();
 
     let well_w = HUD_WIDTH - HUD_CHROME_PAD * 2.0;
+    let preview_scroll_ref = element_ref();
+    effect(move || {
+        let sz = preview_size_sig.get();
+        let phase = phase_sig.get_untracked();
+        if phase == ScrollPhase::Capturing
+            && compute_preview_presentation(sz, well_w, PREVIEW_WELL_H)
+                .is_some_and(|p| p.scrollable)
+        {
+            preview_scroll_ref.scroll_to_end(false);
+        }
+    });
 
     let mut hud_view = view()
         .size_full()
@@ -513,10 +521,12 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
         hud_view = hud_view.macos_backdrop(backdrop);
     }
 
+    let scroll_ref_well = preview_scroll_ref;
     hud_view
-        // 1. Live stitched preview well
+        // 1. Live stitched preview well (auto-switches to vertical scroll for tall captures)
         .child(
             view()
+                .flex_shrink_0()
                 .w_full()
                 .h(px(PREVIEW_WELL_H as f32))
                 .flex()
@@ -527,34 +537,17 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                 .bg(move || {
                     SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).bg_subtle)
                 })
-                .child(when(
-                    move || preview_src_sig.get().is_some(),
-                    move || {
-                        image(move || preview_src_sig.get().unwrap_or_else(|| ImageSrc::from("")))
-                            .w(move || {
-                                let (w, _) = fitted_logical_size(
-                                    preview_size_sig.get(),
-                                    well_w,
-                                    PREVIEW_WELL_H,
-                                )
-                                .unwrap_or((well_w as f32, PREVIEW_WELL_H as f32));
-                                px(w)
-                            })
-                            .h(move || {
-                                let (_, h) = fitted_logical_size(
-                                    preview_size_sig.get(),
-                                    well_w,
-                                    PREVIEW_WELL_H,
-                                )
-                                .unwrap_or((well_w as f32, PREVIEW_WELL_H as f32));
-                                px(h)
-                            })
-                    },
-                ))
-                .child(when(
-                    move || preview_src_sig.get().is_none(),
-                    move || {
-                        text(move || {
+                .child(dynamic(move || {
+                    let has_preview = preview_src_sig.get().is_some();
+                    let scrollable = compute_preview_presentation(
+                        preview_size_sig.get(),
+                        well_w,
+                        PREVIEW_WELL_H,
+                    )
+                    .is_some_and(|p| p.scrollable);
+
+                    if !has_preview {
+                        return text(move || {
                             let lang = resolve_language(settings_sig.get().language);
                             waiting_label(lang)
                         })
@@ -564,12 +557,56 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                                 SurfaceTheme::resolve(theme_pref_sig.get()).ink_muted,
                             )
                         })
-                    },
-                )),
+                        .into_element();
+                    }
+
+                    let img_el =
+                        image(move || preview_src_sig.get().unwrap_or_else(|| ImageSrc::from("")))
+                            .object_fit(ResizeMode::Contain)
+                            .w(move || {
+                                let w = compute_preview_presentation(
+                                    preview_size_sig.get(),
+                                    well_w,
+                                    PREVIEW_WELL_H,
+                                )
+                                .map_or(well_w as f32, |p| p.width);
+                                px(w)
+                            })
+                            .h(move || {
+                                let h = compute_preview_presentation(
+                                    preview_size_sig.get(),
+                                    well_w,
+                                    PREVIEW_WELL_H,
+                                )
+                                .map_or(PREVIEW_WELL_H as f32, |p| p.height);
+                                px(h)
+                            });
+
+                    if scrollable {
+                        scroll()
+                            .test_id("scroll-hud-preview-scroll")
+                            .window_drag(false)
+                            .element_ref(&scroll_ref_well)
+                            .size_full()
+                            .child(
+                                view()
+                                    .w_full()
+                                    .py(px(4.0))
+                                    .flex()
+                                    .flex_row()
+                                    .justify_center()
+                                    .child(img_el),
+                            )
+                            .into_element()
+                    } else {
+                        img_el.into_element()
+                    }
+                })),
         )
         // 2. Status / metrics + phase-aware controls row
         .child(
             view()
+                .flex_shrink_0()
                 .w_full()
                 .h(px(CONTROLS_H as f32))
                 .flex()
@@ -577,7 +614,8 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                // Left: status dot + metrics / state label
+                .overflow_hidden()
+                // Left: status dot + metrics / state label (shrinks gracefully without pushing buttons)
                 .child(
                     view()
                         .flex_1()
@@ -625,9 +663,12 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                                     error_sig.get().as_deref(),
                                 )
                             })
+                            .flex_1()
+                            .min_w(px(0.0))
                             .font_family("Menlo")
                             .text_xs()
                             .whitespace_nowrap()
+                            .overflow_hidden()
                             .text_color(move || {
                                 let theme = SurfaceTheme::resolve(theme_pref_sig.get());
                                 if error_sig.get().is_some() {
@@ -638,7 +679,7 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                             }),
                         ),
                 )
-                // Right: phase-dependent action controls
+                // Right: phase-dependent action controls (never compressed or pushed off-screen)
                 .child(build_controls_cluster(bridge, state)),
         )
         .into_element()
@@ -646,27 +687,21 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
 
 fn build_controls_cluster(bridge: AppBridge, state: ScrollHudState) -> AnyElement {
     let phase_sig = state.phase;
-    let bridge_cap = bridge.clone();
-    let state_cap = state.clone();
-    let bridge_rev = bridge;
-    let state_rev = state;
+    let bridge_dyn = bridge;
+    let state_dyn = state;
 
     view()
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
-        // Capturing / Paused controls: Pause/Resume, Cancel, Done
-        .child(when(
-            move || phase_sig.get() != ScrollPhase::Completed,
-            move || build_capturing_controls(bridge_cap.clone(), state_cap.clone()),
-        ))
-        // Completed review controls: Pin, Save PNG, Close, Copy
-        .child(when(
-            move || phase_sig.get() == ScrollPhase::Completed,
-            move || build_review_controls(bridge_rev.clone(), state_rev.clone()),
-        ))
+        .child(dynamic(move || {
+            if phase_sig.get() == ScrollPhase::Completed {
+                build_review_controls(bridge_dyn.clone(), state_dyn.clone())
+            } else {
+                build_capturing_controls(bridge_dyn.clone(), state_dyn.clone())
+            }
+        }))
         .into_element()
 }
 
@@ -1007,7 +1042,7 @@ const fn waiting_label(lang: ResolvedLanguage) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scroll::pipeline::{HUD_HEIGHT, HUD_MARGIN, rects_overlap};
+    use crate::scroll::pipeline::{HUD_HEIGHT, HUD_MARGIN, fitted_logical_size, rects_overlap};
     use captr_core::settings::{AppSettings, LanguagePreference};
     use nsh_core::prelude::{Component, NoEvent, Scope};
     use nsh_engine::EngineConfig;
@@ -1071,6 +1106,16 @@ mod tests {
         assert!(f64::from(w) <= well_w + 0.1);
         let aspect = f64::from(w) / f64::from(h);
         assert!((aspect - 100.0 / 800.0).abs() < 0.02);
+
+        // Tall scroll capture switches to readable width-fitted scrollable presentation.
+        let tall =
+            compute_preview_presentation(PhysicalSize::new(600, 9000), well_w, PREVIEW_WELL_H)
+                .expect("tall presentation");
+        assert!(tall.scrollable);
+        assert!(f64::from(tall.width) >= 168.0);
+        assert!(f64::from(tall.height) > PREVIEW_WELL_H);
+        let tall_aspect = f64::from(tall.width) / f64::from(tall.height);
+        assert!((tall_aspect - 600.0 / 9000.0).abs() < 0.01);
     }
 
     #[test]
@@ -1153,6 +1198,49 @@ mod tests {
         app.press("Done")?;
         app.wait_for("Ready · 64×128px · 1")?;
         app.wait_for("Copy")?;
+        Ok(())
+    }
+
+    struct HeadlessTallScrollHudFixture;
+
+    impl Component for HeadlessTallScrollHudFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let settings = AppSettings {
+                language: LanguagePreference::SimplifiedChinese,
+                ..AppSettings::default()
+            };
+            let bridge = AppBridge::headless(settings);
+            let tall = RgbaImageData {
+                size: PhysicalSize::new(400, 4000),
+                rgba: vec![180_u8; 400 * 4000 * 4],
+            };
+            let pipeline = ScrollPipeline::with_seed_frame(tall.clone());
+            let state = ScrollHudState::new(pipeline, 2.0, LogicalPoint::new(100.0, 100.0));
+            state.apply_progress(ScrollProgress {
+                size: PhysicalSize::new(1280, 24500),
+                frames: 42,
+                mismatch: true,
+                preview: Some(tall),
+            });
+            scroll_hud_content(bridge, state)
+        }
+    }
+
+    #[test]
+    fn headless_tall_scroll_hud_uses_scroll_preview_and_keeps_controls_visible()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                HeadlessTallScrollHudFixture,
+            >()))?;
+
+        app.wait_for("id:scroll-hud-preview-scroll")?;
+        app.wait_for("完成")?;
+        app.press("完成")?;
+        app.wait_for("复制")?;
         Ok(())
     }
 }

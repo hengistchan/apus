@@ -28,9 +28,10 @@ use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{WindowRef, current_window, window as desktop_window};
 use nsh_core::prelude::{
     AnyElement, Bounds, ContextMenuEvent, Cursor, Interactive, IntoElement, MouseEvent, Owner,
-    Painter, ParentElement, PinchEvent, PointerEvents, Points, PressEvent, ResponderEvent, Signal,
-    SignalEquals, Styled, TouchClaim, WheelEvent, blocking, bounds, canvas, cleanup, dynamic, each,
-    image, on_key, point, px, rgba, set_timeout, signal, signal_with, size, spawn, view, when,
+    Painter, ParentElement, PinchEvent, PointerEvents, Points, PressEvent, ResizeMode,
+    ResponderEvent, Signal, SignalEquals, Styled, TouchClaim, WheelEvent, blocking, bounds, canvas,
+    cleanup, dynamic, each, image, on_key, point, px, rgba, set_timeout, signal, signal_with, size,
+    spawn, view, when,
 };
 
 use self::toolbar::{pin_hover_trigger, pin_micro_toolbar, pin_toast_badge};
@@ -43,6 +44,11 @@ const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
 
 /// Minimum physical width/height before generating an async 0.5× Lanczos mipmap.
 const MIPMAP_MIN_DIM_PX: u32 = 256;
+
+/// Maximum GPU texture edge for displaying a pinned screenshot (`<= Metal 16384px`
+/// 2D texture limit). Full-resolution pixels remain on [`PinController`] for
+/// lossless Save PNG, Copy Image, and Vision OCR.
+const MAX_PIN_GPU_DIM: u32 = 8_192;
 
 /// Debounce delay before emitting settled drag/zoom lifecycle logs.
 const LIFECYCLE_SETTLE_MS: u64 = 250;
@@ -71,12 +77,24 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
                     return view().into_element();
                 };
 
+                let base = entry.state.base_size();
                 let current = entry.state.current_size();
                 let w = current.width.max(MIN_PIN_DIMENSION) as f32;
                 let h = current.height.max(MIN_PIN_DIMENSION) as f32;
-                let aspect = if h > 0.0 { Some(w / h) } else { None };
-                let min_w = MIN_PIN_DIMENSION.min(entry.state.base_size().width) as f32;
-                let min_h = MIN_PIN_DIMENSION.min(entry.state.base_size().height) as f32;
+                let aspect = if base.height > 0.0 {
+                    Some((base.width / base.height) as f32)
+                } else if h > 0.0 {
+                    Some(w / h)
+                } else {
+                    None
+                };
+                let floor_w = MIN_PIN_DIMENSION.min(base.width);
+                let floor_h = MIN_PIN_DIMENSION.min(base.height);
+                let min_scale = (floor_w / base.width.max(1.0))
+                    .max(floor_h / base.height.max(1.0))
+                    .min(1.0);
+                let min_w = (base.width * min_scale).max(floor_w) as f32;
+                let min_h = (base.height * min_scale).max(floor_h) as f32;
 
                 let mut attrs = crate::window_presets::floating_panel(true);
                 // Omit `NonactivatingPanel` so macOS delivers trackpad `Magnify`
@@ -351,7 +369,14 @@ impl PinController {
         }
         let rgba_bg = Arc::clone(&self.rgba);
         let src_size = self.pixel_size;
-        let dst = PhysicalSize::new((src_size.width / 2).max(1), (src_size.height / 2).max(1));
+        let half_max = (MAX_PIN_GPU_DIM / 2).max(1);
+        let raw_w = (src_size.width / 2).max(1);
+        let raw_h = (src_size.height / 2).max(1);
+        let scale = (f64::from(half_max) / f64::from(raw_w.max(raw_h))).min(1.0);
+        let dst = PhysicalSize::new(
+            ((f64::from(raw_w) * scale).round() as u32).clamp(1, half_max),
+            ((f64::from(raw_h) * scale).round() as u32).clamp(1, half_max),
+        );
         let ctrl = self.clone();
         self.spawn_in_window(async move {
             let down = blocking(move || {
@@ -691,27 +716,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     let base_size = entry.state.base_size();
     ctrl.spawn_half_mipmap(base_size);
 
-    let expected_len = (entry.pixel_size.width as usize)
-        .saturating_mul(entry.pixel_size.height as usize)
-        .saturating_mul(4);
-    let image_src = if entry.pixel_size.width > 0
-        && entry.pixel_size.height > 0
-        && entry.rgba.len() == expected_len
-    {
-        Some(
-            ImageSrc::rgba(
-                entry.pixel_size.width,
-                entry.pixel_size.height,
-                Arc::clone(&entry.rgba),
-            )
-            .size(size(
-                px(base_size.width as f32),
-                px(base_size.height as f32),
-            )),
-        )
-    } else {
-        None
-    };
+    let image_src = build_gpu_pin_src(&entry.rgba, entry.pixel_size, base_size);
 
     let pin_state_sig = ctrl.pin_state;
     let half_image_sig = ctrl.half_image_src;
@@ -757,6 +762,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
             .absolute()
             .inset_0()
             .size_full()
+            .object_fit(ResizeMode::Contain)
             .rounded(px(metrics::PIN_WINDOW_RADIUS))
             .style_when(
                 move || pin_state_sig.get().scale() > 1.0,
@@ -1058,6 +1064,47 @@ pub(crate) fn paint_ocr_overlay(ocr: &OcrLayerState) -> Painter {
     p
 }
 
+fn build_gpu_pin_src(
+    rgba: &Arc<[u8]>,
+    pixel_size: PhysicalSize,
+    base_size: LogicalSize,
+) -> Option<ImageSrc> {
+    let expected_len = (pixel_size.width as usize)
+        .checked_mul(pixel_size.height as usize)?
+        .checked_mul(4)?;
+    if pixel_size.width == 0 || pixel_size.height == 0 || rgba.len() != expected_len {
+        return None;
+    }
+
+    let longest = pixel_size.width.max(pixel_size.height);
+    if longest <= MAX_PIN_GPU_DIM {
+        return Some(
+            ImageSrc::rgba(pixel_size.width, pixel_size.height, Arc::clone(rgba)).size(size(
+                px(base_size.width as f32),
+                px(base_size.height as f32),
+            )),
+        );
+    }
+
+    let scale = f64::from(MAX_PIN_GPU_DIM) / f64::from(longest);
+    let dst = PhysicalSize::new(
+        ((f64::from(pixel_size.width) * scale).round() as u32).clamp(1, MAX_PIN_GPU_DIM),
+        ((f64::from(pixel_size.height) * scale).round() as u32).clamp(1, MAX_PIN_GPU_DIM),
+    );
+    let down = captr_core::image::downsample_rgba_lanczos3(rgba, pixel_size, dst)?;
+    Some(
+        ImageSrc::rgba(
+            down.size.width,
+            down.size.height,
+            Arc::<[u8]>::from(down.rgba),
+        )
+        .size(size(
+            px(base_size.width as f32),
+            px(base_size.height as f32),
+        )),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1182,6 +1229,49 @@ mod tests {
         app.press("id:pin-opacity-indicator")?;
         app.wait_for("100%")?;
         assert!(!app.screen().matches("id:pin-opacity-indicator")?);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_narrow_tall_pin_wraps_micro_toolbar_without_clipping()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct NarrowTallPinFixture;
+        impl Component for NarrowTallPinFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let entry = PinEntry {
+                    id: 77,
+                    rgba: Arc::from(vec![200_u8; 72 * 720 * 4]),
+                    pixel_size: PhysicalSize::new(72, 720),
+                    origin: LogicalPoint::new(100.0, 40.0),
+                    state: PinState::new(LogicalSize::new(72.0, 720.0)),
+                };
+                pin_content(entry, bridge)
+            }
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<NarrowTallPinFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        cfg.viewport = size(px(72.0), px(720.0));
+        cfg.environment.window = size(px(72.0), px(720.0));
+        let mut app = nsh_testing::Headless::start(cfg)?;
+        app.wait_for("id:captr-smart-pin-77")?;
+        app.right_click("id:captr-smart-pin-77")?;
+        app.wait_for("id:pin-micro-toolbar")?;
+
+        for id in [
+            "id:pin-btn-ocr",
+            "id:pin-btn-copy",
+            "id:pin-btn-save",
+            "id:pin-btn-close",
+        ] {
+            app.wait_for(id)?;
+            assert!(app.screen().matches(id)?, "expected {id} to remain visible");
+        }
         Ok(())
     }
 }

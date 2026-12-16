@@ -447,3 +447,26 @@ fn huge_downward_jump_with_locked_sticky_footer_preserves_row_invariant() {
         assert_eq!(img.rgba.len(), width as usize * 630 * 4);
     }
 }
+
+#[test]
+fn preview_for_viewport_keeps_tall_scroll_aspect_and_width_legible() {
+    let width = 320;
+    let doc = synthetic_tall_page(width, 2200);
+    let first = slice_frame(&doc, width, 0, 200);
+    let mut stitcher = ScrollStitcher::new(&first);
+    for i in 1..=12 {
+        let next = slice_frame(&doc, width, i * 160, 200);
+        let _ = stitcher.commit_downward(&next.rgba, 160, 0, 0);
+    }
+    assert_eq!(stitcher.size(), PhysicalSize::new(320, 2120));
+
+    // Square `max_edge=744` shrinks width down to ~112px, whereas `preview_for_viewport(744, 4096)`
+    // retains full 320px width and full 2120px height without compressing detail.
+    let preview = stitcher.preview_for_viewport(744, 4096);
+    assert_eq!(preview.size, PhysicalSize::new(320, 2120));
+    assert_eq!(preview.rgba.len(), 320 * 2120 * 4);
+
+    // Extremely tall height > max_height scales uniformly rather than distorting aspect.
+    let capped = stitcher.preview_for_viewport(744, 1060);
+    assert_eq!(capped.size, PhysicalSize::new(160, 1060));
+}

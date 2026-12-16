@@ -21,8 +21,15 @@ use crate::theme::metrics;
 const SCROLL_POLL_INTERVAL_MS: u64 = 90;
 /// Minimum interval between downsampled preview rebuilds for the HUD well.
 const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
-/// Maximum preview texture edge (physical pixels).
+/// Maximum preview texture width (physical pixels) for normal DPI displays.
 const MAX_PREVIEW_EDGE_PX: u32 = 1600;
+/// Maximum preview texture height (physical pixels), safely below Metal's
+/// `16384px` 2D limit while preserving crisp legibility for tall captures.
+const MAX_PREVIEW_TEX_HEIGHT: u32 = 4096;
+/// Minimum comfortable preview width (logical points) before switching the
+/// Scroll HUD preview well to vertical scrolling instead of squeezing text
+/// into a narrow vertical sliver.
+const MIN_READABLE_PREVIEW_W: f64 = 168.0;
 
 /// Logical width of the floating Scroll HUD panel.
 pub const HUD_WIDTH: f64 = 440.0;
@@ -129,10 +136,10 @@ impl ScrollPipeline {
         let paused = Arc::new(AtomicBool::new(false));
         let stitcher: Arc<Mutex<Option<ScrollStitcher>>> = Arc::new(Mutex::new(None));
         let latest_progress: Arc<Mutex<Option<ScrollProgress>>> = Arc::new(Mutex::new(None));
-        let max_edge = preview_max_edge(scale_factor);
+        let preview_budget = preview_viewport_budget(scale_factor);
 
         if let Some(seed) = seed_frame {
-            seed_stitcher(&stitcher, &latest_progress, seed, max_edge);
+            seed_stitcher(&stitcher, &latest_progress, seed, preview_budget);
         }
 
         let active_bg = Arc::clone(&active);
@@ -147,7 +154,7 @@ impl ScrollPipeline {
                     services,
                     display_id,
                     phys_rect,
-                    max_edge,
+                    preview_budget,
                     active_bg,
                     paused_bg,
                     stitcher_bg,
@@ -188,14 +195,14 @@ impl ScrollPipeline {
     /// stitcher (used when transitioning from Capturing to Completed review).
     #[must_use]
     pub fn snapshot_preview(&self, scale_factor: f64) -> Option<ScrollProgress> {
-        let max_edge = preview_max_edge(scale_factor);
+        let (max_w, max_h) = preview_viewport_budget(scale_factor);
         let guard = self.stitcher.lock().ok()?;
         let st = guard.as_ref()?;
         Some(ScrollProgress {
             size: st.size(),
             frames: st.frame_count(),
             mismatch: false,
-            preview: Some(st.preview(max_edge)),
+            preview: Some(st.preview_for_viewport(max_w, max_h)),
         })
     }
 
@@ -224,12 +231,13 @@ fn run_scroll_worker(
     services: Arc<PlatformServices>,
     display_id: u32,
     phys_rect: PhysicalRect,
-    max_edge: u32,
+    preview_budget: (u32, u32),
     active: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     stitcher: Arc<Mutex<Option<ScrollStitcher>>>,
     latest_progress: Arc<Mutex<Option<ScrollProgress>>>,
 ) {
+    let (max_preview_w, max_preview_h) = preview_budget;
     let capturer = Arc::clone(&services.capturer);
     let own_pid = i32::try_from(std::process::id()).ok();
 
@@ -264,7 +272,7 @@ fn run_scroll_worker(
         && active.load(Ordering::Acquire)
         && let Ok(first) = capturer.capture_display_region(display_id, phys_rect)
     {
-        seed_stitcher(&stitcher, &latest_progress, first, max_edge);
+        seed_stitcher(&stitcher, &latest_progress, first, preview_budget);
     }
 
     let mut last_preview_at: Option<Instant> = None;
@@ -304,7 +312,7 @@ fn run_scroll_worker(
                         size: st.size(),
                         frames: st.frame_count(),
                         mismatch: false,
-                        preview: Some(st.preview(max_edge)),
+                        preview: Some(st.preview_for_viewport(max_preview_w, max_preview_h)),
                     };
                     *guard = Some(st);
                     preview_dirty = false;
@@ -322,7 +330,8 @@ fn run_scroll_worker(
                     if !stitched && !mismatch && !flush_preview {
                         None
                     } else {
-                        let preview = flush_preview.then(|| st.preview(max_edge));
+                        let preview = flush_preview
+                            .then(|| st.preview_for_viewport(max_preview_w, max_preview_h));
                         if preview.is_some() {
                             last_preview_at = Some(Instant::now());
                             preview_dirty = false;
@@ -344,7 +353,7 @@ fn run_scroll_worker(
                             size: st.size(),
                             frames: st.frame_count(),
                             mismatch: false,
-                            preview: Some(st.preview(max_edge)),
+                            preview: Some(st.preview_for_viewport(max_preview_w, max_preview_h)),
                         })
                     } else {
                         None
@@ -379,14 +388,15 @@ fn seed_stitcher(
     stitcher: &Arc<Mutex<Option<ScrollStitcher>>>,
     latest_progress: &Arc<Mutex<Option<ScrollProgress>>>,
     first: RgbaImageData,
-    max_edge: u32,
+    preview_budget: (u32, u32),
 ) {
+    let (max_w, max_h) = preview_budget;
     let st = ScrollStitcher::new(&first);
     let progress = ScrollProgress {
         size: st.size(),
         frames: st.frame_count(),
         mismatch: false,
-        preview: Some(st.preview(max_edge)),
+        preview: Some(st.preview_for_viewport(max_w, max_h)),
     };
     if let Ok(mut guard) = stitcher.lock() {
         *guard = Some(st);
@@ -468,12 +478,71 @@ pub(crate) fn rects_overlap(a: LogicalRect, b: LogicalRect) -> bool {
     a.x < b.max_x() && b.x < a.max_x() && a.y < b.max_y() && b.y < a.max_y()
 }
 
+/// Layout presentation computed for the Scroll HUD preview well.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewPresentation {
+    /// Target logical width inside the preview well.
+    pub width: f32,
+    /// Target logical height (may exceed `well_h` when `scrollable == true`).
+    pub height: f32,
+    /// Whether the preview well should scroll vertically instead of shrinking
+    /// the stitched image into a tiny illegible vertical strip.
+    pub scrollable: bool,
+}
+
 /// Longest physical edge for a Retina-sharp preview that still fits the HUD well.
 #[must_use]
 pub fn preview_max_edge(scale_factor: f64) -> u32 {
     let logical = (HUD_WIDTH - HUD_CHROME_PAD * 2.0).max(PREVIEW_WELL_H);
     let edge = (logical * scale_factor.max(1.0)).round() as u32;
     edge.clamp(64, MAX_PREVIEW_EDGE_PX)
+}
+
+/// Physical `(max_width, max_height)` budget for generating sharp Scroll HUD
+/// previews across normal and super-tall stitched captures.
+#[must_use]
+pub fn preview_viewport_budget(scale_factor: f64) -> (u32, u32) {
+    let well_w = (HUD_WIDTH - HUD_CHROME_PAD * 2.0) * scale_factor.max(1.0);
+    let max_w = (well_w.round() as u32).clamp(64, MAX_PREVIEW_EDGE_PX);
+    (max_w, MAX_PREVIEW_TEX_HEIGHT)
+}
+
+/// Computes how a preview image should be sized inside `(well_w, well_h)`.
+///
+/// Short/medium captures are aspect-fitted completely inside `well_w × well_h`.
+/// Super-tall captures (where fitting total height into `well_h` would shrink
+/// width below [`MIN_READABLE_PREVIEW_W`]) switch to proportional width-fitted
+/// scrolling so content stays crisp and readable without distortion.
+#[must_use]
+pub fn compute_preview_presentation(
+    phys: PhysicalSize,
+    well_w: f64,
+    well_h: f64,
+) -> Option<PreviewPresentation> {
+    if phys.width == 0 || phys.height == 0 || well_w <= 0.0 || well_h <= 0.0 {
+        return None;
+    }
+    let pw = f64::from(phys.width);
+    let ph = f64::from(phys.height);
+    let fit_scale = (well_w / pw).min(well_h / ph);
+    let fit_w = pw * fit_scale;
+    let fit_h = ph * fit_scale;
+
+    if fit_h >= well_h - 1.0 && fit_w < MIN_READABLE_PREVIEW_W && well_w >= MIN_READABLE_PREVIEW_W {
+        let display_w = well_w.min(MIN_READABLE_PREVIEW_W.max(well_w * 0.72));
+        let display_h = (display_w * (ph / pw)).max(well_h);
+        Some(PreviewPresentation {
+            width: display_w as f32,
+            height: display_h as f32,
+            scrollable: true,
+        })
+    } else {
+        Some(PreviewPresentation {
+            width: fit_w.clamp(1.0, well_w) as f32,
+            height: fit_h.clamp(1.0, well_h) as f32,
+            scrollable: false,
+        })
+    }
 }
 
 /// Aspect-fits `phys` inside a logical preview well (`well_w × well_h`),
