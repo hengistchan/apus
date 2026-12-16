@@ -401,16 +401,14 @@ impl ScrollStitcher {
                 copy_slice_into(&mut self.trailing_footer, &next_rgba[body_end..]);
             } else {
                 // Huge jump where `add_rows + locked_footer > frame_height`:
-                // flush the previous footer and append only the remaining delta.
-                let flushed_rows = self.trailing_footer_rows;
+                // `trailing_footer` is already counted in `total_height`, so
+                // moving it into `strips` adds 0 net rows; append the full
+                // `add_rows` newly revealed rows to preserve the invariant.
                 self.strips
                     .push_back(std::mem::take(&mut self.trailing_footer));
                 self.trailing_footer_rows = 0;
-                let extra_rows = add_rows.saturating_sub(flushed_rows);
-                if extra_rows > 0 {
-                    let src_start = (self.frame_height - extra_rows) as usize * row_bytes;
-                    self.strips.push_back(next_rgba[src_start..].to_vec());
-                }
+                let src_start = self.frame_height.saturating_sub(add_rows) as usize * row_bytes;
+                self.strips.push_back(next_rgba[src_start..].to_vec());
             }
         } else if detected_footer_h >= 8
             && detected_footer_h <= self.frame_height / 3

@@ -245,6 +245,8 @@ pub struct OverlayController {
     pub text_edit: Signal<Option<ActiveTextEdit>>,
     /// In-selection OCR layer state.
     pub ocr: Signal<OcrUiState>,
+    /// Monotonic generation counter invalidating cancelled or superseded OCR runs.
+    ocr_seq: Arc<AtomicU64>,
     /// Recording configuration shown when `mode == OverlayMode::Record`.
     pub recording_options: Signal<RecordingOptions>,
     /// Floating status toast notification.
@@ -291,6 +293,7 @@ impl OverlayController {
             editing_drag: signal(None),
             text_edit: signal(None),
             ocr: signal_with(OcrUiState::Idle, SignalEquals::Never),
+            ocr_seq: Arc::new(AtomicU64::new(0)),
             recording_options: signal(RecordingOptions::default()),
             toast: signal(None),
             toast_seq: Arc::new(AtomicU64::new(1)),
@@ -368,7 +371,7 @@ impl OverlayController {
         }
         // Exit OCR when switching to a drawing tool.
         if tool != AnnotationTool::Select && !matches!(self.ocr.get_untracked(), OcrUiState::Idle) {
-            self.ocr.set(OcrUiState::Idle);
+            self.cancel_ocr();
         }
         let current = self.active_tool.get_untracked();
         if current == tool {
@@ -719,7 +722,9 @@ impl OverlayController {
                 });
                 return;
             }
-            self.ocr.set(OcrUiState::Idle);
+            self.cancel_ocr();
+        } else if matches!(self.ocr.get_untracked(), OcrUiState::Loading) {
+            self.cancel_ocr();
         }
 
         let phase = self.session.get_untracked().phase();
@@ -950,7 +955,7 @@ impl OverlayController {
             return;
         }
         if !matches!(self.ocr.get_untracked(), OcrUiState::Idle) {
-            self.ocr.set(OcrUiState::Idle);
+            self.cancel_ocr();
             return;
         }
         if self.active_tool.get_untracked() != AnnotationTool::Select {
@@ -1277,11 +1282,20 @@ impl OverlayController {
             .start_recording_with_options(self.display, sel.rect(), options);
     }
 
+    /// Cancels any active or in-flight OCR session and invalidates pending callbacks.
+    pub fn cancel_ocr(&self) {
+        self.ocr_seq.fetch_add(1, Ordering::AcqRel);
+        if matches!(self.ocr.get_untracked(), OcrUiState::Loading) {
+            self.clear_toast();
+        }
+        self.ocr.set(OcrUiState::Idle);
+    }
+
     /// Runs offline Apple Vision OCR on the selected region off-thread and
     /// activates the interactive in-selection OCR text layer.
     pub fn trigger_ocr(&self) {
         if !matches!(self.ocr.get_untracked(), OcrUiState::Idle) {
-            self.ocr.set(OcrUiState::Idle);
+            self.cancel_ocr();
             return;
         }
         let Some(sel) = self.session.get_untracked().selection() else {
@@ -1294,6 +1308,7 @@ impl OverlayController {
             return;
         };
 
+        let my_seq = self.ocr_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let lang = resolve_language(self.bridge.settings.get_untracked().language);
         let s = strings(lang);
         self.active_tool.set(AnnotationTool::Select);
@@ -1306,6 +1321,11 @@ impl OverlayController {
 
         self.spawn_in_window(async move {
             let result = blocking(move || services.ocr.recognize_rgba(&img.rgba, img.size)).await;
+            if ctrl.ocr_seq.load(Ordering::Acquire) != my_seq
+                || !matches!(ocr_sig.get_untracked(), OcrUiState::Loading)
+            {
+                return;
+            }
             match result {
                 Ok(Ok(blocks)) => {
                     let normalized: Vec<NormalizedTextBlock> = blocks

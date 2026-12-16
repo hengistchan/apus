@@ -926,7 +926,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
                 false,
                 theme,
                 move || {
-                    c_exit.ocr.set(OcrUiState::Idle);
+                    c_exit.cancel_ocr();
                 },
             ));
 

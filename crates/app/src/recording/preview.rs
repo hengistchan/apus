@@ -996,8 +996,10 @@ impl PreviewController {
         if let Some(saved) = self.saved_output_path.get_untracked() {
             return saved;
         }
+        let current_trim = self.trim.get_untracked();
         if self.format.get_untracked() == RecordingFormat::Gif
-            && let PrebakedGifState::Ready { path, .. } = self.prebaked_gif.get_untracked()
+            && let PrebakedGifState::Ready { path, range, .. } = self.prebaked_gif.get_untracked()
+            && range == current_trim
         {
             return path;
         }
@@ -1086,7 +1088,8 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
         let path_bg = rec.temp_path.clone();
         let alive_bg = Arc::clone(&alive);
         let queue_bg = Arc::clone(&incoming_frames);
-        spawn(async move {
+        let ctrl_decode = ctrl.clone();
+        ctrl.spawn_in_window(async move {
             let res = blocking(move || {
                 let mut cursor_ms = 0u64;
                 let mut decoded_bytes: usize = 0;
@@ -1133,14 +1136,20 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
                 && media_ms > 200
             {
                 let old_total = total_ms.get_untracked();
+                let prev_trim = trim.get_untracked();
                 total_ms.set(media_ms);
-                if !trim.get_untracked().is_trimmed(old_total) {
+                if !prev_trim.is_trimmed(old_total) {
                     trim.set(TrimRange::full(media_ms));
                 } else {
                     trim.update(|t| {
                         t.end_ms = t.end_ms.min(media_ms);
                         t.start_ms = t.start_ms.min(t.end_ms);
                     });
+                }
+                if trim.get_untracked() != prev_trim
+                    && ctrl_decode.format.get_untracked() == RecordingFormat::Gif
+                {
+                    ctrl_decode.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
                 }
             }
         });

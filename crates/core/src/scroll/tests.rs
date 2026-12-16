@@ -383,3 +383,67 @@ fn slow_sub_threshold_scroll_accumulates_without_mismatch() {
         }
     );
 }
+
+#[test]
+fn huge_downward_jump_with_locked_sticky_footer_preserves_row_invariant() {
+    let width = 320u32;
+    let frame_h = 300u32;
+    let footer_h = 60u32;
+    let doc = synthetic_document_page(width, 1200);
+
+    // Build a frame with a textured sticky footer pinned to the bottom `footer_h` rows.
+    let make_frame_with_footer = |scroll_y: u32| -> RgbaImageData {
+        let mut frame = slice_frame(&doc, width, scroll_y, frame_h);
+        let row_bytes = width as usize * 4;
+        for y in (frame_h - footer_h)..frame_h {
+            for x in 0..width {
+                let idx = y as usize * row_bytes + x as usize * 4;
+                frame.rgba[idx] = ((x * 7 + y * 3) % 251) as u8;
+                frame.rgba[idx + 1] = ((x * 5 + y * 11) % 241) as u8;
+                frame.rgba[idx + 2] = 180;
+                frame.rgba[idx + 3] = 255;
+            }
+        }
+        frame
+    };
+
+    let mut stitcher = ScrollStitcher::new(&make_frame_with_footer(0));
+
+    // Step 1: normal downward scroll locks the 60px sticky footer.
+    let step1 = stitcher.append_frame(&make_frame_with_footer(80));
+    assert_eq!(
+        step1,
+        ScrollAppendOutcome::Stitched {
+            added_rows: 80,
+            total_height: 380,
+        }
+    );
+
+    // Step 2: huge jump (250px) where `add_rows (250) + locked_footer (60) > frame_height (300)`
+    // but `add_rows` is still within `max_dy` (255px). Use clean doc rows so footer is gone
+    // or shifted out, forcing the huge-jump branch while `trailing_footer_rows > 0`.
+    let jump_frame = slice_frame(&doc, width, 80 + 250, frame_h);
+    let step2 = stitcher.append_frame(&jump_frame);
+    if let ScrollAppendOutcome::Stitched { total_height, .. } = step2 {
+        let img = stitcher.to_image();
+        assert_eq!(img.size.height, total_height);
+        assert_eq!(
+            img.rgba.len(),
+            img.size.width as usize * img.size.height as usize * 4
+        );
+    } else {
+        // Even if alignment rejects an extreme jump on synthetic texture, exercise
+        // `commit_downward` directly with `add_rows + locked_footer > frame_height`.
+        let out = stitcher.commit_downward(&jump_frame.rgba, 250, 330, 0);
+        assert_eq!(
+            out,
+            ScrollAppendOutcome::Stitched {
+                added_rows: 250,
+                total_height: 630,
+            }
+        );
+        let img = stitcher.to_image();
+        assert_eq!(img.size.height, 630);
+        assert_eq!(img.rgba.len(), width as usize * 630 * 4);
+    }
+}

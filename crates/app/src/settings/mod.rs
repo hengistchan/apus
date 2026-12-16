@@ -98,6 +98,7 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
     let bridge_cleanup = bridge.clone();
     cleanup(move || {
         state_cleanup.cancel_recording_hotkey();
+        state_cleanup.cancel_update_install();
         bridge_cleanup.set_preferences_window(None);
     });
 
