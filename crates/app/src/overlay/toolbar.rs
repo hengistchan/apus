@@ -72,21 +72,25 @@ const fn tool_test_id(tool: AnnotationTool) -> &'static str {
     }
 }
 
-/// Localized label for the OCR "Select All" button.
+/// Localized label for the OCR "Select All" / "Deselect All" toggle button.
 #[must_use]
-const fn ocr_select_all_label(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "All",
-        ResolvedLanguage::ZhCn => "全选",
+const fn ocr_select_toggle_label(lang: ResolvedLanguage, all_selected: bool) -> &'static str {
+    match (lang, all_selected) {
+        (ResolvedLanguage::En, false) => "All",
+        (ResolvedLanguage::En, true) => "Deselect",
+        (ResolvedLanguage::ZhCn, false) => "全选",
+        (ResolvedLanguage::ZhCn, true) => "取消全选",
     }
 }
 
-/// Localized tooltip for the OCR "Select All" button.
+/// Localized tooltip for the OCR "Select All" / "Deselect All" toggle button.
 #[must_use]
-const fn ocr_select_all_tip(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Select All (Cmd+A)",
-        ResolvedLanguage::ZhCn => "全选 (Cmd+A)",
+const fn ocr_select_toggle_tip(lang: ResolvedLanguage, all_selected: bool) -> &'static str {
+    match (lang, all_selected) {
+        (ResolvedLanguage::En, false) => "Select All (Cmd+A)",
+        (ResolvedLanguage::En, true) => "Deselect All",
+        (ResolvedLanguage::ZhCn, false) => "全选 (Cmd+A)",
+        (ResolvedLanguage::ZhCn, true) => "取消全选",
     }
 }
 
@@ -682,8 +686,13 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             } else {
                 format!("{}", layer.len())
             };
-            estimate_ocr_subbar_width(&count_label, ocr_select_all_label(lang), s.tb_copy_text)
-                .min(max_w)
+            let all_selected = !layer.is_empty() && layer.selected_count() == layer.len();
+            estimate_ocr_subbar_width(
+                &count_label,
+                ocr_select_toggle_label(lang, all_selected),
+                s.tb_copy_text,
+            )
+            .min(max_w)
         } else {
             match subbar_tool {
                 AnnotationTool::Mosaic => estimate_mosaic_subbar_width(
@@ -891,17 +900,22 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
                         .text_color(rgba(theme.ink_muted)),
                 ),
             );
+            let all_selected = !layer.is_empty() && layer.selected_count() == layer.len();
             let c_all = ctrl.clone();
             ocr_bar = ocr_bar.child(tool_button(
-                ocr_select_all_label(lang),
-                ocr_select_all_tip(lang),
-                false,
+                ocr_select_toggle_label(lang, all_selected),
+                ocr_select_toggle_tip(lang, all_selected),
+                all_selected,
                 false,
                 theme,
                 move || {
                     c_all.ocr.update(|st| {
                         if let OcrUiState::Ready(l) = st {
-                            l.select_all();
+                            if !l.is_empty() && l.selected_count() == l.len() {
+                                l.clear_selection();
+                            } else {
+                                l.select_all();
+                            }
                         }
                     });
                 },

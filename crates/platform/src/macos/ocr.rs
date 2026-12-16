@@ -3,16 +3,16 @@
 //! Designed to run off the main thread so UI rendering remains 120fps while
 //! Vision performs neural text recognition on Retina image buffers.
 
-use std::ffi::c_void;
+use std::time::Instant;
 
 use captr_core::coords::PhysicalSize;
 use captr_core::ocr::vision_normalized_to_top_left;
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSString};
@@ -29,6 +29,18 @@ use crate::traits::{OcrBlock, OcrEngine};
 pub struct MacVisionOcrEngine;
 
 impl OcrEngine for MacVisionOcrEngine {
+    fn prewarm(&self) {
+        let started = Instant::now();
+        let (rgba, size) = render_prewarm_glyph_rgba();
+        match self.recognize_rgba(&rgba, size) {
+            Ok(_) => tracing::debug!(
+                elapsed_ms = started.elapsed().as_millis(),
+                "prewarmed Apple Vision OCR model"
+            ),
+            Err(err) => tracing::debug!(error = %err, "Apple Vision OCR prewarm skipped"),
+        }
+    }
+
     fn recognize_rgba(
         &self,
         rgba: &[u8],
@@ -38,6 +50,7 @@ impl OcrEngine for MacVisionOcrEngine {
             return Ok(Vec::new());
         }
 
+        let started = Instant::now();
         let cg_image = rgba_to_cg_image(rgba, size)?;
 
         autoreleasepool(|_| {
@@ -101,6 +114,13 @@ impl OcrEngine for MacVisionOcrEngine {
                 });
             }
 
+            tracing::debug!(
+                width = size.width,
+                height = size.height,
+                blocks = blocks.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Apple Vision OCR completed"
+            );
             Ok(blocks)
         })
     }
@@ -122,31 +142,69 @@ fn rgba_to_cg_image(rgba: &[u8], size: PhysicalSize) -> Result<CFRetained<CGImag
         )));
     }
 
-    let mut owned = rgba[..expected_len].to_vec();
+    let cf_len = isize::try_from(expected_len)
+        .map_err(|_| PlatformError::Backend("OCR image byte length exceeds CFIndex".to_string()))?;
+    // SAFETY: `rgba[..expected_len]` is valid for `cf_len` bytes while `CFData::new`
+    // copies the bytes into an immutable `CFData` buffer (single copy, no bitmap context).
+    let cf_data = unsafe { CFData::new(None, rgba.as_ptr(), cf_len) }
+        .ok_or_else(|| PlatformError::Backend("failed to create CFData for OCR".to_string()))?;
+    let provider = CGDataProvider::with_cf_data(Some(&cf_data))
+        .ok_or_else(|| PlatformError::Backend("failed to create CGDataProvider".to_string()))?;
     let color_space = CGColorSpace::new_device_rgb()
         .ok_or_else(|| PlatformError::Backend("failed to create RGB CGColorSpace".to_string()))?;
-    let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    let bitmap_info = CGBitmapInfo(CGImageAlphaInfo::Last.0 | CGImageByteOrderInfo::Order32Big.0);
 
-    // SAFETY: `owned` has exact capacity `bytes_per_row * height` and stays
-    // alive until after `CGBitmapContextCreateImage` copies out the immutable `CGImage`.
-    let ctx = unsafe {
-        CGBitmapContextCreate(
-            owned.as_mut_ptr().cast::<c_void>(),
+    // SAFETY: `provider` holds `expected_len >= bytes_per_row * height` bytes of
+    // 8-bpc straight RGBA (`Order32Big | Last`) and `decode` is null.
+    unsafe {
+        CGImage::new(
             width,
             height,
             8,
+            32,
             bytes_per_row,
             Some(&color_space),
             bitmap_info,
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
         )
     }
-    .ok_or_else(|| PlatformError::Backend("CGBitmapContextCreate returned null".to_string()))?;
+    .ok_or_else(|| PlatformError::Backend("CGImageCreate failed for OCR".to_string()))
+}
 
-    let image = CGBitmapContextCreateImage(Some(&ctx))
-        .ok_or_else(|| PlatformError::Backend("CGBitmapContextCreateImage failed".to_string()))?;
-    drop(ctx);
-    drop(owned);
-    Ok(image)
+/// Renders a tiny 64×32 high-contrast `"A"` glyph so Vision prewarming actually
+/// loads the text recognition neural model and language lexicons (blank images
+/// short-circuit after text detection).
+fn render_prewarm_glyph_rgba() -> (Vec<u8>, PhysicalSize) {
+    const GLYPH_A: [&str; 7] = [
+        ".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",
+    ];
+    let width = 64u32;
+    let height = 32u32;
+    let mut rgba = vec![255u8; (width * height * 4) as usize];
+    let scale = 3u32;
+    let start_x = 24u32;
+    let start_y = 5u32;
+    for (row, line) in GLYPH_A.iter().enumerate() {
+        for (col, ch) in line.bytes().enumerate() {
+            if ch == b'#' {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let x = start_x + (col as u32) * scale + dx;
+                        let y = start_y + (row as u32) * scale + dy;
+                        let idx = ((y * width + x) * 4) as usize;
+                        rgba[idx] = 15;
+                        rgba[idx + 1] = 15;
+                        rgba[idx + 2] = 15;
+                        rgba[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    (rgba, PhysicalSize::new(width, height))
 }
 
 #[cfg(test)]
@@ -173,6 +231,7 @@ mod tests {
     #[test]
     fn vision_ocr_recognizes_real_rendered_text() {
         let engine = MacVisionOcrEngine;
+        engine.prewarm();
         let (rgba, size) = render_test_banner_rgba();
         let blocks = engine
             .recognize_rgba(&rgba, size)

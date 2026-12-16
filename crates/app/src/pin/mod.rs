@@ -73,6 +73,9 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
                 let min_h = MIN_PIN_DIMENSION.min(entry.state.base_size().height) as f32;
 
                 let mut attrs = crate::window_presets::floating_panel(true);
+                // Omit `NonactivatingPanel` so macOS delivers trackpad `Magnify`
+                // (two-finger pinch) events to the Smart Pin window.
+                attrs.activate = Some(true);
                 attrs.aspect_ratio = Some(aspect);
                 attrs.min_size = Some(Some(size(px(min_w), px(min_h))));
 
@@ -121,6 +124,7 @@ pub(crate) struct PinController {
     pub(crate) toast: Signal<Option<String>>,
     pub(crate) toast_seq: Signal<u64>,
     pub(crate) zoom_in_flight_until: Signal<Option<Instant>>,
+    pub(crate) last_zoom_bounds: Signal<Option<LogicalRect>>,
 }
 
 impl PinController {
@@ -143,6 +147,7 @@ impl PinController {
             toast: signal(None),
             toast_seq: signal(0),
             zoom_in_flight_until: signal(None),
+            last_zoom_bounds: signal(None),
         }
     }
 
@@ -209,23 +214,38 @@ impl PinController {
         let new_size = zoom_fn(&mut next);
         self.pin_state.set(next);
         self.live_size.set(new_size);
+        let zoom_in_flight = self
+            .zoom_in_flight_until
+            .get_untracked()
+            .is_some_and(|until| Instant::now() < until);
         self.zoom_in_flight_until
             .set(Some(Instant::now() + ZOOM_SYNC_GRACE));
 
         self.reproject_ocr(new_size);
 
-        if let Some(win_state) = self.window_ref.state() {
-            let b = win_state.bounds;
-            let prev = LogicalRect::new(
-                f64::from(b.origin.x.0),
-                f64::from(b.origin.y.0),
-                f64::from(b.size.width.0),
-                f64::from(b.size.height.0),
-            );
+        let base_bounds = if zoom_in_flight {
+            self.last_zoom_bounds.get_untracked()
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.window_ref.state().map(|win_state| {
+                let b = win_state.bounds;
+                LogicalRect::new(
+                    f64::from(b.origin.x.0),
+                    f64::from(b.origin.y.0),
+                    f64::from(b.size.width.0),
+                    f64::from(b.size.height.0),
+                )
+            })
+        });
+
+        if let Some(prev) = base_bounds {
             let target = match anchor {
                 Some(pt) => next.anchored_bounds_from(prev, pt),
                 None => next.centered_bounds_from(prev),
             };
+            self.last_zoom_bounds.set(Some(target));
             self.window_ref.set_bounds(WindowFrame {
                 x: Some(px(target.x as f32)),
                 y: Some(px(target.y as f32)),
@@ -234,6 +254,7 @@ impl PinController {
                 animated: Some(false),
             });
         } else {
+            self.last_zoom_bounds.set(None);
             self.window_ref.set_bounds(WindowFrame {
                 x: None,
                 y: None,
@@ -413,8 +434,15 @@ impl PinController {
         {
             let selected_text = layer.merged_selected_text();
             if !selected_text.is_empty() {
+                let selected_count = layer.selected_count();
+                let all_selected = !layer.is_empty() && selected_count == layer.len();
                 self.bridge.copy_text(selected_text);
-                self.show_toast(fmt_copied_text(self.lang(), layer.selected_count()));
+                if all_selected {
+                    let mut cleared = (*layer).clone();
+                    cleared.clear_selection();
+                    self.ocr_layer.set(Some(Arc::new(cleared)));
+                }
+                self.show_toast(fmt_copied_text(self.lang(), selected_count));
                 return;
             }
         }
@@ -735,15 +763,15 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
             if delta_y.abs() < 1e-4 {
                 return;
             }
-            if e.modifiers.cmd || e.modifiers.ctrl {
+            if e.modifiers.cmd || e.modifiers.ctrl || e.modifiers.alt {
+                // `Cmd/Ctrl/Alt + Scroll` adjusts opacity (`20%`–`100%`).
+                let opacity_delta = (-delta_y * 0.0025).clamp(-0.15, 0.15);
+                ctrl_wheel.adjust_opacity(opacity_delta);
+            } else {
+                // Plain two-finger scroll zooms around the cursor anchor.
                 let anchor =
                     LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0));
                 ctrl_wheel.apply_zoom(|pin| pin.zoom_by_scroll(-delta_y), Some(anchor));
-            } else {
-                // Mouse wheel adjusts opacity (20%–100%); scrolling up increases
-                // opacity, scrolling down makes the pin more translucent.
-                let opacity_delta = (-delta_y * 0.0025).clamp(-0.15, 0.15);
-                ctrl_wheel.adjust_opacity(opacity_delta);
             }
         })
         .on_pinch(move |e: &PinchEvent| {

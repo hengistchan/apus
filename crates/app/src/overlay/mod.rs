@@ -11,6 +11,7 @@
 //! - All capture actions (Copy, Save, Pin, Scroll, Record, Cancel) dispatch back
 //!   through [`AppBridge`].
 
+pub mod blur_preview;
 pub mod canvas;
 pub mod icons;
 pub mod state;
@@ -21,11 +22,12 @@ pub mod toolbar;
 use captr_core::coords::LogicalPoint;
 use nsh_core::desktop::{WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
-use nsh_core::element::desktop::window as desktop_window;
+use nsh_core::element::desktop::{current_window, window as desktop_window};
+use nsh_core::keymap::When;
 use nsh_core::prelude::{
-    AnyElement, Interactive, IntoElement, KeyCapture, KeyEvent, MouseEvent, ParentElement,
-    PointerEvents, ResponderEvent, Styled, TouchClaim, canvas as nsh_canvas, each, image, on_key,
-    point, px, size, view,
+    AnyElement, Interactive, IntoElement, KeyCapture, KeyEvent, KeyOptions, KeyScope, MouseEvent,
+    ParentElement, PointerEvents, ResponderEvent, Styled, TouchClaim, canvas as nsh_canvas,
+    dynamic, each, image, on_key, on_key_with, point, px, size, view,
 };
 
 use self::canvas::paint_overlay;
@@ -69,7 +71,8 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
                     .iter()
                     .position(|f| f.display.is_primary)
                     .unwrap_or(0);
-                let attrs = crate::window_presets::interactive_overlay(idx == primary_idx);
+                let is_primary_overlay = idx == primary_idx;
+                let attrs = crate::window_presets::interactive_overlay(is_primary_overlay);
 
                 let ctrl = OverlayController::new(
                     bridge.clone(),
@@ -93,7 +96,9 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
                             bridge_close.close_overlay();
                         }
                     })
-                    .content(move || overlay_display_content(ctrl.clone()))
+                    .content(move || {
+                        overlay_display_content_inner(ctrl.clone(), is_primary_overlay)
+                    })
                     .into_element()
             },
         ))
@@ -106,12 +111,35 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
 /// Directly mountable in headless `nsh-testing` tests without requiring a live
 /// macOS window server.
 pub fn overlay_display_content(ctrl: OverlayController) -> AnyElement {
+    overlay_display_content_inner(ctrl, false)
+}
+
+fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -> AnyElement {
     let logical_w = ctrl.display.bounds.width as f32;
     let logical_h = ctrl.display.bounds.height as f32;
 
-    // Register window-scoped keymap shortcuts for reliable Esc / Cmd+C / Cmd+S / Cmd+Z.
+    let win_ref = current_window();
+    if focus_on_open {
+        // Explicitly take focus on open so macOS hands keyboard focus (including
+        // `Esc` before clicking) to the overlay even when triggered from the tray.
+        win_ref.focus();
+    }
+
+    // Register window/app-scoped keymap shortcuts for reliable Esc / Cmd+S / Cmd+Z.
     let c_esc = ctrl.clone();
-    on_key("Escape", move |_| c_esc.handle_escape());
+    on_key_with(
+        "escape",
+        KeyOptions {
+            scope: if focus_on_open {
+                KeyScope::App
+            } else {
+                KeyScope::Window
+            },
+            when: When::Always,
+            ..KeyOptions::default()
+        },
+        move |_| c_esc.handle_escape(),
+    );
     let c_undo = ctrl.clone();
     on_key("mod+z", move |_| c_undo.undo());
     let c_redo = ctrl.clone();
@@ -151,6 +179,8 @@ pub fn overlay_display_content(ctrl: OverlayController) -> AnyElement {
     let ctrl_drag = ctrl.clone();
     let ctrl_release = ctrl.clone();
     let ctrl_key = ctrl.clone();
+    let blur_preview_sig = ctrl.blur_preview;
+    let win_ref_down = win_ref;
 
     let interactive_canvas = view()
         .absolute()
@@ -170,6 +200,9 @@ pub fn overlay_display_content(ctrl: OverlayController) -> AnyElement {
             ctrl_leave.on_mouse_leave();
         })
         .on_responder_grant(move |e: &ResponderEvent| {
+            if !win_ref_down.state().is_some_and(|s| s.focused) {
+                win_ref_down.focus();
+            }
             ctrl_grant.on_pointer_down(LogicalPoint::new(
                 f64::from(e.location.x.0),
                 f64::from(e.location.y.0),
@@ -212,6 +245,21 @@ pub fn overlay_display_content(ctrl: OverlayController) -> AnyElement {
                 .h(px(logical_h))
                 .pointer_events(PointerEvents::None),
         )
+        // 1.5. GPU/CPU-composited Gaussian Blur & Mosaic live preview layer
+        .child(dynamic(move || {
+            if let Some(preview) = blur_preview_sig.get() {
+                image(preview.image)
+                    .absolute()
+                    .left(px(preview.rect.x as f32))
+                    .top(px(preview.rect.y as f32))
+                    .w(px(preview.rect.width as f32))
+                    .h(px(preview.rect.height as f32))
+                    .pointer_events(PointerEvents::None)
+                    .into_element()
+            } else {
+                view().into_element()
+            }
+        }))
         // 2. Interactive 120fps Painter canvas (dim, Smart Snap, selection, annotations, OCR, loupe)
         .child(interactive_canvas)
         // 3. Inline native text editor for Text annotations

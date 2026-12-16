@@ -6,8 +6,6 @@
 //! - In-selection OCR text-box highlights & drag marquee
 //! - 11×11 magnified pixel loupe with crosshair & HEX/RGB/HSL readout
 
-use std::collections::HashSet;
-
 use captr_core::annotation::{
     AnnotationShape, AnnotationTool, ShapeFillMode, arrow_head_wings,
     compute_loupe_layout_with_insets, contrasting_ink,
@@ -16,9 +14,7 @@ use captr_core::capture::CapturePhase;
 use captr_core::coords::{
     LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalSize, SafeAreaInsets,
 };
-use captr_core::image::{
-    PixelFormat, RgbaColor, extract_loupe_grid_with_format, sample_pixel_with_format,
-};
+use captr_core::image::{PixelFormat, RgbaColor, extract_loupe_grid_with_format};
 use captr_core::ocr::OcrLayerState;
 use nsh_core::canvas::{CanvasTextAlign, CanvasTextBaseline, FillRule, LineCap, LineJoin};
 use nsh_core::prelude::{Bounds, Hsla, Painter, Radians, point, px, rgba, size};
@@ -95,24 +91,13 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
             if editing_text_idx == Some(idx) {
                 continue;
             }
-            p = paint_annotation(
-                p,
-                shape.as_ref(),
-                &ctrl.rgba_backdrop,
-                ctrl.pixel_size,
-                ctrl.display.scale_factor,
-            );
+            p = paint_annotation(p, shape.as_ref());
         }
 
         // In-progress draft annotation.
         if let Some(ref draft_shape) = draft {
-            p = paint_annotation(
-                p,
-                draft_shape,
-                &ctrl.rgba_backdrop,
-                ctrl.pixel_size,
-                ctrl.display.scale_factor,
-            );
+            p = paint_annotation(p, draft_shape);
+            p = paint_redaction_draft_outline(p, draft_shape);
         }
 
         // Selected annotation bounding box & endpoint handles.
@@ -367,13 +352,7 @@ fn paint_spotlights(
     p.restore()
 }
 
-fn paint_annotation(
-    mut p: Painter,
-    shape: &AnnotationShape,
-    rgba_backdrop: &[u8],
-    pixel_size: PhysicalSize,
-    scale_factor: f64,
-) -> Painter {
+fn paint_annotation(mut p: Painter, shape: &AnnotationShape) -> Painter {
     match shape {
         AnnotationShape::Rectangle {
             rect,
@@ -537,53 +516,56 @@ fn paint_annotation(
             }
             p.restore()
         }
-        AnnotationShape::Mosaic { rect, block_size } => {
-            let norm = normalize_signed_rect(*rect);
-            paint_mosaic_rect(
-                p,
-                norm,
-                *block_size,
-                rgba_backdrop,
-                pixel_size,
-                scale_factor,
-            )
-        }
-        AnnotationShape::MosaicBrush {
-            points,
-            block_size,
-            radius,
-        } => paint_mosaic_brush(
-            p,
-            points,
-            *block_size,
-            *radius,
-            rgba_backdrop,
-            pixel_size,
-            scale_factor,
-        ),
-        AnnotationShape::BlurRect { rect, blur_radius } => {
-            let norm = normalize_signed_rect(*rect);
-            // Smooth multi-sample cell approximation for 120fps preview; full Gaussian
-            // blur runs on export via `composite_annotations`.
-            let cell = (*blur_radius).clamp(4, 14);
-            paint_blur_rect_preview(p, norm, cell, rgba_backdrop, pixel_size, scale_factor)
-        }
-        AnnotationShape::BlurBrush { points, radius } => {
-            let cell = (*radius * 0.45).round().clamp(5.0, 12.0) as u32;
-            paint_mosaic_brush(
-                p,
-                points,
-                cell,
-                *radius,
-                rgba_backdrop,
-                pixel_size,
-                scale_factor,
-            )
-        }
-        AnnotationShape::Spotlight { .. } => {
-            // Rendered collectively in `paint_spotlights`.
+        AnnotationShape::Mosaic { .. }
+        | AnnotationShape::MosaicBrush { .. }
+        | AnnotationShape::BlurRect { .. }
+        | AnnotationShape::BlurBrush { .. }
+        | AnnotationShape::Spotlight { .. } => {
+            // Pixelate and Gaussian blur are rendered via `blur_preview` (Core Image
+            // GPU / `captr-core` compositor) so live previews match export pixel-for-pixel;
+            // Spotlights are rendered collectively in `paint_spotlights`.
             p
         }
+    }
+}
+
+/// Paints a crisp 1px guide outline while actively dragging a Mosaic / Blur
+/// rectangle or freehand brush so boundaries stay clear alongside `blur_preview`.
+fn paint_redaction_draft_outline(p: Painter, shape: &AnnotationShape) -> Painter {
+    match shape {
+        AnnotationShape::Mosaic { rect, .. } | AnnotationShape::BlurRect { rect, .. } => {
+            let norm = normalize_signed_rect(*rect);
+            if norm.width < 1.0 || norm.height < 1.0 {
+                return p;
+            }
+            p.save()
+                .begin_path()
+                .rect(to_bounds(norm))
+                .stroke_color(rgba(0xFFFFFFCC))
+                .line_width(px(1.0))
+                .stroke()
+                .restore()
+        }
+        AnnotationShape::MosaicBrush { points, radius, .. }
+        | AnnotationShape::BlurBrush { points, radius } => {
+            let Some(last) = points.last() else {
+                return p;
+            };
+            p.save()
+                .begin_path()
+                .arc(
+                    px(last.x as f32),
+                    px(last.y as f32),
+                    px(*radius as f32),
+                    Radians(0.0),
+                    Radians(std::f32::consts::TAU),
+                )
+                .stroke_color(rgba(0xFFFFFFB3))
+                .line_width(px(1.25))
+                .stroke()
+                .restore()
+        }
+        _ => p,
     }
 }
 
@@ -646,181 +628,6 @@ fn paint_polyline(p: Painter, points: &[LogicalPoint], color: Hsla, stroke_width
         p = p.line_to(px(pt.x as f32), px(pt.y as f32));
     }
     p.stroke().restore()
-}
-
-fn paint_mosaic_rect(
-    mut p: Painter,
-    rect: LogicalRect,
-    block_size: u32,
-    rgba_backdrop: &[u8],
-    pixel_size: PhysicalSize,
-    scale_factor: f64,
-) -> Painter {
-    let step = f64::from(block_size.max(4));
-    if rect.width < 1.0 || rect.height < 1.0 {
-        return p;
-    }
-    p = p.save().begin_path().rect(to_bounds(rect)).clip();
-    let start_x = (rect.x / step).floor() as i32;
-    let end_x = (rect.max_x() / step).ceil() as i32;
-    let start_y = (rect.y / step).floor() as i32;
-    let end_y = (rect.max_y() / step).ceil() as i32;
-
-    for gy in start_y..end_y {
-        let cy = (f64::from(gy) + 0.5) * step;
-        let py = (cy * scale_factor).round() as i32;
-        for gx in start_x..end_x {
-            let cx = (f64::from(gx) + 0.5) * step;
-            let px_coord = (cx * scale_factor).round() as i32;
-            if let Some(color) = sample_pixel_with_format(
-                rgba_backdrop,
-                pixel_size,
-                PixelFormat::Rgba8,
-                PhysicalPoint::new(px_coord, py),
-            ) {
-                p = p.fill_color(to_hsla(color)).fill_rect(
-                    px((f64::from(gx) * step) as f32),
-                    px((f64::from(gy) * step) as f32),
-                    px(step as f32 + 0.5),
-                    px(step as f32 + 0.5),
-                );
-            }
-        }
-    }
-    p.restore()
-}
-
-fn paint_blur_rect_preview(
-    mut p: Painter,
-    rect: LogicalRect,
-    cell_size: u32,
-    rgba_backdrop: &[u8],
-    pixel_size: PhysicalSize,
-    scale_factor: f64,
-) -> Painter {
-    let step = f64::from(cell_size.max(4));
-    if rect.width < 1.0 || rect.height < 1.0 {
-        return p;
-    }
-    p = p.save().begin_path().rect(to_bounds(rect)).clip();
-    let start_x = (rect.x / step).floor() as i32;
-    let end_x = (rect.max_x() / step).ceil() as i32;
-    let start_y = (rect.y / step).floor() as i32;
-    let end_y = (rect.max_y() / step).ceil() as i32;
-
-    for gy in start_y..end_y {
-        let cy = (f64::from(gy) + 0.5) * step;
-        for gx in start_x..end_x {
-            let cx = (f64::from(gx) + 0.5) * step;
-            let avg = sample_5pt_average(
-                rgba_backdrop,
-                pixel_size,
-                cx * scale_factor,
-                cy * scale_factor,
-                step * scale_factor * 0.75,
-            );
-            p = p.fill_color(to_hsla(avg)).fill_rect(
-                px((f64::from(gx) * step) as f32),
-                px((f64::from(gy) * step) as f32),
-                px(step as f32 + 0.5),
-                px(step as f32 + 0.5),
-            );
-        }
-    }
-    p.restore()
-}
-
-fn sample_5pt_average(
-    rgba_backdrop: &[u8],
-    pixel_size: PhysicalSize,
-    cx: f64,
-    cy: f64,
-    spread: f64,
-) -> RgbaColor {
-    let offsets = [
-        (0.0, 0.0),
-        (-spread, 0.0),
-        (spread, 0.0),
-        (0.0, -spread),
-        (0.0, spread),
-    ];
-    let (mut r, mut g, mut b, mut count) = (0_u32, 0_u32, 0_u32, 0_u32);
-    for (ox, oy) in offsets {
-        let pt = PhysicalPoint::new((cx + ox).round() as i32, (cy + oy).round() as i32);
-        if let Some(c) = sample_pixel_with_format(rgba_backdrop, pixel_size, PixelFormat::Rgba8, pt)
-        {
-            r += u32::from(c.r);
-            g += u32::from(c.g);
-            b += u32::from(c.b);
-            count += 1;
-        }
-    }
-    if let (Some(r_avg), Some(g_avg), Some(b_avg)) = (
-        r.checked_div(count),
-        g.checked_div(count),
-        b.checked_div(count),
-    ) {
-        RgbaColor::new(r_avg as u8, g_avg as u8, b_avg as u8, 255)
-    } else {
-        RgbaColor::new(128, 128, 128, 255)
-    }
-}
-
-fn paint_mosaic_brush(
-    mut p: Painter,
-    points: &[LogicalPoint],
-    block_size: u32,
-    radius: f64,
-    rgba_backdrop: &[u8],
-    pixel_size: PhysicalSize,
-    scale_factor: f64,
-) -> Painter {
-    if points.is_empty() {
-        return p;
-    }
-    let step = f64::from(block_size.max(4));
-    let mut cells: HashSet<(i32, i32)> = HashSet::new();
-    let rad_cells = (radius / step).ceil() as i32;
-
-    for pt in points {
-        let gcx = (pt.x / step).floor() as i32;
-        let gcy = (pt.y / step).floor() as i32;
-        for dy in -rad_cells..=rad_cells {
-            for dx in -rad_cells..=rad_cells {
-                let gx = gcx + dx;
-                let gy = gcy + dy;
-                let cell_cx = (f64::from(gx) + 0.5) * step;
-                let cell_cy = (f64::from(gy) + 0.5) * step;
-                let d2 = (cell_cx - pt.x).powi(2) + (cell_cy - pt.y).powi(2);
-                if d2 <= radius * radius {
-                    cells.insert((gx, gy));
-                }
-            }
-        }
-    }
-
-    p = p.save();
-    for (gx, gy) in cells {
-        let cx = (f64::from(gx) + 0.5) * step;
-        let cy = (f64::from(gy) + 0.5) * step;
-        if let Some(color) = sample_pixel_with_format(
-            rgba_backdrop,
-            pixel_size,
-            PixelFormat::Rgba8,
-            PhysicalPoint::new(
-                (cx * scale_factor).round() as i32,
-                (cy * scale_factor).round() as i32,
-            ),
-        ) {
-            p = p.fill_color(to_hsla(color)).fill_rect(
-                px((f64::from(gx) * step) as f32),
-                px((f64::from(gy) * step) as f32),
-                px(step as f32 + 0.5),
-                px(step as f32 + 0.5),
-            );
-        }
-    }
-    p.restore()
 }
 
 fn paint_selected_annotation_chrome(mut p: Painter, shape: &AnnotationShape) -> Painter {

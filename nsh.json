@@ -13,6 +13,9 @@
   "capabilities": {
     "application": true,
     "clipboard": true,
+    "picker": true,
+    "notifications": true,
+    "openUrl": true,
     "windows": {
       "overlay": true,
       "kinds": ["normal", "dialog", "panel", "popup", "overlay"]

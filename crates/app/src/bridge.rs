@@ -532,14 +532,19 @@ impl AppBridge {
         self.sync_global_shortcuts();
         self.sync_tray();
 
-        // Prewarm ScreenCaptureKit display metadata off the main thread when
-        // Screen Recording is already granted so the first capture hits cache.
-        if let Some(services) = self.services.clone()
-            && services.permissions.screen_recording_status() == PermissionStatus::Granted
-        {
-            let capturer = Arc::clone(&services.capturer);
+        // Prewarm ScreenCaptureKit display metadata (when permitted) and Apple
+        // Vision OCR off the main thread so the first capture and first OCR
+        // request avoid cold-start latency.
+        if let Some(services) = self.services.clone() {
+            if services.permissions.screen_recording_status() == PermissionStatus::Granted {
+                let capturer = Arc::clone(&services.capturer);
+                std::thread::spawn(move || {
+                    capturer.prewarm();
+                });
+            }
+            let ocr = Arc::clone(&services.ocr);
             std::thread::spawn(move || {
-                capturer.prewarm();
+                ocr.prewarm();
             });
         }
     }

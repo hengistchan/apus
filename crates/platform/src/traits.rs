@@ -199,6 +199,10 @@ pub trait OcrEngine: Send + Sync {
         rgba: &[u8],
         size: PhysicalSize,
     ) -> Result<Vec<OcrBlock>, PlatformError>;
+
+    /// Optionally prewarms neural OCR models/lexicons in the background at
+    /// app startup so the first user OCR request avoids cold-start latency.
+    fn prewarm(&self) {}
 }
 
 /// Native OS text rasterizer for compositing [`AnnotationShape::Text`] into

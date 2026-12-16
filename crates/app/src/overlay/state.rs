@@ -3,13 +3,13 @@
 //! capture overlay.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use captr_core::annotation::{
     AnnotationHandle, AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool,
-    MosaicDrawMode, MosaicStyle, ShapeFillMode, composite_annotations, simplify_polyline,
+    MosaicDrawMode, MosaicStyle, ShapeFillMode, simplify_polyline,
 };
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize, SafeAreaInsets};
@@ -26,6 +26,7 @@ use nsh_core::prelude::{
     Cursor, KeyEvent, Owner, Signal, SignalEquals, blocking, signal, signal_with, spawn, timer,
 };
 
+use super::blur_preview::{BlurPreviewState, BlurPreviewTexture, composite_annotations_hybrid};
 use crate::bridge::{AppBridge, OverlayMode};
 use crate::i18n::{resolve_language, strings};
 
@@ -205,6 +206,15 @@ pub enum OcrUiState {
     Ready(OcrLayerState),
 }
 
+/// Cached OCR result keyed by the exact selection rectangle and committed
+/// annotations so toggling OCR off and back on reprojects instantaneously.
+#[derive(Debug, Clone)]
+struct OcrCacheEntry {
+    sel_rect: LogicalRect,
+    shapes: Vec<AnnotationShape>,
+    layer: OcrLayerState,
+}
+
 /// Shared reactive controller for one display's capture overlay window.
 #[derive(Clone)]
 pub struct OverlayController {
@@ -245,8 +255,14 @@ pub struct OverlayController {
     pub text_edit: Signal<Option<ActiveTextEdit>>,
     /// In-selection OCR layer state.
     pub ocr: Signal<OcrUiState>,
+    /// Cached OCR layer keyed by selection + annotations.
+    cached_ocr: Signal<Option<OcrCacheEntry>>,
     /// Monotonic generation counter invalidating cancelled or superseded OCR runs.
     ocr_seq: Arc<AtomicU64>,
+    /// Live GPU/CPU-composited Mosaic & Gaussian Blur preview texture.
+    pub blur_preview: Signal<Option<BlurPreviewTexture>>,
+    /// Coalescing state for background blur preview updates.
+    pub(crate) blur_state: Arc<Mutex<BlurPreviewState>>,
     /// Recording configuration shown when `mode == OverlayMode::Record`.
     pub recording_options: Signal<RecordingOptions>,
     /// Floating status toast notification.
@@ -272,7 +288,10 @@ impl OverlayController {
         let pixel_size = frame.size;
         let rgba_backdrop = frame_to_rgba_arc(frame);
         let settings = bridge.settings.get_untracked();
-        let style = settings.annotation_style;
+        let mut style = settings.annotation_style;
+        // Default blur/mosaic mode to rectangular box selection (`Area`) rather
+        // than freehand brush (`Brush`) when opening a capture session.
+        style.mosaic_draw_mode = MosaicDrawMode::Area;
 
         Self {
             owner: Owner::current(),
@@ -293,7 +312,10 @@ impl OverlayController {
             editing_drag: signal(None),
             text_edit: signal(None),
             ocr: signal_with(OcrUiState::Idle, SignalEquals::Never),
+            cached_ocr: signal_with(None, SignalEquals::Never),
             ocr_seq: Arc::new(AtomicU64::new(0)),
+            blur_preview: signal(None),
+            blur_state: Arc::new(Mutex::new(BlurPreviewState::default())),
             recording_options: signal(RecordingOptions::default()),
             toast: signal(None),
             toast_seq: Arc::new(AtomicU64::new(1)),
@@ -303,7 +325,7 @@ impl OverlayController {
     }
 
     /// Spawns an overlay-scoped async task under the window-root [`Owner`].
-    fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+    pub(crate) fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
         self.owner.run(|| {
             drop(spawn(future));
         });
@@ -384,9 +406,17 @@ impl OverlayController {
         self.editing_drag.set(None);
     }
 
+    fn persist_annotation_style(&self) {
+        let style = self.style.get_untracked();
+        let _ = self
+            .bridge
+            .update_settings_without_shortcut_resync(|cfg| cfg.annotation_style = style);
+    }
+
     /// Updates the active annotation color (and updates the selected annotation if one is selected).
     pub fn set_color(&self, color: RgbaColor) {
         self.style.update(|s| s.color = color);
+        self.persist_annotation_style();
         if let Some(idx) = self.selected_annotation.get_untracked() {
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
@@ -418,6 +448,7 @@ impl OverlayController {
             s.mosaic_block_size = block;
             s.brush_radius = brush;
         });
+        self.persist_annotation_style();
         if let Some(idx) = self.selected_annotation.get_untracked() {
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
@@ -441,6 +472,7 @@ impl OverlayController {
     /// to any currently selected committed shape.
     pub fn set_fill_mode(&self, mode: ShapeFillMode) {
         self.style.update(|s| s.fill_mode = mode);
+        self.persist_annotation_style();
         if let Some(idx) = self.selected_annotation.get_untracked() {
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
@@ -542,16 +574,19 @@ impl OverlayController {
     /// Updates mosaic effect style (`Pixelate` vs `GaussianBlur`).
     pub fn set_mosaic_style(&self, mosaic_style: MosaicStyle) {
         self.style.update(|s| s.mosaic_style = mosaic_style);
+        self.persist_annotation_style();
     }
 
     /// Updates mosaic draw mode (`Area` vs `Brush`).
     pub fn set_mosaic_draw_mode(&self, draw_mode: MosaicDrawMode) {
         self.style.update(|s| s.mosaic_draw_mode = draw_mode);
+        self.persist_annotation_style();
     }
 
     /// Updates spotlight background dim opacity (`0.35`, `0.55`, `0.75`).
     pub fn set_spotlight_dim(&self, dim: f64) {
         self.style.update(|s| s.spotlight_dim = dim);
+        self.persist_annotation_style();
         self.annotations.update(|stack| {
             stack.set_all_spotlight_dim(dim);
         });
@@ -564,6 +599,7 @@ impl OverlayController {
         self.annotations.update(|stack| {
             stack.undo();
         });
+        self.refresh_blur_preview(true);
     }
 
     /// Redoes the last undone annotation action.
@@ -573,6 +609,7 @@ impl OverlayController {
         self.annotations.update(|stack| {
             stack.redo();
         });
+        self.refresh_blur_preview(true);
     }
 
     /// Deletes the currently selected committed annotation, if any.
@@ -585,6 +622,9 @@ impl OverlayController {
         self.annotations.update(|stack| {
             removed = stack.remove(idx).is_some();
         });
+        if removed {
+            self.refresh_blur_preview(true);
+        }
         removed
     }
 
@@ -677,12 +717,14 @@ impl OverlayController {
             });
             drag.last_point = pt;
             self.editing_drag.set(Some(drag));
+            self.refresh_blur_preview(false);
             return;
         }
 
         // 3. Drawing a new annotation draft.
         if self.draft_shape.get_untracked().is_some() {
             self.update_draft_shape(pt);
+            self.refresh_blur_preview(false);
             return;
         }
 
@@ -809,6 +851,7 @@ impl OverlayController {
         // 2. Finish dragging an existing annotation.
         if self.editing_drag.get_untracked().is_some() {
             self.editing_drag.set(None);
+            self.refresh_blur_preview(true);
             return;
         }
 
@@ -818,11 +861,13 @@ impl OverlayController {
             if let Some(finalized) = finalize_draft_shape(draft) {
                 self.annotations.update(|stack| stack.push(finalized));
             }
+            self.refresh_blur_preview(true);
             return;
         }
 
         // 4. Selection / Smart Snap release.
         self.session.update(|s| s.on_pointer_up(pt));
+        self.refresh_blur_preview(true);
     }
 
     /// Handles pointer leaving this display window.
@@ -1167,7 +1212,13 @@ impl OverlayController {
         let shapes = self.annotations.get_untracked().shared_items();
         if !shapes.is_empty() {
             let origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
-            composite_annotations(&mut cropped, origin, self.display.scale_factor, &shapes);
+            composite_annotations_hybrid(
+                &mut cropped,
+                PixelFormat::Rgba8,
+                origin,
+                self.display.scale_factor,
+                &shapes,
+            );
             if let Some(services) = &self.bridge.services {
                 let _ = services.text_rasterizer.composite_text_annotations(
                     &mut cropped,
@@ -1298,15 +1349,33 @@ impl OverlayController {
             self.cancel_ocr();
             return;
         }
-        let Some(sel) = self.session.get_untracked().selection() else {
+        let session = self.session.get_untracked();
+        let Some(sel) = session.selection() else {
             return;
         };
-        let Some(img) = self.build_exported_rgba() else {
+        let Some(phys_rect) = session.selection_physical_rect() else {
             return;
         };
         let Some(services) = self.bridge.services.clone() else {
             return;
         };
+
+        let sel_rect = sel.rect();
+        let shapes = self.annotations.get_untracked().shared_items();
+
+        // Reuse cached OCR results instantaneously when selection and annotations
+        // are unchanged since the last recognition.
+        if let Some(cached) = self.cached_ocr.get_untracked()
+            && cached.sel_rect == sel_rect
+            && cached.shapes.as_slice() == shapes.as_slice()
+        {
+            let mut layer = cached.layer;
+            layer.clear_selection();
+            self.active_tool.set(AnnotationTool::Select);
+            self.clear_toast();
+            self.ocr.set(OcrUiState::Ready(layer));
+            return;
+        }
 
         let my_seq = self.ocr_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let lang = resolve_language(self.bridge.settings.get_untracked().language);
@@ -1316,11 +1385,41 @@ impl OverlayController {
         self.show_toast(s.toast_recognizing, ToastKind::Info, 0);
 
         let ocr_sig = self.ocr;
+        let cache_sig = self.cached_ocr;
         let ctrl = self.clone();
-        let sel_rect = sel.rect();
+        let backdrop = Arc::clone(&self.rgba_backdrop);
+        let pixel_size = self.pixel_size;
+        let scale_factor = self.display.scale_factor;
+        let shapes_for_cache = shapes.to_vec();
 
         self.spawn_in_window(async move {
-            let result = blocking(move || services.ocr.recognize_rgba(&img.rgba, img.size)).await;
+            let started = Instant::now();
+            let result = blocking(move || {
+                let Some(mut cropped) =
+                    crop_to_rgba(&backdrop, pixel_size, PixelFormat::Rgba8, phys_rect)
+                else {
+                    return Ok(Vec::new());
+                };
+                if !shapes.is_empty() {
+                    let origin = LogicalPoint::new(sel_rect.x, sel_rect.y);
+                    composite_annotations_hybrid(
+                        &mut cropped,
+                        PixelFormat::Rgba8,
+                        origin,
+                        scale_factor,
+                        &shapes,
+                    );
+                    let _ = services.text_rasterizer.composite_text_annotations(
+                        &mut cropped,
+                        origin,
+                        scale_factor,
+                        &shapes,
+                    );
+                }
+                services.ocr.recognize_rgba(&cropped.rgba, cropped.size)
+            })
+            .await;
+
             if ctrl.ocr_seq.load(Ordering::Acquire) != my_seq
                 || !matches!(ocr_sig.get_untracked(), OcrUiState::Loading)
             {
@@ -1337,10 +1436,21 @@ impl OverlayController {
                         })
                         .collect();
                     let layer = OcrLayerState::from_blocks(&normalized, sel_rect);
+                    let elapsed_ms = started.elapsed().as_millis();
                     if layer.is_empty() {
                         ocr_sig.set(OcrUiState::Idle);
                         ctrl.show_toast(s.toast_no_text, ToastKind::Info, 1800);
                     } else {
+                        tracing::info!(
+                            blocks = layer.len(),
+                            elapsed_ms,
+                            "in-selection Vision OCR complete"
+                        );
+                        cache_sig.set(Some(OcrCacheEntry {
+                            sel_rect,
+                            shapes: shapes_for_cache,
+                            layer: layer.clone(),
+                        }));
                         ctrl.clear_toast();
                         ocr_sig.set(OcrUiState::Ready(layer));
                     }
@@ -1360,11 +1470,20 @@ impl OverlayController {
     }
 
     /// Copies the selected (or all) recognized OCR text to the clipboard.
+    ///
+    /// When all OCR boxes are selected before copying, clears the selection
+    /// afterwards so the user doesn't remain stuck in select-all state.
     pub fn copy_ocr_text(&self) {
         if let OcrUiState::Ready(layer) = self.ocr.get_untracked() {
             let text = layer.copy_text();
             if !text.is_empty() {
+                let all_selected = !layer.is_empty() && layer.selected_count() == layer.len();
                 self.bridge.copy_text(text);
+                if all_selected {
+                    let mut updated = layer;
+                    updated.clear_selection();
+                    self.ocr.set(OcrUiState::Ready(updated));
+                }
                 let lang = resolve_language(self.bridge.settings.get_untracked().language);
                 let s = strings(lang);
                 self.show_toast(s.tb_copy_text, ToastKind::Success, 1600);
@@ -1708,5 +1827,95 @@ mod tests {
                 fill_mode: ShapeFillMode::None,
             }
         );
+    }
+
+    #[test]
+    fn new_overlay_defaults_mosaic_draw_mode_to_area_and_copy_clears_select_all()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use captr_core::settings::AppSettings;
+        use captr_core::window::WindowSnapshot;
+        use nsh_core::prelude::{
+            Component, Interactive, IntoElement, NoEvent, ParentElement, Scope, Styled, px, text,
+            view,
+        };
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        struct OcrCopyHarness;
+
+        impl Component for OcrCopyHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let mut settings = AppSettings::default();
+                settings.annotation_style.mosaic_style = MosaicStyle::GaussianBlur;
+                settings.annotation_style.mosaic_draw_mode = MosaicDrawMode::Brush;
+
+                let display = DisplayInfo {
+                    id: 1,
+                    bounds: LogicalRect::new(0.0, 0.0, 400.0, 300.0),
+                    scale_factor: 1.0,
+                    is_primary: true,
+                };
+                let frame = CapturedFrame::from_bgra(
+                    display,
+                    PhysicalSize::new(400, 300),
+                    vec![255_u8; 400 * 300 * 4],
+                );
+
+                let bridge = AppBridge::headless(settings);
+                let ctrl = OverlayController::new(
+                    bridge,
+                    OverlayMode::Screenshot,
+                    &frame,
+                    Arc::new(WindowSnapshot::default()),
+                );
+
+                assert_eq!(
+                    ctrl.style.get_untracked().mosaic_draw_mode,
+                    MosaicDrawMode::Area
+                );
+                assert_eq!(
+                    ctrl.style.get_untracked().mosaic_style,
+                    MosaicStyle::GaussianBlur
+                );
+
+                let blocks = vec![
+                    NormalizedTextBlock {
+                        text: "Line 1".to_string(),
+                        normalized_bounds: LogicalRect::new(0.1, 0.1, 0.4, 0.2),
+                        confidence: 0.99,
+                    },
+                    NormalizedTextBlock {
+                        text: "Line 2".to_string(),
+                        normalized_bounds: LogicalRect::new(0.1, 0.4, 0.4, 0.2),
+                        confidence: 0.98,
+                    },
+                ];
+                let mut layer =
+                    OcrLayerState::from_blocks(&blocks, LogicalRect::new(0.0, 0.0, 200.0, 100.0));
+                layer.select_all();
+                assert_eq!(layer.selected_count(), 2);
+                ctrl.ocr.set(OcrUiState::Ready(layer));
+
+                ctrl.copy_ocr_text();
+                match ctrl.ocr.get_untracked() {
+                    OcrUiState::Ready(after) => assert_eq!(after.selected_count(), 0),
+                    other => panic!("expected OCR Ready state, got {other:?}"),
+                }
+                view()
+                    .test_id("ocr-copy-harness-ok")
+                    .w(px(64.0))
+                    .h(px(24.0))
+                    .child(text("ok"))
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            OcrCopyHarness,
+        >()))?;
+        app.wait_for("id:ocr-copy-harness-ok")?;
+        Ok(())
     }
 }

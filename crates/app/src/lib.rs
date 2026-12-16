@@ -26,6 +26,7 @@ pub mod settings;
 pub mod theme;
 pub mod window_presets;
 
+use nsh_core::access::Capabilities;
 use nsh_core::desktop::QuitMode;
 use nsh_core::element::desktop::set_quit_mode;
 use nsh_core::prelude::{
@@ -65,5 +66,62 @@ impl Component for CaptrApp {
 /// Builds the NSH [`Root`] for [`CaptrApp`] with Captr's app id and capabilities.
 #[must_use]
 pub fn captr_root() -> Root {
-    Root::new::<CaptrApp>(|| ()).app_id("com.captr.app")
+    let mut capabilities = Capabilities::all();
+    if let Some(windows) = capabilities.windows.as_mut() {
+        windows.overlay = true;
+    }
+    Root::new::<CaptrApp>(|| ())
+        .app_id("com.captr.app")
+        .capabilities(capabilities)
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::access::Access;
+    use nsh_core::desktop::{WindowKind, WindowLevel};
+
+    use super::captr_root;
+
+    #[test]
+    fn captr_root_grants_overlay_and_desktop_capabilities() {
+        let root = captr_root();
+        let caps = root
+            .capabilities_ref()
+            .expect("captr_root must explicitly declare capabilities")
+            .clone();
+        let access = Access {
+            declared: caps,
+            granted: None,
+        };
+        assert!(access.allows_application());
+        assert!(access.allows_clipboard());
+        assert!(access.allows_picker());
+        assert!(
+            access
+                .check_window(
+                    WindowKind::Overlay,
+                    &crate::window_presets::interactive_overlay(true),
+                    0,
+                )
+                .is_ok()
+        );
+        assert!(
+            access
+                .check_window(
+                    WindowKind::Overlay,
+                    &crate::window_presets::passive_hud_overlay(WindowLevel::AboveDock),
+                    0,
+                )
+                .is_ok()
+        );
+        assert!(
+            access
+                .check_window(
+                    WindowKind::Panel,
+                    &crate::window_presets::floating_panel(true),
+                    0,
+                )
+                .is_ok()
+        );
+    }
 }
