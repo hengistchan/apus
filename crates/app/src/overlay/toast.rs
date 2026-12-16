@@ -13,6 +13,7 @@ use crate::theme::{floating_capsule_shadow_for, metrics};
 pub fn overlay_toast(ctrl: OverlayController) -> AnyElement {
     let toast_sig = ctrl.toast;
     let bridge = ctrl.bridge.clone();
+    let top_offset = (ctrl.safe_area_insets().top as f32) + 18.0;
 
     dynamic(move || {
         let Some(toast) = toast_sig.get() else {
@@ -27,7 +28,7 @@ pub fn overlay_toast(ctrl: OverlayController) -> AnyElement {
 
         view()
             .absolute()
-            .top(px(28.0))
+            .top(px(top_offset))
             .left(px(0.0))
             .right(px(0.0))
             .flex()

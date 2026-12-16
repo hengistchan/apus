@@ -25,9 +25,10 @@ use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::keymap::When;
 use nsh_core::prelude::{
-    AnyElement, Interactive, IntoElement, KeyCapture, KeyEvent, KeyOptions, KeyScope, MouseEvent,
-    ParentElement, PointerEvents, ResponderEvent, Styled, TouchClaim, canvas as nsh_canvas,
-    dynamic, each, image, on_key, on_key_with, point, px, size, view,
+    AnyElement, ContextMenuEvent, Interactive, IntoElement, KeyCapture, KeyEvent, KeyOptions,
+    KeyScope, MouseEvent, ParentElement, PointerEvents, PressEvent, ResponderEvent, Styled,
+    TouchClaim, canvas as nsh_canvas, dynamic, each, image, on_key, on_key_with, point, px, size,
+    view, when,
 };
 
 use self::canvas::paint_overlay;
@@ -41,9 +42,29 @@ use crate::bridge::AppBridge;
 /// whenever [`AppBridge::overlay_session`] is active.
 pub fn overlay_host(bridge: AppBridge) -> AnyElement {
     let session_sig = bridge.overlay_session;
-    let bridge_for_list = bridge.clone();
+    let bridge_for_esc = bridge.clone();
+    let bridge_for_list = bridge;
 
     view()
+        // App-scoped Escape fallback mounted before per-display windows so an
+        // unfocused accessory session still dismisses on Esc while focused
+        // overlay windows intercept Esc first at window scope.
+        .child(when(
+            move || session_sig.get().is_some(),
+            move || {
+                let b = bridge_for_esc.clone();
+                on_key_with(
+                    "escape",
+                    KeyOptions {
+                        scope: KeyScope::App,
+                        when: When::NotEditing,
+                        ..KeyOptions::default()
+                    },
+                    move |_| b.close_overlay(),
+                );
+                view().into_element()
+            },
+        ))
         .child(each(
             move || {
                 session_sig
@@ -114,6 +135,58 @@ pub fn overlay_display_content(ctrl: OverlayController) -> AnyElement {
     overlay_display_content_inner(ctrl, false)
 }
 
+fn register_overlay_shortcuts(ctrl: &OverlayController) {
+    let c_esc = ctrl.clone();
+    on_key_with(
+        "escape",
+        KeyOptions {
+            scope: KeyScope::Window,
+            when: When::NotEditing,
+            ..KeyOptions::default()
+        },
+        move |_| c_esc.handle_escape(),
+    );
+    let c_enter = ctrl.clone();
+    on_key("enter", move |_| c_enter.handle_enter());
+    let c_bs = ctrl.clone();
+    on_key("backspace", move |_| {
+        let _ = c_bs.delete_selected_annotation();
+    });
+    let c_del = ctrl.clone();
+    on_key("delete", move |_| {
+        let _ = c_del.delete_selected_annotation();
+    });
+    let c_undo = ctrl.clone();
+    on_key("mod+z", move |_| c_undo.undo());
+    let c_redo = ctrl.clone();
+    on_key("mod+shift+z", move |_| c_redo.redo());
+    let c_copy = ctrl.clone();
+    on_key("mod+c", move |_| c_copy.handle_cmd_c());
+    let c_save = ctrl.clone();
+    on_key("mod+s", move |_| {
+        if !c_save.is_locked_elsewhere() && c_save.session.get_untracked().selection().is_some() {
+            c_save.save_png();
+        }
+    });
+    let c_save_as = ctrl.clone();
+    on_key("mod+shift+s", move |_| {
+        if !c_save_as.is_locked_elsewhere()
+            && c_save_as.session.get_untracked().selection().is_some()
+        {
+            c_save_as.save_png_as();
+        }
+    });
+    let c_all = ctrl.clone();
+    on_key("mod+a", move |_| c_all.handle_cmd_a());
+
+    for key in [
+        "c", "v", "g", "p", "o", "r", "e", "l", "a", "d", "h", "m", "n", "t", "s",
+    ] {
+        let c = ctrl.clone();
+        on_key(key, move |stroke| c.handle_single_key_shortcut(stroke));
+    }
+}
+
 fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -> AnyElement {
     let logical_w = ctrl.display.bounds.width as f32;
     let logical_h = ctrl.display.bounds.height as f32;
@@ -125,31 +198,7 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
         win_ref.focus();
     }
 
-    // Register window/app-scoped keymap shortcuts for reliable Esc / Cmd+S / Cmd+Z.
-    let c_esc = ctrl.clone();
-    on_key_with(
-        "escape",
-        KeyOptions {
-            scope: if focus_on_open {
-                KeyScope::App
-            } else {
-                KeyScope::Window
-            },
-            when: When::Always,
-            ..KeyOptions::default()
-        },
-        move |_| c_esc.handle_escape(),
-    );
-    let c_undo = ctrl.clone();
-    on_key("mod+z", move |_| c_undo.undo());
-    let c_redo = ctrl.clone();
-    on_key("mod+shift+z", move |_| c_redo.redo());
-    let c_save = ctrl.clone();
-    on_key("mod+s", move |_| {
-        if c_save.session.get_untracked().selection().is_some() {
-            c_save.save_png();
-        }
-    });
+    register_overlay_shortcuts(&ctrl);
 
     // Frozen Retina backdrop image sized to exact display logical bounds.
     let expected_len = usize::try_from(ctrl.pixel_size.width).ok().and_then(|w| {
@@ -178,16 +227,20 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
     let ctrl_grant = ctrl.clone();
     let ctrl_drag = ctrl.clone();
     let ctrl_release = ctrl.clone();
+    let ctrl_dbl = ctrl.clone();
+    let ctrl_ctx = ctrl.clone();
     let ctrl_key = ctrl.clone();
     let blur_preview_sig = ctrl.blur_preview;
     let win_ref_down = win_ref;
 
     let interactive_canvas = view()
+        .test_id("overlay-canvas")
         .absolute()
         .left(px(0.0))
         .top(px(0.0))
         .w(px(logical_w))
         .h(px(logical_h))
+        .focusable(true)
         .cursor(move || ctrl_cursor.active_cursor())
         .claim_touches(TouchClaim::on_start())
         .on_mouse_move(move |e: &MouseEvent| {
@@ -219,6 +272,17 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
                 f64::from(e.location.x.0),
                 f64::from(e.location.y.0),
             ));
+        })
+        .on_press(move |e: &PressEvent| {
+            if e.clicks >= 2 {
+                ctrl_dbl.on_double_click(LogicalPoint::new(
+                    f64::from(e.position.x.0),
+                    f64::from(e.position.y.0),
+                ));
+            }
+        })
+        .on_context_menu(move |_: &ContextMenuEvent| {
+            ctrl_ctx.on_right_click();
         })
         .child(
             nsh_canvas(move || paint_overlay(&ctrl_paint))
@@ -391,6 +455,640 @@ mod tests {
         // Toolbar icons are SVGs (not text); the Spotlight subbar exposes text presets.
         app.wait_for("35%")?;
         app.wait_for("75%")?;
+        let counts = app.work_counts()?;
+        assert!(counts.layouts > 0, "expected layout passes for overlay");
+        assert!(
+            counts.commits <= 20,
+            "excessive initial commits: {}",
+            counts.commits
+        );
+        Ok(())
+    }
+
+    fn seed_overlay_session(
+        bridge: &AppBridge,
+        frame: CapturedFrame,
+        windows: Arc<WindowSnapshot>,
+    ) {
+        let id = bridge.alloc_id();
+        bridge
+            .overlay_session
+            .set(Some(crate::bridge::CaptureSession {
+                id,
+                mode: OverlayMode::Screenshot,
+                frames: Arc::new(vec![frame]),
+                windows,
+            }));
+    }
+
+    fn select_snap_region(ctrl: &OverlayController) {
+        ctrl.on_pointer_move(LogicalPoint::new(100.0, 100.0));
+        ctrl.on_pointer_down(LogicalPoint::new(100.0, 100.0));
+        ctrl.on_pointer_up(LogicalPoint::new(100.0, 100.0));
+    }
+
+    #[test]
+    fn overlay_escape_and_right_click_cancel_flows() -> Result<(), Box<dyn std::error::Error>> {
+        use nsh_core::prelude::{Scope, text};
+
+        struct EscapeAndRightClickHarness;
+        impl Component for EscapeAndRightClickHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(
+                    bridge.clone(),
+                    OverlayMode::Screenshot,
+                    &frame,
+                    windows,
+                );
+                // Open an inline text edit in HoverSnap/Selected so first Esc exits text_edit
+                // cleanly, and second Esc cancels the overlay.
+                ctrl.text_edit.set(Some(state::ActiveTextEdit {
+                    position: LogicalPoint::new(100.0, 100.0),
+                    text: "draft".to_string(),
+                    color: RgbaColor::new(255, 0, 0, 255),
+                    font_size: 18.0,
+                    editing_index: None,
+                }));
+
+                let session_sig = bridge.overlay_session;
+                let text_sig = ctrl.text_edit;
+                view()
+                    .relative()
+                    .w(px(960.0))
+                    .h(px(600.0))
+                    .child(overlay_display_content(ctrl))
+                    .child(
+                        view()
+                            .absolute()
+                            .left(px(4.0))
+                            .top(px(4.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(dynamic(move || {
+                                let open = if session_sig.get().is_some() {
+                                    "overlay-open"
+                                } else {
+                                    "overlay-closed"
+                                };
+                                let editing = if text_sig.get().is_some() {
+                                    "text-editing"
+                                } else {
+                                    "text-idle"
+                                };
+                                view()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(text(open))
+                                    .child(text(editing))
+                                    .into_element()
+                            })),
+                    )
+            }
+        }
+
+        let mut config =
+            EngineConfig::new(nsh_testing::windowed_root::<EscapeAndRightClickHarness>());
+        config.environment.os = nsh_core::platform::Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config)?;
+        app.set_viewport(size(px(960.0), px(600.0)))?;
+        app.wait_for("overlay-open")?;
+        app.wait_for("text-editing")?;
+
+        // First Escape exits active inline text edit without closing overlay.
+        app.press_key("escape")?;
+        app.wait_for("text-idle")?;
+        app.wait_for("overlay-open")?;
+
+        // Second Escape closes the overlay cleanly.
+        app.press_key("escape")?;
+        app.wait_for("overlay-closed")?;
+
+        // Right-click in HoverSnap also closes the overlay.
+        struct RightClickHarness;
+        impl Component for RightClickHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(
+                    bridge.clone(),
+                    OverlayMode::Screenshot,
+                    &frame,
+                    windows,
+                );
+                let session_sig = bridge.overlay_session;
+                view()
+                    .relative()
+                    .w(px(960.0))
+                    .h(px(600.0))
+                    .child(overlay_display_content(ctrl))
+                    .child(
+                        view()
+                            .absolute()
+                            .left(px(4.0))
+                            .top(px(4.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(dynamic(move || {
+                                let status = if session_sig.get().is_some() {
+                                    "rc-open"
+                                } else {
+                                    "rc-closed"
+                                };
+                                text(status).into_element()
+                            })),
+                    )
+            }
+        }
+
+        let mut config_rc = EngineConfig::new(nsh_testing::windowed_root::<RightClickHarness>());
+        config_rc.environment.os = nsh_core::platform::Os::MacOs;
+        config_rc.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app_rc = Headless::start(config_rc)?;
+        app_rc.set_viewport(size(px(960.0), px(600.0)))?;
+        app_rc.wait_for("rc-open")?;
+        app_rc.right_click("id:overlay-canvas")?;
+        app_rc.wait_for("rc-closed")?;
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_v_and_g_shortcuts_and_scroll_seed_handoff() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use nsh_core::prelude::{Scope, text};
+
+        struct ShortcutVGHarness;
+        impl Component for ShortcutVGHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(
+                    bridge.clone(),
+                    OverlayMode::Screenshot,
+                    &frame,
+                    windows,
+                );
+                select_snap_region(&ctrl);
+                ctrl.select_tool(AnnotationTool::Rectangle);
+
+                let tool_sig = ctrl.active_tool;
+                let scroll_sig = bridge.scroll_session;
+                view()
+                    .relative()
+                    .w(px(960.0))
+                    .h(px(600.0))
+                    .child(overlay_display_content(ctrl))
+                    .child(
+                        view()
+                            .absolute()
+                            .left(px(4.0))
+                            .top(px(4.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(dynamic(move || {
+                                let tool_label = match tool_sig.get() {
+                                    AnnotationTool::Select => "tool-select",
+                                    AnnotationTool::Rectangle => "tool-rect",
+                                    _ => "tool-other",
+                                };
+                                let scroll_label = match scroll_sig.get() {
+                                    Some(s)
+                                        if s.seed_frame.as_ref().is_some_and(|f| {
+                                            f.size == PhysicalSize::new(400, 300)
+                                                && f.rgba.len() == 400 * 300 * 4
+                                        }) =>
+                                    {
+                                        "scroll-seeded-400x300"
+                                    }
+                                    Some(_) => "scroll-unseeded",
+                                    None => "scroll-none",
+                                };
+                                view()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(text(tool_label))
+                                    .child(text(scroll_label))
+                                    .into_element()
+                            })),
+                    )
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            ShortcutVGHarness,
+        >()))?;
+        app.set_viewport(size(px(960.0), px(600.0)))?;
+        app.wait_for("tool-rect")?;
+
+        // `e` toggles Ellipse once (proving no duplicate on_key + on_key_down firing).
+        app.press_key("e")?;
+        app.wait_for("tool-other")?;
+
+        // `v` returns to Select tool.
+        app.press_key("v")?;
+        app.wait_for("tool-select")?;
+
+        // `g` triggers Scroll Capture with cropped Retina seed_frame.
+        app.press_key("g")?;
+        app.wait_for("scroll-seeded-400x300")?;
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_ocr_enter_deselect_all_and_auto_deselect() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
+        use nsh_core::prelude::{Scope, text};
+
+        struct OcrFlowHarness;
+        impl Component for OcrFlowHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(
+                    bridge.clone(),
+                    OverlayMode::Screenshot,
+                    &frame,
+                    windows,
+                );
+                select_snap_region(&ctrl);
+
+                let blocks = vec![
+                    NormalizedTextBlock {
+                        text: "Alpha".to_string(),
+                        normalized_bounds: LogicalRect::new(0.1, 0.1, 0.4, 0.2),
+                        confidence: 0.99,
+                    },
+                    NormalizedTextBlock {
+                        text: "Beta".to_string(),
+                        normalized_bounds: LogicalRect::new(0.1, 0.5, 0.4, 0.2),
+                        confidence: 0.98,
+                    },
+                ];
+                let mut layer =
+                    OcrLayerState::from_blocks(&blocks, LogicalRect::new(50.0, 40.0, 200.0, 150.0));
+                layer.select_all();
+                ctrl.ocr.set(state::OcrUiState::Ready(layer));
+
+                let ocr_sig = ctrl.ocr;
+                let session_sig = bridge.overlay_session;
+                let locked_sig = bridge.locked_display;
+                view()
+                    .relative()
+                    .w(px(960.0))
+                    .h(px(600.0))
+                    .child(overlay_display_content(ctrl))
+                    .child(
+                        view()
+                            .absolute()
+                            .left(px(4.0))
+                            .top(px(4.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(dynamic(move || {
+                                let count = match ocr_sig.get() {
+                                    state::OcrUiState::Ready(l) => {
+                                        format!("sel={}", l.selected_count())
+                                    }
+                                    _ => "sel=none".to_string(),
+                                };
+                                let state =
+                                    if session_sig.get().is_none() && locked_sig.get().is_none() {
+                                        "ocr-closed"
+                                    } else {
+                                        "ocr-open"
+                                    };
+                                view()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(text(count))
+                                    .child(text(state))
+                                    .into_element()
+                            })),
+                    )
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            OcrFlowHarness,
+        >()))?;
+        app.set_viewport(size(px(960.0), px(600.0)))?;
+        app.wait_for("Deselect")?;
+        app.wait_for("sel=2")?;
+
+        // Clicking Deselect All clears all selected blocks and switches label back to All.
+        app.press("id:action-ocr-select-toggle")?;
+        app.wait_for("sel=0")?;
+        app.wait_for("All")?;
+
+        // Select All again, then Copy Text button auto-deselects without closing overlay.
+        app.press("id:action-ocr-select-toggle")?;
+        app.wait_for("sel=2")?;
+        app.press("id:action-ocr-copy")?;
+        app.wait_for("sel=0")?;
+        app.wait_for("ocr-open")?;
+
+        // Pressing Enter in OCR mode copies OCR text and closes the overlay.
+        app.press_key("enter")?;
+        app.wait_for("ocr-closed")?;
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_double_click_text_edit_enter_and_shift_enter()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nsh_core::prelude::{Scope, text};
+
+        struct DoubleClickTextHarness;
+        impl Component for DoubleClickTextHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(bridge, OverlayMode::Screenshot, &frame, windows);
+                select_snap_region(&ctrl);
+                ctrl.annotations.update(|stack| {
+                    stack.push(AnnotationShape::Text {
+                        position: LogicalPoint::new(100.0, 90.0),
+                        text: "Hello".to_string(),
+                        color: RgbaColor::new(255, 0, 0, 255),
+                        font_size: 18.0,
+                    });
+                });
+
+                let text_sig = ctrl.text_edit;
+                let ann_sig = ctrl.annotations;
+                view()
+                    .relative()
+                    .w(px(960.0))
+                    .h(px(600.0))
+                    .child(overlay_display_content(ctrl))
+                    .child(
+                        view()
+                            .absolute()
+                            .left(px(4.0))
+                            .top(px(4.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(dynamic(move || {
+                                let edit_state = match text_sig.get() {
+                                    Some(edit) => format!(
+                                        "editing={:?}={}",
+                                        edit.editing_index,
+                                        edit.text.replace('\n', "|")
+                                    ),
+                                    None => "editing=none".to_string(),
+                                };
+                                let committed = match ann_sig.get().get(0) {
+                                    Some(AnnotationShape::Text { text, .. }) => {
+                                        format!("committed={}", text.replace('\n', "|"))
+                                    }
+                                    _ => "committed=missing".to_string(),
+                                };
+                                view()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(text(edit_state))
+                                    .child(text(committed))
+                                    .into_element()
+                            })),
+                    )
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            DoubleClickTextHarness,
+        >()))?;
+        app.set_viewport(size(px(960.0), px(600.0)))?;
+        app.wait_for("committed=Hello")?;
+
+        // Double-click existing Text annotation in Select mode -> opens inline editor.
+        let hit_pt = point(px(115.0), px(98.0));
+        app.press_at("id:overlay-canvas", hit_pt)?;
+        app.press_at("id:overlay-canvas", hit_pt)?;
+        app.wait_for("editing=Some(0)=Hello")?;
+
+        // Shift+Enter inserts a newline without committing; Enter commits.
+        app.press_key("shift+enter")?;
+        app.type_text("id:overlay-text-input", "Line2")?;
+        app.wait_for("editing=Some(0)=Hello|Line2")?;
+
+        app.press_key("enter")?;
+        app.wait_for("editing=none")?;
+        app.wait_for("committed=Hello|Line2")?;
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_autosave_spotlight_style_and_work_counts() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::sync::Mutex;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        use captr_core::annotation::{MosaicDrawMode, MosaicStyle, ShapeFillMode};
+        use nsh_core::prelude::{Scope, text};
+
+        static SHARED_SAVE_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+        let tmp = std::env::temp_dir().join(format!(
+            "captr-overlay-autosave-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp)?;
+        *SHARED_SAVE_DIR.lock().expect("lock save dir") = Some(tmp.clone());
+
+        struct AutoSaveHarness;
+        impl Component for AutoSaveHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let save_dir = SHARED_SAVE_DIR
+                    .lock()
+                    .expect("lock save dir")
+                    .clone()
+                    .expect("save dir set");
+                let settings = AppSettings {
+                    language: LanguagePreference::English,
+                    custom_save_dir: Some(save_dir.to_string_lossy().into_owned()),
+                    ..AppSettings::default()
+                };
+                let bridge = AppBridge::headless(settings);
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(
+                    bridge.clone(),
+                    OverlayMode::Screenshot,
+                    &frame,
+                    windows,
+                );
+                select_snap_region(&ctrl);
+
+                // Verify selected_shape.overlay_style reflects shape attributes in toolbar.
+                let custom_color = RgbaColor::new(34, 197, 94, 255);
+                ctrl.annotations.update(|stack| {
+                    stack.push(AnnotationShape::Rectangle {
+                        rect: LogicalRect::new(70.0, 60.0, 60.0, 40.0),
+                        color: custom_color,
+                        stroke_width: 5.0,
+                        fill_mode: ShapeFillMode::Solid,
+                    });
+                });
+                ctrl.selected_annotation.set(Some(0));
+                let reflected = ctrl
+                    .selected_shape()
+                    .expect("selected shape")
+                    .overlay_style(ctrl.style.get_untracked());
+                assert_eq!(reflected.color, custom_color);
+                assert_eq!(reflected.fill_mode, ShapeFillMode::Solid);
+
+                // Verify Spotlight tool produces dim ops even before drawing a cutout.
+                ctrl.select_tool(AnnotationTool::Spotlight);
+                let spot_drawing = paint_overlay(&ctrl).finish();
+                assert!(!spot_drawing.ops.is_empty());
+
+                // Verify Mosaic subbar exposes Blur/Area/Brush and defaults to Area.
+                ctrl.select_tool(AnnotationTool::Mosaic);
+                assert_eq!(
+                    ctrl.style.get_untracked().mosaic_draw_mode,
+                    MosaicDrawMode::Area
+                );
+                assert_eq!(
+                    ctrl.style.get_untracked().mosaic_style,
+                    MosaicStyle::Pixelate
+                );
+
+                let session_sig = bridge.overlay_session;
+                view()
+                    .relative()
+                    .w(px(960.0))
+                    .h(px(600.0))
+                    .child(overlay_display_content(ctrl))
+                    .child(
+                        view()
+                            .absolute()
+                            .left(px(4.0))
+                            .top(px(4.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(dynamic(move || {
+                                let status = if session_sig.get().is_none() {
+                                    "autosave-closed"
+                                } else {
+                                    "autosave-open"
+                                };
+                                text(status).into_element()
+                            })),
+                    )
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            AutoSaveHarness,
+        >()))?;
+        app.set_viewport(size(px(960.0), px(600.0)))?;
+        app.wait_for("id:mosaic-effect-blur")?;
+        app.wait_for("id:mosaic-mode-area")?;
+        app.wait_for("id:mosaic-mode-brush")?;
+
+        let counts = app.work_counts()?;
+        assert!(counts.layouts > 0);
+        assert!(
+            counts.commits <= 25,
+            "excessive commits during overlay render: {}",
+            counts.commits
+        );
+
+        app.press_key("mod+s")?;
+        app.wait_for("autosave-closed")?;
+
+        // Wait briefly for save_rgba_auto_png background thread to flush the PNG.
+        let mut found_png = false;
+        for _ in 0..40 {
+            if std::fs::read_dir(&tmp)?
+                .filter_map(Result::ok)
+                .any(|e| e.path().extension().is_some_and(|ext| ext == "png"))
+            {
+                found_png = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            found_png,
+            "expected Cmd+S to auto-save PNG to custom_save_dir"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_recording_bar_and_toast_render_headless() -> Result<(), Box<dyn std::error::Error>> {
+        use nsh_core::prelude::Scope;
+
+        struct RecordBarHarness;
+        impl Component for RecordBarHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(bridge, OverlayMode::Record, &frame, windows);
+                select_snap_region(&ctrl);
+                ctrl.show_toast("Recording Ready", state::ToastKind::Info, 0);
+                overlay_display_content(ctrl)
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            RecordBarHarness,
+        >()))?;
+        app.set_viewport(size(px(960.0), px(600.0)))?;
+        app.wait_for("id:rec-fmt-mp4")?;
+        app.wait_for("id:rec-fmt-gif")?;
+        app.wait_for("id:rec-fps")?;
+        app.wait_for("id:rec-codec")?;
+        app.wait_for("id:rec-sys-audio")?;
+        app.wait_for("id:rec-mic")?;
+        app.wait_for("id:rec-clicks")?;
+        app.wait_for("id:rec-keys")?;
+        app.wait_for("id:rec-cancel")?;
+        app.wait_for("id:rec-start")?;
+        app.wait_for("Recording Ready")?;
         Ok(())
     }
 }

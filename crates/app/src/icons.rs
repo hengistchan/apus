@@ -240,5 +240,11 @@ pub const ICON_SPOTLIGHT_FAINT: IconMask = IconMask::icon_48(generated_masks::SP
 pub const ICON_FILL_OUTLINE: IconMask = IconMask::icon_48(generated_masks::FILL_OUTLINE);
 /// Fill-mode interior rounded rectangle fill mask.
 pub const ICON_FILL_INTERIOR: IconMask = IconMask::icon_48(generated_masks::FILL_INTERIOR);
+/// Blur droplet stroke mask (`droplet`).
+pub const ICON_DROPLET: IconMask = IconMask::icon_48(generated_masks::DROPLET);
+/// Dashed area selection stroke mask (`square-dashed`).
+pub const ICON_SQUARE_DASHED: IconMask = IconMask::icon_48(generated_masks::SQUARE_DASHED);
+/// Solid circular record dot mask.
+pub const ICON_RECORD_DOT: IconMask = IconMask::icon_48(generated_masks::RECORD_DOT);
 /// 18×18pt macOS menu bar tray viewfinder icon (`@2x` = 36×36px).
 pub const ICON_TRAY_VIEWFINDER: IconMask = IconMask::icon_36(generated_masks::TRAY_VIEWFINDER);

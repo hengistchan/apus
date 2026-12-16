@@ -7,7 +7,10 @@
 
 use nsh_core::element::{KeyOptions, input, on_key_with};
 use nsh_core::keymap::When;
-use nsh_core::prelude::{AnyElement, IntoElement, ParentElement, Styled, px, rgba, view, when};
+use nsh_core::prelude::{
+    AnyElement, Interactive, IntoElement, ParentElement, Styled, SubmitBehavior, px, rgba, view,
+    when,
+};
 
 use super::state::OverlayController;
 use crate::i18n::{resolve_language, strings};
@@ -29,10 +32,10 @@ pub fn inline_text_editor(ctrl: OverlayController) -> AnyElement {
             let ctrl_submit = ctrl.clone();
             let ctrl_commit_key = ctrl.clone();
 
-            // `input().multiline(true)` defaults `SubmitBehavior::Newline` and
-            // swallows standard `KeyDown` while focused, so bind `Cmd+Enter`
-            // (macOS) / `Ctrl+Enter` with `When::Always` inside this `when()`
-            // owner so it commits inline text reliably and unregisters on exit.
+            // `input().multiline(true)` defaults to `SubmitBehavior::Newline`.
+            // Use `SubmitBehavior::Submit` so plain `Enter` commits while
+            // `Shift+Enter` inserts a newline, and keep `Cmd+Enter` as a
+            // commit shortcut across platforms.
             let commit_opts = KeyOptions {
                 when: When::Always,
                 ..KeyOptions::default()
@@ -68,9 +71,11 @@ pub fn inline_text_editor(ctrl: OverlayController) -> AnyElement {
                 .z_index(40)
                 .child(
                     input()
+                        .test_id("overlay-text-input")
                         .value(move || text_sig.get().map(|edit| edit.text).unwrap_or_default())
                         .placeholder(placeholder)
                         .multiline(true)
+                        .submit_behavior(SubmitBehavior::Submit)
                         .auto_focus(true)
                         .text_size(move || {
                             let size = text_sig

@@ -7,13 +7,13 @@
 //! causes the primary bar to jump.
 
 use captr_core::annotation::{
-    AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
+    AnnotationShape, AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
     compute_toolbar_layout_with_insets,
 };
 use captr_core::capture::CapturePhase;
 use captr_core::coords::LogicalSize;
 use captr_core::recording::{RecordingFormat, VideoCodec};
-use captr_core::settings::{ResolvedLanguage, ToolbarToolId};
+use captr_core::settings::ResolvedLanguage;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{
     AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
@@ -22,12 +22,15 @@ use nsh_core::prelude::{
 };
 
 use super::icons::{
-    ICON_CLOSE, ICON_COPY, ICON_DOWNLOAD, ICON_PIN, ICON_REDO, ICON_SCAN_TEXT, ICON_SCROLL,
-    ICON_UNDO, annotation_tool_icon, fill_mode_icon, stroke_icon,
+    ICON_DROPLET, ICON_SQUARE_DASHED, annotation_tool_icon, fill_mode_icon, record_dot_icon,
 };
 use super::state::{COLOR_PALETTE, OcrUiState, OverlayController};
 use crate::bridge::OverlayMode;
 use crate::i18n::{resolve_language, strings};
+use crate::icons::{
+    ICON_CLOSE, ICON_COPY, ICON_DOWNLOAD, ICON_PAINTBRUSH, ICON_PIN, ICON_REDO, ICON_SCAN_TEXT,
+    ICON_SCROLL, ICON_UNDO, stroke_icon,
+};
 use crate::theme::{
     SurfaceTheme, floating_capsule_shadow_for, metrics, reduced_transparency_enabled,
 };
@@ -36,23 +39,6 @@ const CAPSULE_ITEM_GAP: f64 = 2.0;
 const DIVIDER_OUTER_WIDTH: f64 = 7.0; // 1px line + 3px horizontal margin on each side
 const SWATCH_BTN_SIZE: f32 = 24.0;
 const SIZE_DOT_DIAMETERS: [f32; 3] = [5.0, 8.0, 11.0];
-
-/// Maps a persisted [`ToolbarToolId`] to its runtime [`AnnotationTool`].
-#[must_use]
-const fn tool_id_to_annotation(id: ToolbarToolId) -> AnnotationTool {
-    match id {
-        ToolbarToolId::Rectangle => AnnotationTool::Rectangle,
-        ToolbarToolId::Ellipse => AnnotationTool::Ellipse,
-        ToolbarToolId::Line => AnnotationTool::Line,
-        ToolbarToolId::Arrow => AnnotationTool::Arrow,
-        ToolbarToolId::Pen => AnnotationTool::Pen,
-        ToolbarToolId::Highlighter => AnnotationTool::Highlighter,
-        ToolbarToolId::Mosaic => AnnotationTool::Mosaic,
-        ToolbarToolId::Spotlight => AnnotationTool::Spotlight,
-        ToolbarToolId::Numbered => AnnotationTool::Numbered,
-        ToolbarToolId::Text => AnnotationTool::Text,
-    }
-}
 
 /// Stable `test_id` identifier for each annotation tool button.
 #[must_use]
@@ -260,7 +246,9 @@ fn icon_label_button(
 
 /// Compact text pill toolbar button (e.g. `35%`, `MP4`, `Pixel`, `All`) with
 /// hover & `:active` feedback.
+#[allow(clippy::too_many_arguments)]
 fn tool_button(
+    test_id: &'static str,
     label: &str,
     tooltip: &str,
     active: bool,
@@ -283,6 +271,7 @@ fn tool_button(
     };
 
     let mut btn = view()
+        .test_id(test_id)
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .min_w(px(metrics::CAPSULE_BTN_SIZE))
         .px(px(9.0))
@@ -502,10 +491,10 @@ fn estimate_mosaic_subbar_width(
     let dot = f64::from(metrics::CAPSULE_BTN_SIZE);
     estimate_capsule_width(&[
         estimate_text_btn_width(pixel_label),
-        estimate_text_btn_width(blur_label),
+        estimate_icon_label_btn_width(blur_label),
         DIVIDER_OUTER_WIDTH,
-        estimate_text_btn_width(area_label),
-        estimate_text_btn_width(brush_label),
+        estimate_icon_label_btn_width(area_label),
+        estimate_icon_label_btn_width(brush_label),
         DIVIDER_OUTER_WIDTH,
         dot,
         dot,
@@ -543,6 +532,8 @@ fn estimate_recording_bar_width(
     let mut items = vec![
         estimate_text_btn_width("MP4"),
         estimate_text_btn_width("GIF"),
+        DIVIDER_OUTER_WIDTH,
+        estimate_text_btn_width(&fps_label),
     ];
     if opts.format == RecordingFormat::Mp4 {
         let codec_label = match opts.codec {
@@ -550,18 +541,16 @@ fn estimate_recording_bar_width(
             VideoCodec::Hevc => "HEVC",
         };
         items.push(estimate_text_btn_width(codec_label));
-    }
-    items.push(estimate_text_btn_width(&fps_label));
-    items.push(DIVIDER_OUTER_WIDTH);
-    if opts.format == RecordingFormat::Mp4 {
+        items.push(DIVIDER_OUTER_WIDTH);
         items.push(estimate_text_btn_width(s.rec_sys_audio));
         items.push(estimate_text_btn_width(s.rec_mic));
     }
+    items.push(DIVIDER_OUTER_WIDTH);
     items.push(estimate_text_btn_width(s.rec_click_highlight));
     items.push(estimate_text_btn_width(s.rec_keystrokes));
     items.push(DIVIDER_OUTER_WIDTH);
-    items.push(estimate_text_btn_width(s.rec_start));
     items.push(icon); // cancel
+    items.push(estimate_icon_label_btn_width(s.rec_start));
     estimate_capsule_width(&items)
 }
 
@@ -570,37 +559,48 @@ fn estimate_recording_bar_width(
 #[must_use]
 fn active_size_tier(tool: AnnotationTool, style: AnnotationStyle) -> u8 {
     match tool {
-        AnnotationTool::Mosaic => {
-            if style.mosaic_block_size <= 7 {
-                0
-            } else if style.mosaic_block_size <= 12 {
-                1
-            } else {
-                2
+        AnnotationTool::Mosaic => match style.mosaic_draw_mode {
+            MosaicDrawMode::Area => {
+                if style.mosaic_block_size < 12 {
+                    0
+                } else if style.mosaic_block_size < 18 {
+                    1
+                } else {
+                    2
+                }
             }
-        }
+            MosaicDrawMode::Brush => {
+                if style.brush_radius < 14.0 {
+                    0
+                } else if style.brush_radius < 22.0 {
+                    1
+                } else {
+                    2
+                }
+            }
+        },
         AnnotationTool::Highlighter => {
-            if style.highlighter_width <= 14.0 {
+            if style.highlighter_width < 13.0 {
                 0
-            } else if style.highlighter_width <= 21.0 {
+            } else if style.highlighter_width < 20.0 {
                 1
             } else {
                 2
             }
         }
         AnnotationTool::Text => {
-            if style.font_size <= 15.0 {
+            if style.font_size < 16.0 {
                 0
-            } else if style.font_size <= 21.0 {
+            } else if style.font_size < 22.0 {
                 1
             } else {
                 2
             }
         }
         _ => {
-            if style.stroke_width <= 2.5 {
+            if style.stroke_width < 2.5 {
                 0
-            } else if style.stroke_width <= 4.5 {
+            } else if style.stroke_width < 4.5 {
                 1
             } else {
                 2
@@ -660,7 +660,8 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         let style = style_sig.get();
         let stack = ann_sig.get();
         let ocr_state = ocr_sig.get();
-        let selected_shape_tool = ctrl.selected_shape_tool();
+        let selected_shape = ctrl.selected_shape();
+        let selected_shape_tool = selected_shape.as_ref().map(AnnotationShape::tool_kind);
 
         // When in Select mode with a committed annotation selected, display
         // that annotation's style options in the secondary subbar.
@@ -668,6 +669,13 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             selected_shape_tool.unwrap_or(AnnotationTool::Select)
         } else {
             active_tool
+        };
+        let subbar_style = if active_tool == AnnotationTool::Select {
+            selected_shape
+                .as_ref()
+                .map_or(style, |shape| shape.overlay_style(style))
+        } else {
+            style
         };
         let show_fill_modes = matches!(
             subbar_tool,
@@ -721,7 +729,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
 
         // 1. Annotation tool buttons in user-configured order.
         for &tool_id in visible_tools {
-            let tool = tool_id_to_annotation(tool_id);
+            let tool = tool_id.to_annotation_tool();
             let is_active = active_tool == tool;
             let ink = if is_active {
                 theme.ink_strong
@@ -903,6 +911,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             let all_selected = !layer.is_empty() && layer.selected_count() == layer.len();
             let c_all = ctrl.clone();
             ocr_bar = ocr_bar.child(tool_button(
+                "action-ocr-select-toggle",
                 ocr_select_toggle_label(lang, all_selected),
                 ocr_select_toggle_tip(lang, all_selected),
                 all_selected,
@@ -953,7 +962,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
                     .child(ocr_bar),
             );
         } else if subbar_tool != AnnotationTool::Select {
-            let secondary = build_secondary_options_bar(&ctrl, subbar_tool, style, theme, s);
+            let secondary = build_secondary_options_bar(&ctrl, subbar_tool, subbar_style, theme, s);
             root = root.child(
                 view()
                     .absolute()
@@ -982,6 +991,7 @@ fn build_secondary_options_bar(
         AnnotationTool::Mosaic => {
             let c1 = ctrl.clone();
             bar = bar.child(tool_button(
+                "mosaic-effect-pixel",
                 s.tb_mosaic_pixel,
                 s.tb_mosaic_pixel,
                 style.mosaic_style == MosaicStyle::Pixelate,
@@ -989,31 +999,52 @@ fn build_secondary_options_bar(
                 theme,
                 move || c1.set_mosaic_style(MosaicStyle::Pixelate),
             ));
+            let blur_active = style.mosaic_style == MosaicStyle::GaussianBlur;
+            let blur_ink = if blur_active {
+                theme.ink_strong
+            } else {
+                theme.ink_primary
+            };
             let c2 = ctrl.clone();
-            bar = bar.child(tool_button(
+            bar = bar.child(icon_label_button(
+                "mosaic-effect-blur",
+                stroke_icon(ICON_DROPLET, blur_ink, 14),
                 s.tb_mosaic_blur,
                 s.tb_mosaic_blur,
-                style.mosaic_style == MosaicStyle::GaussianBlur,
-                false,
+                blur_active,
                 theme,
                 move || c2.set_mosaic_style(MosaicStyle::GaussianBlur),
             ));
             bar = bar.child(divider(theme));
+            let area_active = style.mosaic_draw_mode == MosaicDrawMode::Area;
+            let area_ink = if area_active {
+                theme.ink_strong
+            } else {
+                theme.ink_primary
+            };
             let c3 = ctrl.clone();
-            bar = bar.child(tool_button(
+            bar = bar.child(icon_label_button(
+                "mosaic-mode-area",
+                stroke_icon(ICON_SQUARE_DASHED, area_ink, 14),
                 s.tb_mosaic_area,
                 s.tb_mosaic_area,
-                style.mosaic_draw_mode == MosaicDrawMode::Area,
-                false,
+                area_active,
                 theme,
                 move || c3.set_mosaic_draw_mode(MosaicDrawMode::Area),
             ));
+            let brush_active = style.mosaic_draw_mode == MosaicDrawMode::Brush;
+            let brush_ink = if brush_active {
+                theme.ink_strong
+            } else {
+                theme.ink_primary
+            };
             let c4 = ctrl.clone();
-            bar = bar.child(tool_button(
+            bar = bar.child(icon_label_button(
+                "mosaic-mode-brush",
+                stroke_icon(ICON_PAINTBRUSH, brush_ink, 14),
                 s.tb_mosaic_brush,
                 s.tb_mosaic_brush,
-                style.mosaic_draw_mode == MosaicDrawMode::Brush,
-                false,
+                brush_active,
                 theme,
                 move || c4.set_mosaic_draw_mode(MosaicDrawMode::Brush),
             ));
@@ -1021,16 +1052,24 @@ fn build_secondary_options_bar(
             bar = append_size_presets(bar, ctrl, tier, theme, s);
         }
         AnnotationTool::Spotlight => {
-            for (label, tip, dim) in [
-                ("35%", s.tip_dim_light, 0.35_f64),
-                ("55%", s.tip_dim_medium, 0.55_f64),
-                ("75%", s.tip_dim_dark, 0.75_f64),
+            for (id, label, tip, dim) in [
+                ("spot-dim-light", "35%", s.tip_dim_light, 0.35_f64),
+                ("spot-dim-medium", "55%", s.tip_dim_medium, 0.55_f64),
+                ("spot-dim-dark", "75%", s.tip_dim_dark, 0.75_f64),
             ] {
                 let c = ctrl.clone();
                 let active = (style.spotlight_dim - dim).abs() < 0.08;
-                bar = bar.child(tool_button(label, tip, active, false, theme, move || {
-                    c.set_spotlight_dim(dim);
-                }));
+                bar = bar.child(tool_button(
+                    id,
+                    label,
+                    tip,
+                    active,
+                    false,
+                    theme,
+                    move || {
+                        c.set_spotlight_dim(dim);
+                    },
+                ));
             }
         }
         _ => {
@@ -1176,6 +1215,7 @@ fn render_recording_setup_bar(
 
     let c_mp4 = ctrl.clone();
     bar = bar.child(tool_button(
+        "rec-fmt-mp4",
         "MP4",
         "MP4 Video",
         opts.format == RecordingFormat::Mp4,
@@ -1185,12 +1225,27 @@ fn render_recording_setup_bar(
     ));
     let c_gif = ctrl.clone();
     bar = bar.child(tool_button(
+        "rec-fmt-gif",
         "GIF",
         "Animated GIF",
         opts.format == RecordingFormat::Gif,
         false,
         theme,
         move || c_gif.set_recording_format(RecordingFormat::Gif),
+    ));
+
+    bar = bar.child(divider(theme));
+
+    let fps_label = format!("{}fps", opts.fps);
+    let c_fps = ctrl.clone();
+    bar = bar.child(tool_button(
+        "rec-fps",
+        &fps_label,
+        "Toggle Frame Rate",
+        false,
+        false,
+        theme,
+        move || c_fps.toggle_recording_fps(),
     ));
 
     if opts.format == RecordingFormat::Mp4 {
@@ -1200,6 +1255,7 @@ fn render_recording_setup_bar(
         };
         let c_codec = ctrl.clone();
         bar = bar.child(tool_button(
+            "rec-codec",
             codec_label,
             "Toggle Video Codec",
             opts.codec == VideoCodec::Hevc,
@@ -1207,24 +1263,12 @@ fn render_recording_setup_bar(
             theme,
             move || c_codec.toggle_recording_codec(),
         ));
-    }
 
-    let fps_label = format!("{}fps", opts.fps);
-    let c_fps = ctrl.clone();
-    bar = bar.child(tool_button(
-        &fps_label,
-        "Toggle Frame Rate",
-        false,
-        false,
-        theme,
-        move || c_fps.toggle_recording_fps(),
-    ));
+        bar = bar.child(divider(theme));
 
-    bar = bar.child(divider(theme));
-
-    if opts.format == RecordingFormat::Mp4 {
         let c_sys = ctrl.clone();
         bar = bar.child(tool_button(
+            "rec-sys-audio",
             s.rec_sys_audio,
             s.rec_sys_audio,
             opts.audio.capture_system_audio,
@@ -1234,6 +1278,7 @@ fn render_recording_setup_bar(
         ));
         let c_mic = ctrl.clone();
         bar = bar.child(tool_button(
+            "rec-mic",
             s.rec_mic,
             s.rec_mic,
             opts.audio.capture_microphone,
@@ -1243,8 +1288,11 @@ fn render_recording_setup_bar(
         ));
     }
 
+    bar = bar.child(divider(theme));
+
     let c_click = ctrl.clone();
     bar = bar.child(tool_button(
+        "rec-clicks",
         s.rec_click_highlight,
         s.rec_click_highlight,
         opts.show_click_highlight,
@@ -1254,6 +1302,7 @@ fn render_recording_setup_bar(
     ));
     let c_keys = ctrl.clone();
     bar = bar.child(tool_button(
+        "rec-keys",
         s.rec_keystrokes,
         s.rec_keystrokes,
         opts.show_keystrokes,
@@ -1264,16 +1313,6 @@ fn render_recording_setup_bar(
 
     bar = bar.child(divider(theme));
 
-    let c_start = ctrl.clone();
-    bar = bar.child(cta_button(
-        "rec-start",
-        None,
-        s.rec_start,
-        "Start Recording (Enter)",
-        theme,
-        Some((0xFF3B30FF, 0xFF5147FF, 0xD93025FF)),
-        move || c_start.start_recording(),
-    ));
     let c_cancel = ctrl.clone();
     bar = bar.child(icon_button(
         "rec-cancel",
@@ -1284,6 +1323,16 @@ fn render_recording_setup_bar(
         false,
         theme,
         move || c_cancel.bridge.close_overlay(),
+    ));
+    let c_start = ctrl.clone();
+    bar = bar.child(cta_button(
+        "rec-start",
+        Some(record_dot_icon(theme.cta_ink, 8)),
+        s.rec_start,
+        "Start Recording (Enter)",
+        theme,
+        Some((0xDC2626FF, 0xEF4444FF, 0xB91C1CFF)),
+        move || c_start.start_recording(),
     ));
 
     view()

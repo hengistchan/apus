@@ -14,7 +14,7 @@ use captr_core::annotation::{
 use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize, SafeAreaInsets};
 use captr_core::image::{
-    PixelFormat, RgbaColor, RgbaImageData, crop_to_rgba, sample_pixel_with_format,
+    PixelFormat, RgbaColor, RgbaImageData, bgra_to_rgba_vec, crop_to_rgba, sample_pixel_with_format,
 };
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::PinState;
@@ -27,8 +27,8 @@ use nsh_core::prelude::{
 };
 
 use super::blur_preview::{BlurPreviewState, BlurPreviewTexture, composite_annotations_hybrid};
-use crate::bridge::{AppBridge, OverlayMode};
-use crate::i18n::{resolve_language, strings};
+use crate::bridge::{AppBridge, OverlayMode, timestamp_filename};
+use crate::i18n::{fmt_copied_hex, fmt_copied_text, resolve_language, strings};
 
 /// Preset annotation color palette matching Captr's monochrome + high-signal accents.
 pub const COLOR_PALETTE: &[RgbaColor] = &[
@@ -121,26 +121,14 @@ pub fn format_hsl(color: RgbaColor) -> String {
 /// Converts a [`CapturedFrame`] into tightly packed straight RGBA8 bytes
 /// suitable for `nsh_core::element::ImageSrc::rgba`.
 ///
-/// Uses a chunked 4-byte swap loop when `frame.format == PixelFormat::Bgra8`
-/// so 5K Retina frames convert in a few milliseconds without per-pixel bounds
-/// checks.
+/// Reuses `PixelFormat::Rgba8` bytes directly without a swizzle pass, and
+/// delegates `PixelFormat::Bgra8` conversion to `captr_core`'s parallel
+/// swizzle helper.
 #[must_use]
 pub fn frame_to_rgba_arc(frame: &CapturedFrame) -> Arc<[u8]> {
     match frame.format {
         PixelFormat::Rgba8 => Arc::from(frame.pixels.as_slice()),
-        PixelFormat::Bgra8 => {
-            let len = frame.pixels.len();
-            let mut out = vec![0_u8; len];
-            let (src_chunks, _) = frame.pixels.as_chunks::<4>();
-            let (dst_chunks, _) = out.as_chunks_mut::<4>();
-            for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
-            }
-            Arc::from(out)
-        }
+        PixelFormat::Bgra8 => Arc::from(bgra_to_rgba_vec(&frame.pixels)),
     }
 }
 
@@ -376,6 +364,16 @@ impl OverlayController {
         self.color_format.set(next);
     }
 
+    /// Returns `true` when another display currently owns the multi-display
+    /// selection/annotation lock.
+    #[must_use]
+    pub fn is_locked_elsewhere(&self) -> bool {
+        self.bridge
+            .locked_display
+            .get_untracked()
+            .is_some_and(|id| id != self.display.id)
+    }
+
     /// Copies the sampled color under the cursor in the active format to the clipboard.
     pub fn copy_cursor_color(&self) {
         let Some(color) = self.cursor_color() else {
@@ -383,7 +381,8 @@ impl OverlayController {
         };
         let formatted = self.color_format.get_untracked().format(color);
         self.bridge.copy_text(formatted.clone());
-        self.show_toast(format!("Copied {formatted}"), ToastKind::Success, 1600);
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        self.show_toast(fmt_copied_hex(lang, &formatted), ToastKind::Success, 1600);
     }
 
     /// Activates or toggles off an annotation tool.
@@ -391,12 +390,12 @@ impl OverlayController {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
         }
-        // Exit OCR when switching to a drawing tool.
-        if tool != AnnotationTool::Select && !matches!(self.ocr.get_untracked(), OcrUiState::Idle) {
+        // Exit OCR when switching tools (including `v` back to Select).
+        if !matches!(self.ocr.get_untracked(), OcrUiState::Idle) {
             self.cancel_ocr();
         }
         let current = self.active_tool.get_untracked();
-        if current == tool {
+        if tool == AnnotationTool::Select || current == tool {
             self.active_tool.set(AnnotationTool::Select);
         } else {
             self.active_tool.set(tool);
@@ -437,9 +436,9 @@ impl OverlayController {
     /// Updates the stroke width / brush size / font size preset (`0` = S, `1` = M, `2` = L).
     pub fn set_size_preset(&self, preset: u8) {
         let (stroke, hl, font, block, brush) = match preset {
-            0 => (2.0, 12.0, 14.0, 6_u32, 10.0),
-            1 => (3.5, 18.0, 18.0, 10_u32, 16.0),
-            _ => (6.0, 26.0, 26.0, 16_u32, 24.0),
+            0 => (2.0, 10.0, 14.0, 10_u32, 11.0),
+            1 => (3.0, 16.0, 18.0, 14_u32, 16.0),
+            _ => (5.0, 24.0, 26.0, 20_u32, 24.0),
         };
         self.style.update(|s| {
             s.stroke_width = stroke;
@@ -449,6 +448,7 @@ impl OverlayController {
             s.brush_radius = brush;
         });
         self.persist_annotation_style();
+        let mut updated_blur = false;
         if let Some(idx) = self.selected_annotation.get_untracked() {
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
@@ -456,8 +456,33 @@ impl OverlayController {
                     let _ = shape.set_stroke_width(stroke);
                     let _ = shape.set_highlighter_width(hl);
                     let _ = shape.set_font_size(font);
+                    match shape {
+                        AnnotationShape::Mosaic { block_size, .. } => {
+                            *block_size = block;
+                            updated_blur = true;
+                        }
+                        AnnotationShape::BlurRect { blur_radius, .. } => {
+                            *blur_radius = block;
+                            updated_blur = true;
+                        }
+                        AnnotationShape::MosaicBrush {
+                            block_size, radius, ..
+                        } => {
+                            *block_size = block;
+                            *radius = brush;
+                            updated_blur = true;
+                        }
+                        AnnotationShape::BlurBrush { radius, .. } => {
+                            *radius = brush;
+                            updated_blur = true;
+                        }
+                        _ => {}
+                    }
                 }
             });
+        }
+        if updated_blur {
+            self.refresh_blur_preview(true);
         }
         if self.text_edit.get_untracked().is_some() {
             self.text_edit.update(|slot| {
@@ -483,13 +508,21 @@ impl OverlayController {
         }
     }
 
+    /// Returns a clone of the currently selected committed annotation, if any.
+    #[must_use]
+    pub fn selected_shape(&self) -> Option<AnnotationShape> {
+        let idx = self.selected_annotation.get()?;
+        let stack = self.annotations.get();
+        stack.get(idx).cloned()
+    }
+
     /// Returns the [`AnnotationTool`] corresponding to the currently selected
     /// committed annotation, if any.
     #[must_use]
     pub fn selected_shape_tool(&self) -> Option<AnnotationTool> {
         let idx = self.selected_annotation.get()?;
         let stack = self.annotations.get();
-        stack.get(idx).map(annotation_shape_tool)
+        stack.get(idx).map(AnnotationShape::tool_kind)
     }
 
     /// Returns display-appropriate safe-area insets (macOS menu bar / notch at
@@ -512,6 +545,14 @@ impl OverlayController {
     /// position, capture phase, active tool, OCR state, and hovered handles.
     #[must_use]
     pub fn active_cursor(&self) -> Cursor {
+        if self
+            .bridge
+            .locked_display
+            .get()
+            .is_some_and(|id| id != self.display.id)
+        {
+            return Cursor::Default;
+        }
         if self.text_edit.get().is_some() {
             return Cursor::Text;
         }
@@ -679,6 +720,12 @@ impl OverlayController {
 
     /// Handles pointer movement in display-local logical coordinates.
     pub fn on_pointer_move(&self, pt: LogicalPoint) {
+        if self.is_locked_elsewhere() {
+            if self.pointer_inside.get_untracked() {
+                self.pointer_inside.set(false);
+            }
+            return;
+        }
         self.pointer_inside.set(true);
 
         // 1. Active OCR layer drag or hover.
@@ -744,6 +791,9 @@ impl OverlayController {
 
     /// Handles primary mouse press in display-local logical coordinates.
     pub fn on_pointer_down(&self, pt: LogicalPoint) {
+        if self.is_locked_elsewhere() {
+            return;
+        }
         self.pointer_inside.set(true);
 
         // Commit any open text editor when clicking outside it.
@@ -831,10 +881,19 @@ impl OverlayController {
         // 3. Default: selection / Smart Snap press.
         self.selected_annotation.set(None);
         self.session.update(|s| s.on_pointer_down(pt));
+        if self.session.get_untracked().phase() != CapturePhase::HoverSnap {
+            self.bridge.locked_display.set(Some(self.display.id));
+        }
     }
 
     /// Handles primary mouse release in display-local logical coordinates.
     pub fn on_pointer_up(&self, pt: LogicalPoint) {
+        if self.is_locked_elsewhere() {
+            return;
+        }
+        if self.text_edit.get_untracked().is_some() {
+            return;
+        }
         // 1. OCR layer pointer up.
         if let OcrUiState::Ready(_) = self.ocr.get_untracked() {
             let mut consumed = false;
@@ -867,7 +926,63 @@ impl OverlayController {
 
         // 4. Selection / Smart Snap release.
         self.session.update(|s| s.on_pointer_up(pt));
+        let next_phase = self.session.get_untracked().phase();
+        if next_phase == CapturePhase::Selected {
+            self.bridge.locked_display.set(Some(self.display.id));
+        } else if next_phase == CapturePhase::HoverSnap
+            && self.bridge.locked_display.get_untracked() == Some(self.display.id)
+        {
+            self.bridge.locked_display.set(None);
+        }
         self.refresh_blur_preview(true);
+    }
+
+    /// Cancels the capture overlay on right-click while still hovering in `HoverSnap`.
+    pub fn on_right_click(&self) {
+        if self.is_locked_elsewhere() {
+            return;
+        }
+        if self.session.get_untracked().phase() == CapturePhase::HoverSnap {
+            self.bridge.close_overlay();
+        }
+    }
+
+    /// Re-opens inline text editing when double-clicking an existing `Text`
+    /// annotation in Select mode.
+    pub fn on_double_click(&self, pt: LogicalPoint) {
+        if self.is_locked_elsewhere()
+            || self.mode != OverlayMode::Screenshot
+            || self.session.get_untracked().phase() != CapturePhase::Selected
+            || self.active_tool.get_untracked() != AnnotationTool::Select
+            || !matches!(self.ocr.get_untracked(), OcrUiState::Idle)
+            || self.text_edit.get_untracked().is_some()
+        {
+            return;
+        }
+        let hit = self.annotations.get_untracked().hit_test(pt, 6.0);
+        if let Some((idx, _)) = hit
+            && let Some(AnnotationShape::Text {
+                position,
+                text,
+                color,
+                font_size,
+            }) = self.annotations.get_untracked().get(idx).cloned()
+        {
+            self.selected_annotation.set(None);
+            self.editing_drag.set(None);
+            self.draft_shape.set(None);
+            self.style.update(|s| {
+                s.color = color;
+                s.font_size = font_size;
+            });
+            self.text_edit.set(Some(ActiveTextEdit {
+                position,
+                text,
+                color,
+                font_size,
+                editing_index: Some(idx),
+            }));
+        }
     }
 
     /// Handles pointer leaving this display window.
@@ -875,84 +990,74 @@ impl OverlayController {
         self.pointer_inside.set(false);
     }
 
-    /// Handles keyboard events on the overlay window.
+    /// Handles raw modifier-key transitions not covered by NSH `on_key` bindings
+    /// (specifically bare `Shift` cycling the pixel loupe color format).
     pub fn on_key_down(&self, event: &KeyEvent) {
-        // When inline text editing is active, let the native Input handle typing,
-        // except Escape (cancel) and Cmd+Enter (commit).
-        if self.text_edit.get_untracked().is_some() {
-            if event.key.as_ref() == "Escape" {
-                self.cancel_text_edit();
-            } else if event.key.as_ref() == "Enter" && (event.modifiers.cmd || event.modifiers.ctrl)
-            {
-                self.commit_text_edit();
-            }
+        if self.text_edit.get_untracked().is_some() || self.is_locked_elsewhere() {
             return;
         }
-
-        let cmd = event.modifiers.cmd || event.modifiers.ctrl;
-        let shift = event.modifiers.shift;
-        let key = event.key.as_ref();
-
-        match key {
-            "Escape" => self.handle_escape(),
-            "Enter" => {
-                if self.mode == OverlayMode::Record {
-                    self.start_recording();
-                } else if matches!(self.ocr.get_untracked(), OcrUiState::Ready(_)) {
-                    self.copy_ocr_text();
-                } else {
-                    self.copy_to_clipboard();
-                }
-            }
-            "Backspace" | "Delete" => {
-                self.delete_selected_annotation();
-            }
-            "Shift" => {
-                if !event.repeat && self.session.get_untracked().selection().is_none() {
-                    self.cycle_color_format();
-                }
-            }
-            _ if cmd && key.eq_ignore_ascii_case("z") => {
-                if shift {
-                    self.redo();
-                } else {
-                    self.undo();
-                }
-            }
-            _ if cmd && key.eq_ignore_ascii_case("c") => {
-                if matches!(self.ocr.get_untracked(), OcrUiState::Ready(_)) {
-                    self.copy_ocr_text();
-                } else if self.session.get_untracked().selection().is_some() {
-                    self.copy_to_clipboard();
-                } else {
-                    self.copy_cursor_color();
-                }
-            }
-            _ if cmd && key.eq_ignore_ascii_case("s") => {
-                if self.session.get_untracked().selection().is_some() {
-                    self.save_png();
-                }
-            }
-            _ if cmd && key.eq_ignore_ascii_case("a") => {
-                if matches!(self.ocr.get_untracked(), OcrUiState::Ready(_)) {
-                    self.ocr.update(|state| {
-                        if let OcrUiState::Ready(layer) = state {
-                            layer.select_all();
-                        }
-                    });
-                }
-            }
-            _ if !cmd && !event.modifiers.alt => {
-                self.handle_single_key_shortcut(key);
-            }
-            _ => {}
+        if event.key.as_ref() == "Shift"
+            && !event.repeat
+            && self.session.get_untracked().selection().is_none()
+        {
+            self.cycle_color_format();
         }
     }
 
-    fn handle_single_key_shortcut(&self, key: &str) {
+    /// Handles `Enter` / `Return` across Record, OCR, and Screenshot modes.
+    pub fn handle_enter(&self) {
+        if self.is_locked_elsewhere() {
+            return;
+        }
+        if self.mode == OverlayMode::Record {
+            self.start_recording();
+        } else if matches!(self.ocr.get_untracked(), OcrUiState::Ready(_)) {
+            self.copy_ocr_text_with_close(true);
+        } else {
+            self.copy_to_clipboard();
+        }
+    }
+
+    /// Handles `Cmd+C` across OCR, Screenshot selection, and Hover color-pick modes.
+    pub fn handle_cmd_c(&self) {
+        if self.is_locked_elsewhere() {
+            return;
+        }
+        if matches!(self.ocr.get_untracked(), OcrUiState::Ready(_)) {
+            self.copy_ocr_text_with_close(false);
+        } else if self.session.get_untracked().selection().is_some() {
+            self.copy_to_clipboard();
+        } else {
+            self.copy_cursor_color();
+        }
+    }
+
+    /// Handles `Cmd+A` in OCR mode to select all recognized text boxes.
+    pub fn handle_cmd_a(&self) {
+        if self.is_locked_elsewhere() {
+            return;
+        }
+        if matches!(self.ocr.get_untracked(), OcrUiState::Ready(_)) {
+            self.ocr.update(|state| {
+                if let OcrUiState::Ready(layer) = state {
+                    layer.select_all();
+                }
+            });
+        }
+    }
+
+    /// Dispatches a single-key shortcut (`v`, `g`, `c`, `p`, `o`, tool keys).
+    pub fn handle_single_key_shortcut(&self, key: &str) {
+        if self.is_locked_elsewhere() {
+            return;
+        }
         let has_sel = self.session.get_untracked().selection().is_some();
         match key.to_ascii_lowercase().as_str() {
             "c" if !has_sel => self.copy_cursor_color(),
+            "v" if has_sel && self.mode == OverlayMode::Screenshot => {
+                self.select_tool(AnnotationTool::Select);
+            }
+            "g" if has_sel && self.mode == OverlayMode::Screenshot => self.start_scroll(),
             "p" if has_sel && self.mode == OverlayMode::Screenshot => self.spawn_pin(),
             "o" if has_sel && self.mode == OverlayMode::Screenshot => self.trigger_ocr(),
             "r" if has_sel && self.mode == OverlayMode::Screenshot => {
@@ -1253,8 +1358,24 @@ impl OverlayController {
         });
     }
 
-    /// Prompts for a PNG path (or writes directly to the configured save dir) and closes the overlay.
+    /// Auto-saves the composited selection directly to the configured save
+    /// directory (`Cmd+S` / Save button) and closes the overlay.
     pub fn save_png(&self) {
+        if self.text_edit.get_untracked().is_some() {
+            self.commit_text_edit();
+        }
+        let Some(img) = self.build_exported_rgba() else {
+            return;
+        };
+        let _ = self
+            .bridge
+            .save_rgba_auto_png("Captr", img.size, Arc::from(img.rgba));
+        self.bridge.close_overlay();
+    }
+
+    /// Prompts for a PNG destination via the Save As dialog (`Shift+Cmd+S`)
+    /// and writes the composited selection off-thread.
+    pub fn save_png_as(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
         }
@@ -1263,7 +1384,7 @@ impl OverlayController {
         };
         let bridge = self.bridge.clone();
         let bridge_task = bridge.clone();
-        let default_name = default_screenshot_filename();
+        let default_name = timestamp_filename("Captr", "png");
         bridge.close_overlay();
         bridge.spawn_detached(async move {
             let chosen: Option<PathBuf> = match bridge_task
@@ -1314,12 +1435,27 @@ impl OverlayController {
             .open_pin(rgba, img.size, global_origin, pin_state);
     }
 
-    /// Transitions the active selection into Scroll Capture mode.
+    /// Transitions the active selection into Scroll Capture mode, seeding the
+    /// stitcher at t=0 with the cropped RGBA8 selection frame.
     pub fn start_scroll(&self) {
-        let Some(sel) = self.session.get_untracked().selection() else {
+        if self.text_edit.get_untracked().is_some() {
+            self.commit_text_edit();
+        }
+        let session = self.session.get_untracked();
+        let Some(sel) = session.selection() else {
             return;
         };
-        let _ = self.bridge.start_scroll(self.display, sel.rect());
+        let seed_frame = session.selection_physical_rect().and_then(|phys_rect| {
+            crop_to_rgba(
+                &self.rgba_backdrop,
+                self.pixel_size,
+                PixelFormat::Rgba8,
+                phys_rect,
+            )
+        });
+        let _ = self
+            .bridge
+            .start_scroll_with_seed(self.display, sel.rect(), seed_frame);
     }
 
     /// Transitions the active selection into Screen Recording mode.
@@ -1328,6 +1464,7 @@ impl OverlayController {
             return;
         };
         let options = self.recording_options.get_untracked();
+        self.bridge.locked_display.set(None);
         let _ = self
             .bridge
             .start_recording_with_options(self.display, sel.rect(), options);
@@ -1474,19 +1611,33 @@ impl OverlayController {
     /// When all OCR boxes are selected before copying, clears the selection
     /// afterwards so the user doesn't remain stuck in select-all state.
     pub fn copy_ocr_text(&self) {
+        self.copy_ocr_text_with_close(false);
+    }
+
+    /// Copies the selected (or all) recognized OCR text to the clipboard,
+    /// optionally closing the overlay (`Enter`/`Return`).
+    pub fn copy_ocr_text_with_close(&self, close_after: bool) {
         if let OcrUiState::Ready(layer) = self.ocr.get_untracked() {
             let text = layer.copy_text();
             if !text.is_empty() {
                 let all_selected = !layer.is_empty() && layer.selected_count() == layer.len();
+                let count = if layer.has_selection() {
+                    layer.selected_count()
+                } else {
+                    layer.len()
+                };
                 self.bridge.copy_text(text);
                 if all_selected {
                     let mut updated = layer;
                     updated.clear_selection();
                     self.ocr.set(OcrUiState::Ready(updated));
                 }
-                let lang = resolve_language(self.bridge.settings.get_untracked().language);
-                let s = strings(lang);
-                self.show_toast(s.tb_copy_text, ToastKind::Success, 1600);
+                if close_after {
+                    self.bridge.close_overlay();
+                } else {
+                    let lang = resolve_language(self.bridge.settings.get_untracked().language);
+                    self.show_toast(fmt_copied_text(lang, count), ToastKind::Success, 1600);
+                }
             }
         }
     }
@@ -1717,27 +1868,6 @@ pub fn finalize_draft_shape(shape: AnnotationShape) -> Option<AnnotationShape> {
     }
 }
 
-/// Maps a committed [`AnnotationShape`] back to the [`AnnotationTool`] whose
-/// secondary options subbar configures its style.
-#[must_use]
-pub const fn annotation_shape_tool(shape: &AnnotationShape) -> AnnotationTool {
-    match shape {
-        AnnotationShape::Rectangle { .. } => AnnotationTool::Rectangle,
-        AnnotationShape::Ellipse { .. } => AnnotationTool::Ellipse,
-        AnnotationShape::Line { .. } => AnnotationTool::Line,
-        AnnotationShape::Arrow { .. } => AnnotationTool::Arrow,
-        AnnotationShape::Freehand { .. } => AnnotationTool::Pen,
-        AnnotationShape::Highlighter { .. } => AnnotationTool::Highlighter,
-        AnnotationShape::Numbered { .. } => AnnotationTool::Numbered,
-        AnnotationShape::Text { .. } => AnnotationTool::Text,
-        AnnotationShape::Spotlight { .. } => AnnotationTool::Spotlight,
-        AnnotationShape::Mosaic { .. }
-        | AnnotationShape::MosaicBrush { .. }
-        | AnnotationShape::BlurRect { .. }
-        | AnnotationShape::BlurBrush { .. } => AnnotationTool::Mosaic,
-    }
-}
-
 /// Maps a selection [`ResizeHandle`] to its corresponding NSH directional
 /// resize [`Cursor`].
 #[must_use]
@@ -1765,14 +1895,6 @@ pub fn normalize_signed_rect(rect: LogicalRect) -> LogicalRect {
         rect.y
     };
     LogicalRect::new(x, y, rect.width.abs(), rect.height.abs())
-}
-
-fn default_screenshot_filename() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("Captr-{secs}.png")
 }
 
 #[cfg(test)]
@@ -1916,6 +2038,134 @@ mod tests {
             OcrCopyHarness,
         >()))?;
         app.wait_for("id:ocr-copy-harness-ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn rgba8_frame_skips_bgra_swizzle_and_preserves_bytes() {
+        let display = DisplayInfo {
+            id: 1,
+            bounds: LogicalRect::new(0.0, 0.0, 2.0, 1.0),
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let frame = CapturedFrame::from_rgba(
+            display,
+            PhysicalSize::new(2, 1),
+            vec![30, 20, 10, 255, 200, 150, 100, 128],
+        );
+        let rgba = frame_to_rgba_arc(&frame);
+        assert_eq!(&*rgba, &[30, 20, 10, 255, 200, 150, 100, 128]);
+    }
+
+    #[test]
+    fn multi_display_lock_and_size_presets_work_headless() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use captr_core::settings::AppSettings;
+        use captr_core::window::WindowInfo;
+        use nsh_core::prelude::{
+            Component, Interactive, IntoElement, NoEvent, ParentElement, Scope, Styled, px, text,
+            view,
+        };
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        struct MultiDisplayHarness;
+
+        impl Component for MultiDisplayHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let d1 = DisplayInfo {
+                    id: 1,
+                    bounds: LogicalRect::new(0.0, 0.0, 800.0, 600.0),
+                    scale_factor: 2.0,
+                    is_primary: true,
+                };
+                let d2 = DisplayInfo {
+                    id: 2,
+                    bounds: LogicalRect::new(800.0, 0.0, 800.0, 600.0),
+                    scale_factor: 1.0,
+                    is_primary: false,
+                };
+                let f1 = CapturedFrame::from_rgba(
+                    d1,
+                    PhysicalSize::new(1600, 1200),
+                    vec![255_u8; 1600 * 1200 * 4],
+                );
+                let f2 = CapturedFrame::from_rgba(
+                    d2,
+                    PhysicalSize::new(800, 600),
+                    vec![255_u8; 800 * 600 * 4],
+                );
+                let windows = Arc::new(WindowSnapshot::new(vec![
+                    WindowInfo {
+                        id: 1,
+                        owner_pid: 42,
+                        owner_name: "Finder".to_string(),
+                        title: "D1".to_string(),
+                        bounds: LogicalRect::new(40.0, 40.0, 200.0, 150.0),
+                        layer: 0,
+                        is_on_screen: true,
+                    },
+                    WindowInfo {
+                        id: 2,
+                        owner_pid: 43,
+                        owner_name: "Terminal".to_string(),
+                        title: "D2".to_string(),
+                        bounds: LogicalRect::new(850.0, 40.0, 200.0, 150.0),
+                        layer: 0,
+                        is_on_screen: true,
+                    },
+                ]));
+
+                let bridge = AppBridge::headless(AppSettings::default());
+                let c1 = OverlayController::new(
+                    bridge.clone(),
+                    OverlayMode::Screenshot,
+                    &f1,
+                    Arc::clone(&windows),
+                );
+                let c2 =
+                    OverlayController::new(bridge.clone(), OverlayMode::Screenshot, &f2, windows);
+
+                // Select on display 1 -> locks display 1 and suppresses display 2 hover/cursor.
+                c1.on_pointer_move(LogicalPoint::new(100.0, 100.0));
+                c1.on_pointer_down(LogicalPoint::new(100.0, 100.0));
+                c1.on_pointer_up(LogicalPoint::new(100.0, 100.0));
+                assert_eq!(bridge.locked_display.get_untracked(), Some(1));
+                assert!(c2.is_locked_elsewhere());
+
+                c2.on_pointer_move(LogicalPoint::new(100.0, 100.0));
+                assert!(!c2.pointer_inside.get_untracked());
+                assert_eq!(c2.active_cursor(), Cursor::Default);
+                assert_eq!(c2.session.get_untracked().hovered_snap(), None);
+                assert_eq!(c2.session.get_untracked().phase(), CapturePhase::HoverSnap);
+
+                // Size presets align with 10/14/20 Mosaic & 11/16/24 Brush tiers.
+                c1.set_size_preset(0);
+                assert_eq!(c1.style.get_untracked().mosaic_block_size, 10);
+                assert_eq!(c1.style.get_untracked().brush_radius, 11.0);
+                c1.set_size_preset(1);
+                assert_eq!(c1.style.get_untracked().mosaic_block_size, 14);
+                assert_eq!(c1.style.get_untracked().brush_radius, 16.0);
+                c1.set_size_preset(2);
+                assert_eq!(c1.style.get_untracked().mosaic_block_size, 20);
+                assert_eq!(c1.style.get_untracked().brush_radius, 24.0);
+
+                view()
+                    .test_id("multi-display-ok")
+                    .w(px(64.0))
+                    .h(px(24.0))
+                    .child(text("ok"))
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            MultiDisplayHarness,
+        >()))?;
+        app.wait_for("id:multi-display-ok")?;
         Ok(())
     }
 }

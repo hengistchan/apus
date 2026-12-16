@@ -115,6 +115,14 @@ const STROKE_ICONS_24: &[(&str, &str)] = &[
         "NUMBERED_STEP",
         r##"<circle cx="12" cy="12" r="9"/><path d="M10.5 9.5 12.2 8v8"/><line x1="10.2" y1="16" x2="14.2" y2="16"/>"##,
     ),
+    (
+        "DROPLET",
+        r##"<path d="M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 11.1 5 13 5 15a7 7 0 0 0 7 7z"/>"##,
+    ),
+    (
+        "SQUARE_DASHED",
+        r##"<path d="M5 3a2 2 0 0 0-2 2"/><path d="M19 3a2 2 0 0 1 2 2"/><path d="M21 19a2 2 0 0 1-2 2"/><path d="M5 21a2 2 0 0 1-2-2"/><path d="M9 3h1"/><path d="M9 21h1"/><path d="M14 3h1"/><path d="M14 21h1"/><path d="M3 9v1"/><path d="M21 9v1"/><path d="M3 14v1"/><path d="M21 14v1"/>"##,
+    ),
 ];
 
 fn rasterize_alpha(svg_markup: &str, width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -240,6 +248,14 @@ fn run() -> Result<(), String> {
         48,
         48,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3" fill="#FFFFFF"/></svg>"##,
+    )?;
+    write_mask(
+        &masks_dir,
+        &mut code,
+        "RECORD_DOT",
+        48,
+        48,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#FFFFFF"/></svg>"##,
     )?;
 
     // 18x18pt macOS menu bar tray icon rasterized at 2x Retina (36x36px).

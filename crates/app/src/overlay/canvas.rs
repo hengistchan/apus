@@ -65,6 +65,13 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
     let selected_ann = ctrl.selected_annotation.get();
     let ocr_state = ctrl.ocr.get();
     let editing_text_idx = ctrl.text_edit.get().and_then(|t| t.editing_index);
+    let locked_elsewhere = ctrl
+        .bridge
+        .locked_display
+        .get()
+        .is_some_and(|id| id != ctrl.display.id);
+    let active_spotlight_dim =
+        (active_tool == AnnotationTool::Spotlight).then(|| ctrl.style.get().spotlight_dim);
 
     let display_w = ctrl.display.bounds.width;
     let display_h = ctrl.display.bounds.height;
@@ -73,18 +80,28 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
     let mut p = Painter::new();
 
     // 1. Dimmed backdrop outside active highlight (selection or hovered Smart Snap).
-    let highlight = session.active_highlight_rect();
+    let highlight = if locked_elsewhere {
+        None
+    } else {
+        session.active_highlight_rect()
+    };
     p = paint_dimmed_backdrop(p, display_rect, highlight);
 
     // 2. Selection & annotation layers.
-    if let Some(sel) = session.selection() {
+    if !locked_elsewhere && let Some(sel) = session.selection() {
         let sel_rect = sel.rect();
 
         // 2a. Clip annotations to the active selection rectangle.
         p = p.save().begin_path().rect(to_bounds(sel_rect)).clip();
 
-        // Spotlight dim layer (if any committed or draft Spotlight exists).
-        p = paint_spotlights(p, sel_rect, annotations.items(), draft.as_ref());
+        // Spotlight dim layer (committed cutouts, draft cutout, or live tool preview).
+        p = paint_spotlights(
+            p,
+            sel_rect,
+            annotations.items(),
+            draft.as_ref(),
+            active_spotlight_dim,
+        );
 
         // Committed annotations (skipping text currently open in the inline editor).
         for (idx, shape) in annotations.items().iter().enumerate() {
@@ -132,7 +149,7 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
             ctrl.display.scale_factor,
             ctrl.safe_area_insets(),
         );
-    } else if let Some(snap) = session.hovered_snap() {
+    } else if !locked_elsewhere && let Some(snap) = session.hovered_snap() {
         // Smart Snap highlight border (`#60A5FA` @ 93% alpha, 1px).
         let hover_border: Hsla = if ctrl.mode == OverlayMode::Record {
             rgba(0xFF3B30EE).into()
@@ -148,7 +165,8 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
     }
 
     // 3. Circular 11x11 Pixel Loupe when hovering or actively dragging/resizing a selection.
-    let show_loupe = pointer_inside
+    let show_loupe = !locked_elsewhere
+        && pointer_inside
         && matches!(
             session.phase(),
             CapturePhase::HoverSnap
@@ -304,9 +322,10 @@ fn paint_spotlights(
     sel_rect: LogicalRect,
     committed: &[std::sync::Arc<AnnotationShape>],
     draft: Option<&AnnotationShape>,
+    active_spotlight_dim: Option<f64>,
 ) -> Painter {
     let mut holes: Vec<LogicalRect> = Vec::new();
-    let mut dim_opacity: f64 = 0.0;
+    let mut dim_opacity: Option<f64> = None;
 
     for shape in committed {
         if let AnnotationShape::Spotlight {
@@ -315,7 +334,7 @@ fn paint_spotlights(
         } = shape.as_ref()
         {
             holes.push(*rect);
-            dim_opacity = dim_opacity.max(*d);
+            dim_opacity = Some(dim_opacity.map_or(*d, |cur| cur.max(*d)));
         }
     }
     if let Some(AnnotationShape::Spotlight {
@@ -326,14 +345,14 @@ fn paint_spotlights(
         let norm = normalize_signed_rect(*rect);
         if norm.width >= 2.0 && norm.height >= 2.0 {
             holes.push(norm);
-            dim_opacity = dim_opacity.max(*d);
+            dim_opacity = Some(dim_opacity.map_or(*d, |cur| cur.max(*d)));
         }
     }
-    if holes.is_empty() {
+    let Some(effective_dim) = dim_opacity.or(active_spotlight_dim) else {
         return p;
-    }
+    };
 
-    let alpha = (dim_opacity.clamp(0.15, 0.85) * 255.0).round() as u8;
+    let alpha = (effective_dim.clamp(0.15, 0.85) * 255.0).round() as u8;
     p = p
         .save()
         .fill_color(to_hsla_alpha(RgbaColor::new(0, 0, 0, 255), alpha))
@@ -344,10 +363,12 @@ fn paint_spotlights(
     }
     p = p.fill_with(FillRule::EvenOdd);
 
-    // Subtle bright frame around each spotlight cutout.
-    p = p.stroke_color(rgba(0xFFFFFF66)).line_width(px(1.0));
-    for hole in &holes {
-        p = p.stroke_rect(to_bounds(*hole));
+    if !holes.is_empty() {
+        // Subtle bright frame around each spotlight cutout.
+        p = p.stroke_color(rgba(0xFFFFFF66)).line_width(px(1.0));
+        for hole in &holes {
+            p = p.stroke_rect(to_bounds(*hole));
+        }
     }
     p.restore()
 }
