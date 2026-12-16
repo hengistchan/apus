@@ -46,11 +46,18 @@ jobs:
 
       - name: Resolve release version
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid release tag format: ${TAG}"
+            exit 1
           fi
           VERSION="${TAG#v}"
           CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
@@ -143,11 +150,18 @@ jobs:
 
       - name: Resolve tag & prerelease flag
         id: release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid release tag format: ${TAG}"
+            exit 1
           fi
           PRERELEASE="false"
           if echo "$TAG" | grep -qE "-(alpha|beta|rc)"; then
@@ -206,8 +220,10 @@ jobs:
             if ! echo "$SIG" | grep -Eq '^[0-9a-f]{128}$'; then
               echo "::warning::Updater signature missing or malformed for ${ARCH}; in-app update will be unavailable."
             fi
-            # Permanent version-less download link must resolve.
-            curl -fsSIL -o /dev/null "https://github.com/${{ github.repository }}/releases/latest/download/Captr-macos-${ARCH}.dmg"
+            # Permanent version-less download link must resolve for stable releases.
+            if [ "${{ steps.release.outputs.prerelease }}" = "false" ]; then
+              curl -fsSIL -o /dev/null "https://github.com/${{ github.repository }}/releases/latest/download/Captr-macos-${ARCH}.dmg"
+            fi
           done
           echo "All release assets verified."
 

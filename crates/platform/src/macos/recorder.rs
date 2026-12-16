@@ -609,47 +609,59 @@ fn read_mp4_frames_in_range(
                         return Ok(true);
                     };
 
-                    CVPixelBufferLockBaseAddress(&img_buf, CVPixelBufferLockFlags::ReadOnly);
-                    let src_w = CVPixelBufferGetWidth(&img_buf) as u32;
-                    let src_h = CVPixelBufferGetHeight(&img_buf) as u32;
-                    let bpr = CVPixelBufferGetBytesPerRow(&img_buf);
-                    let base = CVPixelBufferGetBaseAddress(&img_buf);
-
                     let converted =
-                        if !base.is_null() && src_w > 0 && src_h > 0 && bpr >= (src_w as usize) * 4
+                        if CVPixelBufferLockBaseAddress(&img_buf, CVPixelBufferLockFlags::ReadOnly)
+                            == 0
                         {
-                            let out_size = *resolved_out_size.get_or_insert_with(|| {
-                                let target = hw_target.unwrap_or_else(|| {
-                                    even_physical_dimensions(compute_gif_output_size(
-                                        PhysicalSize::new(src_w, src_h),
-                                        scale_factor,
-                                        max_width,
-                                    ))
+                            let src_w = CVPixelBufferGetWidth(&img_buf) as u32;
+                            let src_h = CVPixelBufferGetHeight(&img_buf) as u32;
+                            let bpr = CVPixelBufferGetBytesPerRow(&img_buf);
+                            let base = CVPixelBufferGetBaseAddress(&img_buf);
+
+                            let frame = if !base.is_null()
+                                && src_w > 0
+                                && src_h > 0
+                                && bpr >= (src_w as usize) * 4
+                            {
+                                let out_size = *resolved_out_size.get_or_insert_with(|| {
+                                    let target = hw_target.unwrap_or_else(|| {
+                                        even_physical_dimensions(compute_gif_output_size(
+                                            PhysicalSize::new(src_w, src_h),
+                                            scale_factor,
+                                            max_width,
+                                        ))
+                                    });
+                                    let hw_scaled = src_w == target.width && src_h == target.height;
+                                    tracing::info!(
+                                        src_w,
+                                        src_h,
+                                        target_w = target.width,
+                                        target_h = target.height,
+                                        hw_scaled,
+                                        "AVAssetReader GIF decode dimensions"
+                                    );
+                                    target
                                 });
-                                let hw_scaled = src_w == target.width && src_h == target.height;
-                                tracing::info!(
-                                    src_w,
-                                    src_h,
-                                    target_w = target.width,
-                                    target_h = target.height,
-                                    hw_scaled,
-                                    "AVAssetReader GIF decode dimensions"
-                                );
-                                target
-                            });
-                            let total_len = bpr.saturating_mul(src_h as usize);
-                            let src_slice =
-                                std::slice::from_raw_parts(base.cast::<u8>(), total_len);
-                            resize_bgra_strided_to_rgba(
-                                src_slice,
-                                PhysicalSize::new(src_w, src_h),
-                                bpr,
-                                out_size,
-                            )
+                                let total_len = bpr.saturating_mul(src_h as usize);
+                                let src_slice =
+                                    std::slice::from_raw_parts(base.cast::<u8>(), total_len);
+                                resize_bgra_strided_to_rgba(
+                                    src_slice,
+                                    PhysicalSize::new(src_w, src_h),
+                                    bpr,
+                                    out_size,
+                                )
+                            } else {
+                                None
+                            };
+                            CVPixelBufferUnlockBaseAddress(
+                                &img_buf,
+                                CVPixelBufferLockFlags::ReadOnly,
+                            );
+                            frame
                         } else {
                             None
                         };
-                    CVPixelBufferUnlockBaseAddress(&img_buf, CVPixelBufferLockFlags::ReadOnly);
 
                     if let Some(img) = converted {
                         let rel = ((pts_ms - start_ms as f64) / span_ms).clamp(0.0, 1.0) as f32;
