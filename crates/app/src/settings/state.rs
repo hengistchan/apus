@@ -62,6 +62,7 @@ pub(crate) struct PrefsState {
     pub screen_recording_granted: Signal<bool>,
     pub accessibility_granted: Signal<bool>,
     pub microphone_granted: Signal<bool>,
+    pub microphone_requesting: Signal<bool>,
     update_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     /// Monotonic sequence number guarding async update install / cancel races.
     update_seq: Signal<u64>,
@@ -105,6 +106,7 @@ impl PrefsState {
             screen_recording_granted: signal(screen_ok),
             accessibility_granted: signal(ax_ok),
             microphone_granted: signal(mic_ok),
+            microphone_requesting: signal(false),
             update_cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             update_seq: signal(0),
             hotkey_suspension: Arc::new(Mutex::new(None)),
@@ -155,6 +157,16 @@ impl PrefsState {
                 self.refresh_permission_statuses();
             }
         }
+    }
+
+    /// Advances to the next Preferences tab (wrapping around).
+    pub(crate) fn select_next_tab(&self) {
+        self.select_tab(self.active_tab.get_untracked().next());
+    }
+
+    /// Moves to the previous Preferences tab (wrapping around).
+    pub(crate) fn select_prev_tab(&self) {
+        self.select_tab(self.active_tab.get_untracked().prev());
     }
 
     /// Re-queries Screen Recording, Accessibility, and Microphone statuses.
@@ -332,6 +344,20 @@ impl PrefsState {
             return;
         }
 
+        if mods.is_empty() {
+            match key_lower.as_str() {
+                "arrowleft" | "left" => {
+                    self.select_prev_tab();
+                    return;
+                }
+                "arrowright" | "right" => {
+                    self.select_next_tab();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if event.modifiers.cmd {
             match key_lower.as_str() {
                 "1" => self.select_tab(PreferencesTab::General),
@@ -447,8 +473,12 @@ impl PrefsState {
             |p| p.display().to_string(),
         );
         self.bridge.copy_text(dir.clone());
-        self.status_note
-            .set(Some(format!("Copied {}", shorten_home_path(&dir))));
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        self.status_note.set(Some(format!(
+            "{} {}",
+            strings(lang).prefs_copied_dir,
+            shorten_home_path(&dir)
+        )));
     }
 
     /// Checks GitHub Releases off-thread for a newer signed release.
@@ -630,14 +660,30 @@ impl PrefsState {
             .set(Some(strings(lang).note_ax_prompted.to_string()));
     }
 
-    /// Requests Microphone permission or refreshes status if already granted.
+    /// Requests Microphone permission off-thread so the UI never blocks on macOS's
+    /// synchronous AVFoundation authorization prompt, then publishes updated status.
     pub(crate) fn request_microphone(&self) {
-        if let Some(services) = &self.bridge.services {
-            if services.permissions.microphone_status() != PermissionStatus::Granted {
-                let _ = services.permissions.request_microphone();
-            }
+        let Some(services) = self.bridge.services.clone() else {
+            return;
+        };
+        if services.permissions.microphone_status() == PermissionStatus::Granted {
             self.refresh_permission_statuses();
+            return;
         }
+        if self.microphone_requesting.get_untracked() {
+            return;
+        }
+        self.microphone_requesting.set(true);
+        let state = self.clone();
+        let owner = self.owner;
+        self.spawn_in_window(async move {
+            let perms = Arc::clone(&services.permissions);
+            let _ = blocking(move || perms.request_microphone()).await;
+            if owner.is_live() {
+                state.microphone_requesting.set(false);
+                state.refresh_permission_statuses();
+            }
+        });
     }
 
     /// Clears stale macOS TCC permission records for Captr.

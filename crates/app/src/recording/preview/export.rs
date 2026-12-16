@@ -1,0 +1,752 @@
+//! Background GIF prebake pipeline, MP4/GIF trimming & export, clipboard copy,
+//! file dialogs, and temp-file ownership tracking for the Preview modal.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use captr_core::recording::{RecordingFormat, TrimRange, default_recording_filename};
+use captr_platform::{
+    GifExportOptions, export_mp4_to_gif, open_file_in_default_app, trim_recording,
+};
+use nsh_core::prelude::{blocking, open_path, reveal_path, timer};
+
+use super::{GifQualityPreset, PREBAKE_DEBOUNCE, PREBAKE_MAX_DURATION_MS, PreviewController};
+use crate::i18n::{resolve_language, strings};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum PrebakedGifState {
+    Idle,
+    Running {
+        seq: u64,
+        range: TrimRange,
+        fps: u32,
+        max_width: u32,
+        progress: f32,
+    },
+    Ready {
+        range: TrimRange,
+        fps: u32,
+        max_width: u32,
+        path: PathBuf,
+        file_size_bytes: u64,
+    },
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum PendingGifAction {
+    Save(PathBuf),
+    Copy,
+}
+
+/// Formats a byte count into a compact human-readable file size string.
+#[must_use]
+pub(crate) fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Tracks temporary recording/export files owned by a Preview session so
+/// retaining one file (e.g. a trimmed MP4 copied to the clipboard) never leaks
+/// sibling temp files (such as the untrimmed original recording).
+#[derive(Clone, Default)]
+pub(super) struct TempFileRegistry {
+    inner: Arc<Mutex<TempFileRegistryInner>>,
+}
+
+#[derive(Default)]
+struct TempFileRegistryInner {
+    owned: Vec<PathBuf>,
+    retained: HashSet<PathBuf>,
+}
+
+impl TempFileRegistry {
+    pub(super) fn track(&self, path: PathBuf) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.owned.contains(&path) {
+            guard.owned.push(path);
+        }
+    }
+
+    pub(super) fn retain(&self, path: &Path) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retained.insert(path.to_path_buf());
+    }
+
+    pub(super) fn unretain(&self, path: &Path) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retained.remove(path);
+    }
+
+    pub(super) fn remove_unretained(&self, path: &Path) {
+        let should_delete = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.owned.retain(|p| p != path);
+            !guard.retained.contains(path)
+        };
+        if should_delete {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub(super) fn cleanup_all(&self) {
+        let to_delete = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retained = &guard.retained;
+            let doomed: Vec<PathBuf> = guard
+                .owned
+                .iter()
+                .filter(|p| !retained.contains(*p))
+                .cloned()
+                .collect();
+            guard.owned.clear();
+            doomed
+        };
+        for path in to_delete {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub(super) fn discard_all(&self) {
+        let to_delete = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retained.clear();
+            std::mem::take(&mut guard.owned)
+        };
+        for path in to_delete {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl PreviewController {
+    pub(super) fn cancel_and_cleanup_prebaked_gif(&self) {
+        self.prebake_seq.fetch_add(1, Ordering::SeqCst);
+        self.pending_gif_action.set(None);
+        if let Ok(mut slot) = self.prebake_cancel.lock()
+            && let Some(flag) = slot.take()
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let prev = self.prebaked_gif.get_untracked();
+        self.prebaked_gif.set(PrebakedGifState::Idle);
+        if let PrebakedGifState::Ready { path, .. } = prev {
+            self.temp_files.remove_unretained(&path);
+        }
+    }
+
+    pub(super) fn is_eligible_for_speculative_prebake(&self) -> bool {
+        self.format.get_untracked() == RecordingFormat::Gif
+            && self.trim.get_untracked().duration_ms() <= PREBAKE_MAX_DURATION_MS
+    }
+
+    pub(super) fn schedule_speculative_prebake(&self, delay: Duration) {
+        if self.exporting.get_untracked() {
+            return;
+        }
+        self.cancel_and_cleanup_prebaked_gif();
+        if !self.is_eligible_for_speculative_prebake() {
+            return;
+        }
+        let my_seq = self.prebake_seq.load(Ordering::SeqCst);
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            timer(delay).await;
+            if ctrl.alive.load(Ordering::Acquire)
+                && ctrl.prebake_seq.load(Ordering::SeqCst) == my_seq
+                && ctrl.is_eligible_for_speculative_prebake()
+                && !ctrl.exporting.get_untracked()
+            {
+                ctrl.start_prebake_gif();
+            }
+        });
+    }
+
+    pub(super) fn start_prebake_gif(&self) {
+        self.cancel_and_cleanup_prebaked_gif();
+        let seq = self.prebake_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let range = self.trim.get_untracked();
+        let fps = self.gif_fps.get_untracked();
+        let max_width = self.gif_quality.get_untracked().max_width();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut slot) = self.prebake_cancel.lock() {
+            *slot = Some(Arc::clone(&cancel));
+        }
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let pid = std::process::id();
+        let dst = std::env::temp_dir().join(format!("captr-prebaked-{pid}-{ts}-{seq}.gif"));
+
+        self.prebaked_gif.set(PrebakedGifState::Running {
+            seq,
+            range,
+            fps,
+            max_width,
+            progress: 0.0,
+        });
+
+        let progress_shared = Arc::new(Mutex::new(0.0_f32));
+        let progress_for_bg = Arc::clone(&progress_shared);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_for_poll = Arc::clone(&done_flag);
+
+        let src = self.temp_path.clone();
+        let dst_bg = dst.clone();
+        let cancel_bg = Arc::clone(&cancel);
+        let opts = GifExportOptions {
+            start_ms: range.start_ms,
+            end_ms: range.end_ms,
+            fps,
+            max_width,
+            scale_factor: self.scale_factor,
+        };
+
+        let ctrl_poll = self.clone();
+        self.spawn_in_window(async move {
+            while !done_for_poll.load(Ordering::Acquire) && ctrl_poll.alive.load(Ordering::Acquire)
+            {
+                timer(Duration::from_millis(80)).await;
+                if ctrl_poll.prebake_seq.load(Ordering::SeqCst) != seq {
+                    break;
+                }
+                let p = progress_shared.lock().map(|g| *g).unwrap_or(0.0);
+                ctrl_poll.prebaked_gif.update(|state| {
+                    if let PrebakedGifState::Running {
+                        seq: cur_seq,
+                        progress,
+                        ..
+                    } = state
+                        && *cur_seq == seq
+                    {
+                        *progress = p;
+                    }
+                });
+            }
+        });
+
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            let dst_inner = dst_bg.clone();
+            let res = blocking(move || {
+                export_mp4_to_gif(&src, &dst_inner, opts, &cancel_bg, |p| {
+                    if let Ok(mut guard) = progress_for_bg.lock() {
+                        *guard = p;
+                    }
+                })
+            })
+            .await;
+
+            done_flag.store(true, Ordering::Release);
+
+            if cancel.load(Ordering::Acquire)
+                || !ctrl.alive.load(Ordering::Acquire)
+                || ctrl.prebake_seq.load(Ordering::SeqCst) != seq
+            {
+                let _ = std::fs::remove_file(&dst_bg);
+                return;
+            }
+
+            match res {
+                Ok(Ok(file_size_bytes)) => {
+                    ctrl.temp_files.track(dst_bg.clone());
+                    ctrl.prebaked_gif.set(PrebakedGifState::Ready {
+                        range,
+                        fps,
+                        max_width,
+                        path: dst_bg.clone(),
+                        file_size_bytes,
+                    });
+                    if let Some(action) = ctrl.pending_gif_action.get_untracked() {
+                        ctrl.pending_gif_action.set(None);
+                        ctrl.exporting.set(false);
+                        match action {
+                            PendingGifAction::Save(dest) => {
+                                ctrl.finalize_save_prebaked_gif(dst_bg, dest);
+                            }
+                            PendingGifAction::Copy => {
+                                ctrl.finalize_copy_file(&dst_bg);
+                            }
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = std::fs::remove_file(&dst_bg);
+                    ctrl.exporting.set(false);
+                    ctrl.pending_gif_action.set(None);
+                    let msg = err.to_string();
+                    ctrl.status_note.set(Some(msg.clone()));
+                    ctrl.prebaked_gif.set(PrebakedGifState::Failed(msg));
+                }
+                Err(join_err) => {
+                    let _ = std::fs::remove_file(&dst_bg);
+                    ctrl.exporting.set(false);
+                    ctrl.pending_gif_action.set(None);
+                    let msg = join_err.to_string();
+                    ctrl.status_note.set(Some(msg.clone()));
+                    ctrl.prebaked_gif.set(PrebakedGifState::Failed(msg));
+                }
+            }
+        });
+    }
+
+    pub(super) fn set_export_format(&self, next: RecordingFormat) {
+        if self.format.get_untracked() == next || self.exporting.get_untracked() {
+            return;
+        }
+        self.format.set(next);
+        self.status_note.set(None);
+        self.sync_audio_mute();
+        match next {
+            RecordingFormat::Mp4 => self.cancel_and_cleanup_prebaked_gif(),
+            RecordingFormat::Gif => self.schedule_speculative_prebake(PREBAKE_DEBOUNCE),
+        }
+    }
+
+    pub(super) fn set_gif_fps(&self, fps: u32) {
+        if self.gif_fps.get_untracked() == fps || self.exporting.get_untracked() {
+            return;
+        }
+        self.gif_fps.set(fps);
+        if self.format.get_untracked() == RecordingFormat::Gif {
+            self.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
+        }
+    }
+
+    pub(super) fn set_gif_quality(&self, quality: GifQualityPreset) {
+        if self.gif_quality.get_untracked() == quality || self.exporting.get_untracked() {
+            return;
+        }
+        self.gif_quality.set(quality);
+        if self.format.get_untracked() == RecordingFormat::Gif {
+            self.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
+        }
+    }
+
+    fn finalize_save_prebaked_gif(&self, gif_path: PathBuf, dest: PathBuf) {
+        self.audio.close();
+        if std::fs::rename(&gif_path, &dest).is_ok() {
+            tracing::info!(path = %dest.display(), "saved prebaked GIF to disk");
+            self.temp_files.retain(&gif_path);
+            self.saved_output_path.set(Some(dest));
+            self.bridge.close_recording();
+            return;
+        }
+        self.exporting.set(true);
+        self.temp_files.retain(&gif_path);
+        let gif_path_err = gif_path.clone();
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            let dst_bg = dest.clone();
+            let res = blocking(move || {
+                std::fs::copy(&gif_path, &dst_bg)?;
+                let _ = std::fs::remove_file(&gif_path);
+                Ok::<_, std::io::Error>(())
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    tracing::info!(path = %dest.display(), "saved prebaked GIF across volumes");
+                    ctrl.exporting.set(false);
+                    ctrl.saved_output_path.set(Some(dest));
+                    ctrl.bridge.close_recording();
+                }
+                Ok(Err(err)) => {
+                    ctrl.exporting.set(false);
+                    ctrl.temp_files.unretain(&gif_path_err);
+                    ctrl.status_note.set(Some(err.to_string()));
+                }
+                Err(err) => {
+                    ctrl.exporting.set(false);
+                    ctrl.temp_files.unretain(&gif_path_err);
+                    ctrl.status_note.set(Some(err.to_string()));
+                }
+            }
+        });
+    }
+
+    fn finalize_copy_file(&self, path: &Path) {
+        self.audio.close();
+        let copy_res = if let Some(services) = self.bridge.services.as_ref() {
+            services
+                .clipboard
+                .write_file_url(path)
+                .map_err(|e| e.to_string())
+        } else {
+            self.bridge.copy_text(path.display().to_string());
+            Ok(())
+        };
+
+        match copy_res {
+            Ok(()) => {
+                self.temp_files.retain(path);
+                self.bridge.close_recording();
+            }
+            Err(err) => {
+                self.status_note.set(Some(err));
+            }
+        }
+    }
+
+    pub(super) fn save_to_path(&self, dest: PathBuf) {
+        if self.exporting.get_untracked() {
+            return;
+        }
+        if let Some(parent) = dest.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            self.status_note.set(Some(err.to_string()));
+            return;
+        }
+
+        let format = self.format.get_untracked();
+        let trim = self.trim.get_untracked();
+        let total_ms = self.total_ms.get_untracked();
+        let fps = self.gif_fps.get_untracked();
+        let max_width = self.gif_quality.get_untracked().max_width();
+
+        if format == RecordingFormat::Gif {
+            match self.prebaked_gif.get_untracked() {
+                PrebakedGifState::Ready {
+                    range,
+                    fps: p_fps,
+                    max_width: p_w,
+                    path,
+                    ..
+                } if range == trim && p_fps == fps && p_w == max_width => {
+                    self.finalize_save_prebaked_gif(path, dest);
+                    return;
+                }
+                PrebakedGifState::Running {
+                    range,
+                    fps: p_fps,
+                    max_width: p_w,
+                    ..
+                } if range == trim && p_fps == fps && p_w == max_width => {
+                    self.exporting.set(true);
+                    self.pending_gif_action
+                        .set(Some(PendingGifAction::Save(dest)));
+                    return;
+                }
+                _ => {
+                    self.exporting.set(true);
+                    self.start_prebake_gif();
+                    self.pending_gif_action
+                        .set(Some(PendingGifAction::Save(dest)));
+                    return;
+                }
+            }
+        }
+
+        // MP4 save path
+        if !trim.is_trimmed(total_ms) {
+            self.audio.close();
+            if std::fs::rename(&self.temp_path, &dest).is_ok() {
+                self.temp_files.retain(&self.temp_path);
+                self.saved_output_path.set(Some(dest));
+                self.bridge.close_recording();
+                return;
+            }
+            self.exporting.set(true);
+            self.temp_files.retain(&self.temp_path);
+            let src = self.temp_path.clone();
+            let ctrl = self.clone();
+            self.spawn_in_window(async move {
+                let dst_bg = dest.clone();
+                let res = blocking(move || {
+                    std::fs::copy(&src, &dst_bg)?;
+                    let _ = std::fs::remove_file(&src);
+                    Ok::<_, std::io::Error>(())
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        ctrl.exporting.set(false);
+                        ctrl.saved_output_path.set(Some(dest));
+                        ctrl.bridge.close_recording();
+                    }
+                    Ok(Err(err)) => {
+                        ctrl.exporting.set(false);
+                        ctrl.temp_files.unretain(&ctrl.temp_path);
+                        ctrl.status_note.set(Some(err.to_string()));
+                    }
+                    Err(err) => {
+                        ctrl.exporting.set(false);
+                        ctrl.temp_files.unretain(&ctrl.temp_path);
+                        ctrl.status_note.set(Some(err.to_string()));
+                    }
+                }
+            });
+            return;
+        }
+
+        // Trimmed MP4 save path
+        self.exporting.set(true);
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        self.status_note
+            .set(Some(strings(lang).rec_trimming.to_string()));
+        let src = self.temp_path.clone();
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            let dst_bg = dest.clone();
+            let res = blocking(move || {
+                trim_recording(
+                    &src,
+                    &dst_bg,
+                    RecordingFormat::Mp4,
+                    trim.start_ms,
+                    trim.end_ms,
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    ctrl.audio.close();
+                    ctrl.exporting.set(false);
+                    ctrl.saved_output_path.set(Some(dest));
+                    ctrl.bridge.close_recording();
+                }
+                Ok(Err(err)) => {
+                    ctrl.exporting.set(false);
+                    ctrl.status_note.set(Some(err.to_string()));
+                }
+                Err(err) => {
+                    ctrl.exporting.set(false);
+                    ctrl.status_note.set(Some(err.to_string()));
+                }
+            }
+        });
+    }
+
+    pub(super) fn save_to_default_dir(&self) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let format = self.format.get_untracked();
+        let dir = self.bridge.shared_settings.save_directory();
+        let dest = dir.join(default_recording_filename(format, ts));
+        self.save_to_path(dest);
+    }
+
+    pub(super) fn save_as_dialog(&self) {
+        if self.exporting.get_untracked() {
+            return;
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let format = self.format.get_untracked();
+        let default_name = default_recording_filename(format, ts);
+        let filter_name = format.label();
+        let ext = format.extension();
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            match ctrl
+                .bridge
+                .prompt_save_file(&default_name, filter_name, &[ext])
+                .await
+            {
+                Ok(Some(dest)) => ctrl.save_to_path(dest),
+                Ok(None) => {}
+                Err(err) => ctrl.status_note.set(Some(err)),
+            }
+        });
+    }
+
+    pub(super) fn copy_to_clipboard(&self) {
+        if self.exporting.get_untracked() {
+            return;
+        }
+        let format = self.format.get_untracked();
+        let trim = self.trim.get_untracked();
+        let total_ms = self.total_ms.get_untracked();
+        let fps = self.gif_fps.get_untracked();
+        let max_width = self.gif_quality.get_untracked().max_width();
+
+        if format == RecordingFormat::Gif {
+            match self.prebaked_gif.get_untracked() {
+                PrebakedGifState::Ready {
+                    range,
+                    fps: p_fps,
+                    max_width: p_w,
+                    path,
+                    ..
+                } if range == trim && p_fps == fps && p_w == max_width => {
+                    self.finalize_copy_file(&path);
+                    return;
+                }
+                PrebakedGifState::Running {
+                    range,
+                    fps: p_fps,
+                    max_width: p_w,
+                    ..
+                } if range == trim && p_fps == fps && p_w == max_width => {
+                    self.exporting.set(true);
+                    self.pending_gif_action.set(Some(PendingGifAction::Copy));
+                    return;
+                }
+                _ => {
+                    self.exporting.set(true);
+                    self.start_prebake_gif();
+                    self.pending_gif_action.set(Some(PendingGifAction::Copy));
+                    return;
+                }
+            }
+        }
+
+        if !trim.is_trimmed(total_ms) {
+            self.finalize_copy_file(&self.temp_path);
+            return;
+        }
+
+        self.exporting.set(true);
+        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        self.status_note
+            .set(Some(strings(lang).rec_trimming.to_string()));
+        let src = self.temp_path.clone();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let trimmed_path = std::env::temp_dir().join(format!("captr-trimmed-{ts}.mp4"));
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            let trimmed_bg = trimmed_path.clone();
+            let res = blocking(move || {
+                trim_recording(
+                    &src,
+                    &trimmed_bg,
+                    RecordingFormat::Mp4,
+                    trim.start_ms,
+                    trim.end_ms,
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    ctrl.exporting.set(false);
+                    if !ctrl.alive.load(Ordering::Acquire) {
+                        let _ = std::fs::remove_file(&trimmed_path);
+                        return;
+                    }
+                    ctrl.temp_files.track(trimmed_path.clone());
+                    ctrl.finalize_copy_file(&trimmed_path);
+                }
+                Ok(Err(err)) => {
+                    let _ = std::fs::remove_file(&trimmed_path);
+                    ctrl.exporting.set(false);
+                    ctrl.status_note.set(Some(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&trimmed_path);
+                    ctrl.exporting.set(false);
+                    ctrl.status_note.set(Some(err.to_string()));
+                }
+            }
+        });
+    }
+
+    pub(super) fn current_preview_file(&self) -> PathBuf {
+        if let Some(saved) = self.saved_output_path.get_untracked() {
+            return saved;
+        }
+        let current_trim = self.trim.get_untracked();
+        if self.format.get_untracked() == RecordingFormat::Gif
+            && let PrebakedGifState::Ready { path, range, .. } = self.prebaked_gif.get_untracked()
+            && range == current_trim
+        {
+            return path;
+        }
+        self.temp_path.clone()
+    }
+
+    pub(super) fn open_in_player(&self) {
+        let target = self.current_preview_file();
+        if open_file_in_default_app(&target).is_err() {
+            let path_fallback = target.clone();
+            self.spawn_in_window(async move {
+                let _ = open_path(path_fallback).await;
+            });
+        }
+    }
+
+    pub(super) fn reveal_in_finder(&self) {
+        let target = self.current_preview_file();
+        self.spawn_in_window(async move {
+            let _ = reveal_path(target).await;
+        });
+    }
+
+    pub(super) fn discard_and_close(&self) {
+        self.audio.close();
+        self.cancel_and_cleanup_prebaked_gif();
+        self.temp_files.discard_all();
+        self.bridge.close_recording();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_size_formatting_covers_bytes_kb_and_mb() {
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2_048), "2 KB");
+        assert_eq!(format_file_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn temp_file_registry_retains_trimmed_copy_and_cleans_original() {
+        let dir = std::env::temp_dir().join(format!("captr-test-reg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let original = dir.join("orig.mp4");
+        let trimmed = dir.join("trimmed.mp4");
+        let _ = std::fs::write(&original, b"orig");
+        let _ = std::fs::write(&trimmed, b"trim");
+
+        let reg = TempFileRegistry::default();
+        reg.track(original.clone());
+        reg.track(trimmed.clone());
+        reg.retain(&trimmed);
+        reg.cleanup_all();
+
+        assert!(
+            !original.exists(),
+            "unretained original temp MP4 should be deleted"
+        );
+        assert!(
+            trimmed.exists(),
+            "retained trimmed copy should remain for clipboard"
+        );
+        let _ = std::fs::remove_file(&trimmed);
+        let _ = std::fs::remove_dir(&dir);
+    }
+}

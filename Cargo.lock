@@ -283,6 +283,7 @@ version = "0.0.13"
 dependencies = [
  "captr-core",
  "captr-platform",
+ "criterion",
  "nsh-base",
  "nsh-core",
  "nsh-engine",

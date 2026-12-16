@@ -1,0 +1,502 @@
+//! Audio playback synchronization, background frame stream decoding, and video
+//! stage rendering for the post-recording Preview modal.
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use captr_core::recording::{RecordingFormat, TrimRange};
+use captr_platform::{PreviewAudioPlayer, load_recording_preview_stream};
+use nsh_core::element::ImageSrc;
+use nsh_core::prelude::{
+    AnyElement, Interactive, IntoElement, ParentElement, PressEvent, ResizeMode, Signal, Styled,
+    blocking, cleanup, image, px, set_interval, text, view, when,
+};
+
+use super::PreviewController;
+use super::timeline::TrimDragTarget;
+use crate::i18n::{resolve_language, strings};
+use crate::theme::SurfaceTheme;
+
+pub(super) const PREVIEW_DECODE_MAX_WIDTH: u32 = 640;
+pub(super) const PREVIEW_DECODE_MAX_FRAMES: usize = 60;
+/// Hard heap budget (96 MiB) for decoded RGBA8 preview frames as a safety
+/// backstop; `640×640×4 × 60 = 93.75 MiB` fits worst-case square recordings
+/// across the full timeline without mid-video truncation.
+const PREVIEW_MAX_MEMORY_BYTES: usize = 96 * 1024 * 1024;
+const SEEK_SYNC_COOLDOWN: Duration = Duration::from_millis(180);
+
+/// Supported preview playback speed presets.
+pub(crate) const PLAYBACK_RATES: [f32; 4] = [0.5, 1.0, 1.5, 2.0];
+
+/// Returns the next playback rate preset after `current`.
+#[must_use]
+pub(crate) fn next_playback_rate(current: f32) -> f32 {
+    let idx = PLAYBACK_RATES
+        .iter()
+        .position(|&r| (r - current).abs() < 0.05)
+        .unwrap_or(1);
+    PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.len()]
+}
+
+/// Formats a playback speed multiplier as a compact pill label (e.g. `"1×"`, `"1.5×"`).
+#[must_use]
+pub(crate) fn format_playback_rate(rate: f32) -> String {
+    if (rate - rate.round()).abs() < 0.01 {
+        format!("{}×", rate.round() as u32)
+    } else {
+        format!("{rate:.1}×")
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct DecodedPreviewFrame {
+    pub(super) timestamp_ms: u64,
+    pub(super) src: ImageSrc,
+}
+
+/// Thread-safe handle wrapping [`PreviewAudioPlayer`] with seek cooldown
+/// tracking so async AVFoundation seeks never fight the 30Hz UI scrubber.
+#[derive(Clone, Default)]
+pub(super) struct AudioSyncController {
+    player: Arc<Mutex<Option<PreviewAudioPlayer>>>,
+    last_seek_at: Arc<Mutex<Option<Instant>>>,
+}
+
+impl AudioSyncController {
+    pub(super) fn attach(
+        &self,
+        player: PreviewAudioPlayer,
+        playing: bool,
+        pos_ms: u64,
+        muted: bool,
+        rate: f32,
+    ) {
+        player.set_muted(muted);
+        player.set_rate(rate);
+        player.seek_ms(pos_ms);
+        if playing {
+            player.play();
+        } else {
+            player.pause();
+        }
+        if let Ok(mut slot) = self.player.lock() {
+            *slot = Some(player);
+        }
+        if let Ok(mut ts) = self.last_seek_at.lock() {
+            *ts = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn play(&self) {
+        if let Ok(guard) = self.player.lock()
+            && let Some(player) = guard.as_ref()
+        {
+            player.play();
+        }
+    }
+
+    pub(super) fn pause(&self) {
+        if let Ok(guard) = self.player.lock()
+            && let Some(player) = guard.as_ref()
+        {
+            player.pause();
+        }
+    }
+
+    pub(super) fn seek_ms(&self, ms: u64) {
+        if let Ok(mut ts) = self.last_seek_at.lock() {
+            *ts = Some(Instant::now());
+        }
+        if let Ok(guard) = self.player.lock()
+            && let Some(player) = guard.as_ref()
+        {
+            player.seek_ms(ms);
+        }
+    }
+
+    pub(super) fn set_muted(&self, muted: bool) {
+        if let Ok(guard) = self.player.lock()
+            && let Some(player) = guard.as_ref()
+        {
+            player.set_muted(muted);
+        }
+    }
+
+    pub(super) fn set_rate(&self, rate: f32) {
+        if let Ok(guard) = self.player.lock()
+            && let Some(player) = guard.as_ref()
+        {
+            player.set_rate(rate);
+        }
+    }
+
+    pub(super) fn current_time_ms_if_settled(&self) -> Option<u64> {
+        let in_cooldown = self
+            .last_seek_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < SEEK_SYNC_COOLDOWN);
+        if in_cooldown {
+            return None;
+        }
+        let guard = self.player.lock().ok()?;
+        guard.as_ref()?.current_time_ms()
+    }
+
+    pub(super) fn close(&self) {
+        if let Ok(mut guard) = self.player.lock()
+            && let Some(player) = guard.take()
+        {
+            player.pause();
+            drop(player);
+        }
+    }
+}
+
+/// Binary-searches `timestamps_ms` (sorted ascending) for the frame index active at `pos_ms`.
+#[must_use]
+pub(crate) fn frame_index_for_time(timestamps_ms: &[u64], pos_ms: u64) -> Option<usize> {
+    if timestamps_ms.is_empty() {
+        return None;
+    }
+    let idx = timestamps_ms.partition_point(|&ts| ts <= pos_ms);
+    Some(idx.saturating_sub(1))
+}
+
+/// Advances the playhead by `dt_ms * rate`, keeping it within `trim` and
+/// reconciling drift against an optional live audio clock (`audio_ms`).
+/// Returns `(next_pos_ms, looped_to_start)`.
+#[must_use]
+pub(crate) fn advance_playhead_step(
+    current_ms: u64,
+    dt_ms: u64,
+    rate: f32,
+    trim: TrimRange,
+    audio_ms: Option<u64>,
+) -> (u64, bool) {
+    if trim.duration_ms() == 0 {
+        return (current_ms, false);
+    }
+    if let Some(a_ms) = audio_ms {
+        if a_ms >= trim.end_ms.saturating_sub(15) || a_ms < trim.start_ms.saturating_sub(150) {
+            return (trim.start_ms, true);
+        }
+        if (a_ms as i64 - current_ms as i64).abs() > 140 && a_ms >= trim.start_ms {
+            return (a_ms.clamp(trim.start_ms, trim.end_ms), false);
+        }
+    }
+    let scaled_dt = ((dt_ms as f64) * f64::from(rate.clamp(0.25, 4.0))).round() as u64;
+    let next = current_ms.saturating_add(scaled_dt.max(1));
+    if next >= trim.end_ms || next < trim.start_ms {
+        (trim.start_ms, true)
+    } else {
+        (next, false)
+    }
+}
+
+/// Starts off-thread video frame decoding, `PreviewAudioPlayer` initialization,
+/// and the 30Hz playback & frame-ingestion tick loop.
+pub(super) fn start_preview_playback(
+    ctrl: &PreviewController,
+    frames: Signal<Vec<DecodedPreviewFrame>>,
+    frame_timestamps: Signal<Vec<u64>>,
+    drag_target: Signal<Option<TrimDragTarget>>,
+) {
+    let incoming_frames: Arc<Mutex<Vec<DecodedPreviewFrame>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Off-thread streaming video frame decoder.
+    {
+        let path_bg = ctrl.temp_path.clone();
+        let alive_bg = Arc::clone(&ctrl.alive);
+        let queue_bg = Arc::clone(&incoming_frames);
+        let ctrl_decode = ctrl.clone();
+        ctrl.spawn_in_window(async move {
+            let res = blocking(move || {
+                let mut cursor_ms = 0u64;
+                let mut decoded_bytes: usize = 0;
+                load_recording_preview_stream(
+                    &path_bg,
+                    PREVIEW_DECODE_MAX_WIDTH,
+                    PREVIEW_DECODE_MAX_FRAMES,
+                    |pf| {
+                        if !alive_bg.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let expected = usize::try_from(pf.size.width).ok().and_then(|w| {
+                            usize::try_from(pf.size.height)
+                                .ok()
+                                .and_then(|h| w.checked_mul(h)?.checked_mul(4))
+                        });
+                        if pf.size.width > 0
+                            && pf.size.height > 0
+                            && expected == Some(pf.rgba.len())
+                        {
+                            if decoded_bytes.saturating_add(pf.rgba.len())
+                                > PREVIEW_MAX_MEMORY_BYTES
+                            {
+                                return false;
+                            }
+                            decoded_bytes = decoded_bytes.saturating_add(pf.rgba.len());
+                            let src = ImageSrc::rgba(pf.size.width, pf.size.height, pf.rgba);
+                            if let Ok(mut buf) = queue_bg.lock() {
+                                buf.push(DecodedPreviewFrame {
+                                    timestamp_ms: cursor_ms,
+                                    src,
+                                });
+                            }
+                        }
+                        cursor_ms = cursor_ms.saturating_add(pf.delay_ms.max(16));
+                        true
+                    },
+                )
+            })
+            .await;
+
+            ctrl_decode.decoding.set(false);
+            if let Ok(Ok(media_ms)) = res
+                && media_ms > 200
+            {
+                let old_total = ctrl_decode.total_ms.get_untracked();
+                let prev_trim = ctrl_decode.trim.get_untracked();
+                ctrl_decode.total_ms.set(media_ms);
+                if !prev_trim.is_trimmed(old_total) {
+                    ctrl_decode.trim.set(TrimRange::full(media_ms));
+                } else {
+                    ctrl_decode.trim.update(|t| {
+                        t.end_ms = t.end_ms.min(media_ms);
+                        t.start_ms = t.start_ms.min(t.end_ms);
+                    });
+                }
+                if ctrl_decode.trim.get_untracked() != prev_trim
+                    && !ctrl_decode.exporting.get_untracked()
+                    && ctrl_decode.format.get_untracked() == RecordingFormat::Gif
+                {
+                    ctrl_decode.schedule_speculative_prebake(super::PREBAKE_DEBOUNCE);
+                }
+            }
+        });
+    }
+
+    // Off-thread `PreviewAudioPlayer` initialization synced to controller state.
+    {
+        let path_audio: PathBuf = ctrl.temp_path.clone();
+        let ctrl_audio = ctrl.clone();
+        let alive_audio = Arc::clone(&ctrl.alive);
+        ctrl.spawn_in_window(async move {
+            let res = blocking(move || PreviewAudioPlayer::open(&path_audio)).await;
+            if !alive_audio.load(Ordering::Acquire) {
+                return;
+            }
+            match res {
+                Ok(Ok(player)) => {
+                    let is_playing =
+                        ctrl_audio.playing.get_untracked() && drag_target.get_untracked().is_none();
+                    let pos_ms = ctrl_audio.playhead_ms.get_untracked();
+                    let muted = ctrl_audio.audio_muted.get_untracked()
+                        || ctrl_audio.format.get_untracked() == RecordingFormat::Gif;
+                    let rate = ctrl_audio.playback_rate.get_untracked();
+                    ctrl_audio
+                        .audio
+                        .attach(player, is_playing, pos_ms, muted, rate);
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "preview audio player unavailable");
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "preview audio init task failed");
+                }
+            }
+        });
+    }
+
+    // 30Hz playback & streamed-frame ingestion loop.
+    let last_tick = Arc::new(Mutex::new(Instant::now()));
+    let queue_for_tick = Arc::clone(&incoming_frames);
+    let ctrl_tick = ctrl.clone();
+    let tick_task = set_interval(Duration::from_millis(33), move || {
+        // Drain newly decoded preview frames so Frame 0 displays immediately.
+        let batch: Vec<DecodedPreviewFrame> = queue_for_tick
+            .lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default();
+        if !batch.is_empty() {
+            let new_ts: Vec<u64> = batch.iter().map(|f| f.timestamp_ms).collect();
+            frames.update(|list| list.extend(batch));
+            frame_timestamps.update(|ts| ts.extend(new_ts));
+        }
+
+        let now = Instant::now();
+        let dt_ms = last_tick
+            .lock()
+            .map(|mut prev| {
+                let dt = now.duration_since(*prev).as_millis() as u64;
+                *prev = now;
+                dt.min(120)
+            })
+            .unwrap_or(33);
+
+        if ctrl_tick.playing.get_untracked() && drag_target.get_untracked().is_none() {
+            let cur_trim = ctrl_tick.trim.get_untracked();
+            if cur_trim.duration_ms() > 0 {
+                let rate = ctrl_tick.playback_rate.get_untracked();
+                let audio_ms = ctrl_tick.audio.current_time_ms_if_settled();
+                let cur_pos = ctrl_tick.playhead_ms.get_untracked();
+                let (next, looped) =
+                    advance_playhead_step(cur_pos, dt_ms, rate, cur_trim, audio_ms);
+                ctrl_tick.playhead_ms.set(next);
+                if looped {
+                    ctrl_tick.audio.seek_ms(next);
+                    ctrl_tick.audio.play();
+                }
+            }
+        }
+    });
+
+    // Cleanup timers, audio player, in-flight transcodes, and temp files on unmount.
+    let ctrl_cleanup = ctrl.clone();
+    let alive_cleanup = Arc::clone(&ctrl.alive);
+    cleanup(move || {
+        tick_task.cancel();
+        alive_cleanup.store(false, Ordering::SeqCst);
+        ctrl_cleanup.audio.close();
+        ctrl_cleanup.cancel_and_cleanup_prebaked_gif();
+        ctrl_cleanup.temp_files.cleanup_all();
+    });
+}
+
+/// Renders the video preview stage (`ImageSrc::rgba` frame stream with click-to-play/pause).
+pub(super) fn build_video_stage(
+    ctrl: &PreviewController,
+    frames: Signal<Vec<DecodedPreviewFrame>>,
+    frame_timestamps: Signal<Vec<u64>>,
+    settings_sig: Signal<captr_core::settings::AppSettings>,
+) -> AnyElement {
+    let playhead_ms = ctrl.playhead_ms;
+    let decoding = ctrl.decoding;
+    let c_click = ctrl.clone();
+    let theme_pref = ctrl.bridge.theme_pref;
+
+    let has_frames = move || !frames.get().is_empty();
+
+    let frame_view = when(has_frames, move || {
+        image(move || {
+            let list = frames.get();
+            let ts = frame_timestamps.get();
+            let pos = playhead_ms.get();
+            if let Some(idx) = frame_index_for_time(&ts, pos)
+                && let Some(frame) = list.get(idx)
+            {
+                return frame.src.clone();
+            }
+            if let Some(first) = list.first() {
+                return first.src.clone();
+            }
+            ImageSrc::rgba(1, 1, vec![0, 0, 0, 0])
+        })
+        .size_full()
+        .object_fit(ResizeMode::Contain)
+    });
+
+    let loading_placeholder = when(
+        move || frames.get().is_empty(),
+        move || {
+            view()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(move || {
+                        let lang = resolve_language(settings_sig.get().language);
+                        let t = strings(lang);
+                        if decoding.get() {
+                            t.rec_preview_loading
+                        } else {
+                            t.rec_preview_ready
+                        }
+                    })
+                    .text_sm()
+                    .text_color(move || {
+                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_muted)
+                    }),
+                )
+        },
+    );
+
+    view()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .bg(move || {
+            if SurfaceTheme::resolve(theme_pref.get()).is_dark {
+                SurfaceTheme::hsla(0x09090BFF)
+            } else {
+                SurfaceTheme::hsla(0xE4E4E7FF)
+            }
+        })
+        .border_1()
+        .border_color(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hairline))
+        .on_press(move |_: &PressEvent| c_click.toggle_play())
+        .child(frame_view)
+        .child(loading_placeholder)
+        .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_index_lookup_selects_latest_frame_at_or_before_timestamp() {
+        assert_eq!(frame_index_for_time(&[], 100), None);
+        let ts = [0, 66, 132, 200, 300];
+        assert_eq!(frame_index_for_time(&ts, 0), Some(0));
+        assert_eq!(frame_index_for_time(&ts, 65), Some(0));
+        assert_eq!(frame_index_for_time(&ts, 66), Some(1));
+        assert_eq!(frame_index_for_time(&ts, 199), Some(2));
+        assert_eq!(frame_index_for_time(&ts, 500), Some(4));
+    }
+
+    #[test]
+    fn playback_rate_cycles_and_formats_cleanly() {
+        assert!((next_playback_rate(0.5) - 1.0).abs() < 0.01);
+        assert!((next_playback_rate(1.0) - 1.5).abs() < 0.01);
+        assert!((next_playback_rate(1.5) - 2.0).abs() < 0.01);
+        assert!((next_playback_rate(2.0) - 0.5).abs() < 0.01);
+        assert_eq!(format_playback_rate(1.0), "1×");
+        assert_eq!(format_playback_rate(1.5), "1.5×");
+        assert_eq!(format_playback_rate(0.5), "0.5×");
+    }
+
+    #[test]
+    fn advance_playhead_respects_rate_and_loops_on_trim_bounds() {
+        let trim = TrimRange {
+            start_ms: 1_000,
+            end_ms: 3_000,
+        };
+        let (pos, looped) = advance_playhead_step(1_200, 33, 2.0, trim, None);
+        assert_eq!(pos, 1_266);
+        assert!(!looped);
+
+        let (pos_wrap, looped_wrap) = advance_playhead_step(2_980, 33, 1.0, trim, None);
+        assert_eq!(pos_wrap, 1_000);
+        assert!(looped_wrap);
+
+        // Audio clock reaching trim end triggers wrap back to trim start.
+        let (pos_audio_end, looped_audio) =
+            advance_playhead_step(2_800, 33, 1.0, trim, Some(2_990));
+        assert_eq!(pos_audio_end, 1_000);
+        assert!(looped_audio);
+
+        // Audio drift > 140ms reconciles playhead smoothly.
+        let (pos_reconcile, looped_reconcile) =
+            advance_playhead_step(1_200, 33, 1.0, trim, Some(1_550));
+        assert_eq!(pos_reconcile, 1_550);
+        assert!(!looped_reconcile);
+    }
+}

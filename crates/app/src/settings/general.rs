@@ -5,18 +5,20 @@ use captr_core::settings::{Hotkey, LanguagePreference, SaveLocation, ThemePrefer
 use captr_platform::UpdateProgress;
 use nsh_base::button;
 use nsh_core::prelude::{
-    AnyElement, ComponentBuilder, IntoElement, ParentElement, Styled, dynamic, px, text, view,
+    AnyElement, ComponentBuilder, IntoElement, ParentElement, Signal, Styled, dynamic, px, text,
+    view, when,
 };
 
 use crate::diagnostics;
 use crate::i18n::{Strings, resolve_language, strings};
+use crate::icons::{ICON_FOLDER, ICON_KEYBOARD};
 
 use super::state::{
     HotkeyTarget, PrefsState, UpdateCheckState, format_save_display, shorten_home_path,
 };
 use super::ui::{
-    ICON_FOLDER, ICON_KEYBOARD, PrefsPalette, caption_text, external_link, form_row, keycap,
-    outline_button, outline_icon_button, primary_button, segment_button, styled_switch, svg_icon,
+    PrefsPalette, caption_text, external_link, form_row, keycap, outline_button,
+    outline_icon_button, primary_button, segment_button, styled_switch, svg_icon,
 };
 
 /// Renders the General Preferences tab reactively.
@@ -30,7 +32,6 @@ pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
         let current = settings_sig.get();
         let lang = resolve_language(current.language);
         let t = strings(lang);
-        let recording = rec_sig.get();
         let launch_enabled = login_sig.get();
 
         let capture_recorder = render_hotkey_recorder(
@@ -38,7 +39,7 @@ pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
             HotkeyTarget::Capture,
             current.capture_hotkey,
             Hotkey::DEFAULT_CAPTURE,
-            recording == Some(HotkeyTarget::Capture),
+            rec_sig,
             t,
         );
         let record_recorder = render_hotkey_recorder(
@@ -46,7 +47,7 @@ pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
             HotkeyTarget::Record,
             current.record_hotkey,
             Hotkey::DEFAULT_RECORD,
-            recording == Some(HotkeyTarget::Record),
+            rec_sig,
             t,
         );
 
@@ -139,7 +140,7 @@ fn render_hotkey_recorder(
     target: HotkeyTarget,
     hotkey: Hotkey,
     default_hotkey: Hotkey,
-    is_recording: bool,
+    rec_sig: Signal<Option<HotkeyTarget>>,
     t: &'static Strings,
 ) -> AnyElement {
     let theme_sig = state.bridge.theme_pref;
@@ -150,17 +151,28 @@ fn render_hotkey_recorder(
     };
 
     let state_click = state.clone();
+    let a11y_label = match target {
+        HotkeyTarget::Capture => t.capture_shortcut,
+        HotkeyTarget::Record => t.record_shortcut,
+    };
+    let hotkey_label = hotkey.display_label();
     let trigger = button()
         .test_id(recorder_id)
+        .focusable(true)
+        .accessibility_label(Some(a11y_label.into()))
         .flex_1()
         .min_w(px(0.0))
         .px(px(8.0))
         .py(px(5.0))
         .rounded_md()
+        .focus_visible(move |s| {
+            s.border_1()
+                .border_color(move || PrefsPalette::resolve(theme_sig.get()).primary_border)
+        })
         .hover(move |s| {
             s.bg(move || {
                 let p = PrefsPalette::resolve(theme_sig.get());
-                if is_recording {
+                if rec_sig.get() == Some(target) {
                     p.primary_tint
                 } else {
                     p.accent
@@ -172,47 +184,50 @@ fn render_hotkey_recorder(
         .justify_between()
         .gap(px(8.0))
         .on_press(move |_: &()| state_click.toggle_recording_hotkey(target))
-        .child(if is_recording {
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(svg_icon(ICON_KEYBOARD, 14.0, move || {
-                    PrefsPalette::resolve(theme_sig.get()).primary
-                }))
-                .child(
-                    text(t.hotkey_press_prompt)
-                        .text_xs()
-                        .text_color(move || PrefsPalette::resolve(theme_sig.get()).primary),
-                )
-                .into_element()
-        } else {
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(svg_icon(ICON_KEYBOARD, 14.0, move || {
-                    PrefsPalette::resolve(theme_sig.get()).muted_foreground
-                }))
-                .child(keycap(hotkey.display_label(), theme_sig))
-                .child(
-                    text(t.hotkey_click_to_record)
-                        .text_xs()
-                        .text_color(move || {
-                            PrefsPalette::resolve(theme_sig.get()).muted_foreground
-                        }),
-                )
-                .into_element()
-        });
+        .child(dynamic(move || {
+            if rec_sig.get() == Some(target) {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(svg_icon(ICON_KEYBOARD, 14.0, move || {
+                        PrefsPalette::resolve(theme_sig.get()).primary
+                    }))
+                    .child(
+                        text(t.hotkey_press_prompt)
+                            .text_xs()
+                            .text_color(move || PrefsPalette::resolve(theme_sig.get()).primary),
+                    )
+                    .into_element()
+            } else {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(svg_icon(ICON_KEYBOARD, 14.0, move || {
+                        PrefsPalette::resolve(theme_sig.get()).muted_foreground
+                    }))
+                    .child(keycap(hotkey_label.clone(), theme_sig))
+                    .child(
+                        text(t.hotkey_click_to_record)
+                            .text_xs()
+                            .text_color(move || {
+                                PrefsPalette::resolve(theme_sig.get()).muted_foreground
+                            }),
+                    )
+                    .into_element()
+            }
+        }));
 
-    let mut row = view()
+    let state_reset = state.clone();
+    view()
         .w_full()
         .p(px(4.0))
         .rounded_lg()
         .border_1()
         .border_color(move || {
             let p = PrefsPalette::resolve(theme_sig.get());
-            if is_recording {
+            if rec_sig.get() == Some(target) {
                 p.primary_border
             } else {
                 p.border
@@ -220,7 +235,7 @@ fn render_hotkey_recorder(
         })
         .bg(move || {
             let p = PrefsPalette::resolve(theme_sig.get());
-            if is_recording {
+            if rec_sig.get() == Some(target) {
                 p.primary_tint
             } else {
                 p.muted
@@ -230,20 +245,17 @@ fn render_hotkey_recorder(
         .items_center()
         .justify_between()
         .gap(px(6.0))
-        .child(trigger);
-
-    if is_custom && !is_recording {
-        let state_reset = state.clone();
-        row = row.child(outline_button(
-            reset_id,
-            t.hotkey_reset,
-            false,
-            theme_sig,
-            move || state_reset.reset_hotkey(target),
-        ));
-    }
-
-    row.into_element()
+        .child(trigger)
+        .child(when(
+            move || is_custom && rec_sig.get() != Some(target),
+            move || {
+                let s = state_reset.clone();
+                outline_button(reset_id, t.hotkey_reset, false, theme_sig, move || {
+                    s.reset_hotkey(target)
+                })
+            },
+        ))
+        .into_element()
 }
 
 fn render_save_location_row(

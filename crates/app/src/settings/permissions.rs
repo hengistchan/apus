@@ -18,6 +18,7 @@ pub(crate) fn render_permissions_tab(state: PrefsState) -> AnyElement {
     let screen_sig = state.screen_recording_granted;
     let ax_sig = state.accessibility_granted;
     let mic_sig = state.microphone_granted;
+    let mic_req_sig = state.microphone_requesting;
 
     dynamic(move || {
         let current = settings_sig.get();
@@ -26,6 +27,7 @@ pub(crate) fn render_permissions_tab(state: PrefsState) -> AnyElement {
         let screen_ok = screen_sig.get();
         let ax_ok = ax_sig.get();
         let mic_ok = mic_sig.get();
+        let mic_requesting = mic_req_sig.get();
 
         let state_screen = state.clone();
         let state_ax_toggle = state.clone();
@@ -153,7 +155,7 @@ pub(crate) fn render_permissions_tab(state: PrefsState) -> AnyElement {
                             .child(outline_button(
                                 "req-microphone",
                                 if mic_ok { t.btn_refresh } else { t.btn_grant },
-                                false,
+                                mic_requesting,
                                 theme_sig,
                                 move || state_mic.request_microphone(),
                             )),

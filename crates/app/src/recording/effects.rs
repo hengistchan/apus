@@ -4,7 +4,10 @@
 //! and a floating frosted-glass Keystroke HUD pill at the bottom of the
 //! recording region, driven by `captr_platform::InputActivityMonitor`.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use captr_core::coords::{LogicalPoint, LogicalRect};
@@ -13,7 +16,7 @@ use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
     AnyElement, FontWeight, IntoElement, Painter, ParentElement, Signal, Styled, canvas, cleanup,
-    dynamic, effect, point, px, rgba, set_interval, signal, size, text, view,
+    dynamic, effect, point, px, rgba, signal, size, spawn, text, timer, view,
 };
 
 use crate::bridge::AppBridge;
@@ -163,6 +166,140 @@ pub fn recording_effects_window(
         .into_element()
 }
 
+#[derive(Default)]
+struct EffectsInputQueue {
+    events: Vec<InputActivityEvent>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+impl EffectsInputQueue {
+    fn push(&mut self, event: InputActivityEvent) {
+        if self.closed {
+            return;
+        }
+        self.events.push(event);
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+/// Future that sleeps at ~0% CPU until [`EffectsInputQueue`] receives an input
+/// event or is closed.
+struct WaitForInputEvents(Arc<Mutex<EffectsInputQueue>>);
+
+impl Future for WaitForInputEvents {
+    type Output = bool;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let Ok(mut guard) = self.0.lock() else {
+            return Poll::Ready(false);
+        };
+        if guard.closed {
+            return Poll::Ready(false);
+        }
+        if !guard.events.is_empty() {
+            return Poll::Ready(true);
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+fn process_effects_tick(
+    queue: &Arc<Mutex<EffectsInputQueue>>,
+    region_origin: LogicalPoint,
+    region_w: f32,
+    region_h: f32,
+    ripples: Signal<Vec<ClickRipple>>,
+    keystrokes: Signal<Vec<KeystrokeEntry>>,
+    frame_tick: Signal<u64>,
+) -> bool {
+    let incoming: Vec<InputActivityEvent> = queue
+        .lock()
+        .map(|mut q| std::mem::take(&mut q.events))
+        .unwrap_or_default();
+
+    let now = Instant::now();
+    let mut changed = false;
+
+    if !incoming.is_empty() {
+        let mut new_ripples = Vec::new();
+        let mut new_keys = Vec::new();
+        for ev in incoming {
+            match ev {
+                InputActivityEvent::MouseDown {
+                    global_x,
+                    global_y,
+                    is_right,
+                } => {
+                    let lx = (global_x - region_origin.x) as f32;
+                    let ly = (global_y - region_origin.y) as f32;
+                    if lx >= 0.0 && ly >= 0.0 && lx <= region_w && ly <= region_h {
+                        new_ripples.push(ClickRipple {
+                            local_x: lx,
+                            local_y: ly,
+                            is_right,
+                            created_at: now,
+                        });
+                    }
+                }
+                InputActivityEvent::KeyDown { label } => {
+                    new_keys.push((label, now));
+                }
+            }
+        }
+
+        if !new_ripples.is_empty() {
+            ripples.update(|list| list.extend(new_ripples));
+            changed = true;
+        }
+        if !new_keys.is_empty() {
+            keystrokes.update(|list| {
+                let mut pairs: Vec<(String, Instant)> = list
+                    .drain(..)
+                    .map(|e| (e.label, e.created_at))
+                    .chain(new_keys)
+                    .collect();
+                trim_keystrokes_to_width(&mut pairs, region_w);
+                *list = pairs
+                    .into_iter()
+                    .map(|(label, created_at)| KeystrokeEntry { label, created_at })
+                    .collect();
+            });
+            changed = true;
+        }
+    }
+
+    if !ripples.get_untracked().is_empty() {
+        ripples.update(|list| {
+            list.retain(|r| now.duration_since(r.created_at).as_millis() < RIPPLE_DURATION_MS);
+        });
+        changed = true;
+    }
+
+    if !keystrokes.get_untracked().is_empty() {
+        keystrokes.update(|list| {
+            list.retain(|k| now.duration_since(k.created_at).as_millis() < KEYSTROKE_DURATION_MS);
+        });
+        changed = true;
+    }
+
+    if changed {
+        frame_tick.update(|n| *n = n.wrapping_add(1));
+    }
+
+    !ripples.get_untracked().is_empty() || !keystrokes.get_untracked().is_empty()
+}
+
 fn effects_overlay_content(
     region_origin: LogicalPoint,
     region_w: f32,
@@ -175,11 +312,12 @@ fn effects_overlay_content(
     let keystrokes: Signal<Vec<KeystrokeEntry>> = signal(Vec::new());
     let frame_tick: Signal<u64> = signal(0);
 
-    let pending_events: Arc<Mutex<Vec<InputActivityEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let pending_queue: Arc<Mutex<EffectsInputQueue>> =
+        Arc::new(Mutex::new(EffectsInputQueue::default()));
     let monitor_slot: Arc<Mutex<Option<Box<dyn InputMonitorGuard>>>> = Arc::new(Mutex::new(None));
 
     // Re-subscribe to platform `InputActivityMonitor` whenever click/keystroke toggles change.
-    let pending_for_monitor = Arc::clone(&pending_events);
+    let pending_for_monitor = Arc::clone(&pending_queue);
     let monitor_for_effect = Arc::clone(&monitor_slot);
     let services_opt = bridge.services.clone();
     effect(move || {
@@ -199,8 +337,8 @@ fn effects_overlay_content(
                 clicks,
                 keys,
                 Arc::new(move |ev| {
-                    if let Ok(mut buf) = queue.lock() {
-                        buf.push(ev);
+                    if let Ok(mut q) = queue.lock() {
+                        q.push(ev);
                     }
                 }),
             ) {
@@ -216,98 +354,49 @@ fn effects_overlay_content(
         }
     });
 
-    // Drop the input monitor guard cleanly when the effects window unmounts.
+    // Event-driven animation loop: parks asleep with zero active timers while
+    // `ripples` and `keystrokes` are both empty, waking immediately on input.
+    let queue_for_loop = Arc::clone(&pending_queue);
+    let anim_task = spawn(async move {
+        loop {
+            let should_continue = WaitForInputEvents(Arc::clone(&queue_for_loop)).await;
+            if !should_continue {
+                break;
+            }
+            loop {
+                let active = process_effects_tick(
+                    &queue_for_loop,
+                    region_origin,
+                    region_w,
+                    region_h,
+                    ripples,
+                    keystrokes,
+                    frame_tick,
+                );
+                if !active {
+                    break;
+                }
+                let tick_ms = if reduced_motion_enabled() { 150 } else { 16 };
+                timer(Duration::from_millis(tick_ms)).await;
+                if queue_for_loop.lock().is_ok_and(|q| q.closed) {
+                    return;
+                }
+            }
+        }
+    });
+
+    // Drop the input monitor guard and stop the animation task cleanly on unmount.
     let monitor_for_cleanup = Arc::clone(&monitor_slot);
+    let queue_for_cleanup = Arc::clone(&pending_queue);
     cleanup(move || {
+        if let Ok(mut q) = queue_for_cleanup.lock() {
+            q.close();
+        }
+        anim_task.cancel();
         if let Ok(mut slot) = monitor_for_cleanup.lock() {
             *slot = None;
         }
     });
-
-    // Drain incoming OS input events and drive smooth ripple / keystroke fade ticks.
-    let tick_ms = if reduced_motion_enabled() { 150 } else { 16 };
-    let queue_for_tick = Arc::clone(&pending_events);
-    let tick_task = set_interval(Duration::from_millis(tick_ms), move || {
-        let incoming: Vec<InputActivityEvent> = queue_for_tick
-            .lock()
-            .map(|mut buf| std::mem::take(&mut *buf))
-            .unwrap_or_default();
-
-        let now = Instant::now();
-        let mut changed = false;
-
-        if !incoming.is_empty() {
-            let mut new_ripples = Vec::new();
-            let mut new_keys = Vec::new();
-            for ev in incoming {
-                match ev {
-                    InputActivityEvent::MouseDown {
-                        global_x,
-                        global_y,
-                        is_right,
-                    } => {
-                        let lx = (global_x - region_origin.x) as f32;
-                        let ly = (global_y - region_origin.y) as f32;
-                        if lx >= 0.0 && ly >= 0.0 && lx <= region_w && ly <= region_h {
-                            new_ripples.push(ClickRipple {
-                                local_x: lx,
-                                local_y: ly,
-                                is_right,
-                                created_at: now,
-                            });
-                        }
-                    }
-                    InputActivityEvent::KeyDown { label } => {
-                        new_keys.push((label, now));
-                    }
-                }
-            }
-
-            if !new_ripples.is_empty() {
-                ripples.update(|list| list.extend(new_ripples));
-                changed = true;
-            }
-            if !new_keys.is_empty() {
-                keystrokes.update(|list| {
-                    let mut pairs: Vec<(String, Instant)> = list
-                        .drain(..)
-                        .map(|e| (e.label, e.created_at))
-                        .chain(new_keys)
-                        .collect();
-                    trim_keystrokes_to_width(&mut pairs, region_w);
-                    *list = pairs
-                        .into_iter()
-                        .map(|(label, created_at)| KeystrokeEntry { label, created_at })
-                        .collect();
-                });
-                changed = true;
-            }
-        }
-
-        // Prune expired ripples and keystrokes, and bump frame tick only while active.
-        let had_ripples = !ripples.get_untracked().is_empty();
-        if had_ripples {
-            ripples.update(|list| {
-                list.retain(|r| now.duration_since(r.created_at).as_millis() < RIPPLE_DURATION_MS);
-            });
-            changed = true;
-        }
-
-        let had_keys = !keystrokes.get_untracked().is_empty();
-        if had_keys {
-            keystrokes.update(|list| {
-                list.retain(|k| {
-                    now.duration_since(k.created_at).as_millis() < KEYSTROKE_DURATION_MS
-                });
-            });
-            changed = true;
-        }
-
-        if changed {
-            frame_tick.update(|n| *n = n.wrapping_add(1));
-        }
-    });
-    cleanup(move || tick_task.cancel());
 
     // Canvas layer painting animated mouse-click ripples.
     let ripples_canvas = canvas(move || {
@@ -487,5 +576,55 @@ mod tests {
         assert!(f0 > f1 && f1 > f2);
         assert_eq!(a2, 0);
         assert_eq!(f2, 0);
+    }
+
+    #[test]
+    fn input_queue_parks_when_empty_and_wakes_on_event_or_close() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{RawWaker, RawWakerVTable};
+
+        fn noop_clone(ptr: *const ()) -> RawWaker {
+            RawWaker::new(ptr, &VTABLE)
+        }
+        fn wake_flag(ptr: *const ()) {
+            // SAFETY: `ptr` points to a valid `AtomicBool` in this test.
+            let flag = unsafe { &*(ptr.cast::<AtomicBool>()) };
+            flag.store(true, Ordering::SeqCst);
+        }
+        fn wake_ref(ptr: *const ()) {
+            wake_flag(ptr);
+        }
+        fn noop_drop(_: *const ()) {}
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(noop_clone, wake_flag, wake_ref, noop_drop);
+
+        let queue = Arc::new(Mutex::new(EffectsInputQueue::default()));
+        let woken = AtomicBool::new(false);
+        let raw = RawWaker::new((&raw const woken).cast(), &VTABLE);
+        // SAFETY: `raw` points to stack-pinned `woken` valid for the scope of the test.
+        let waker = unsafe { Waker::from_raw(raw) };
+        let mut cx = TaskContext::from_waker(&waker);
+
+        let mut fut = WaitForInputEvents(Arc::clone(&queue));
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        assert!(!woken.load(Ordering::SeqCst));
+
+        queue
+            .lock()
+            .expect("queue lock")
+            .push(InputActivityEvent::KeyDown {
+                label: "A".to_string(),
+            });
+        assert!(woken.load(Ordering::SeqCst));
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(true)
+        ));
+
+        queue.lock().expect("queue lock").close();
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(false)
+        ));
     }
 }

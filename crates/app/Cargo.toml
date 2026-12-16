@@ -26,7 +26,12 @@ nsh-platform-macos.workspace = true
 resvg = { version = "0.48", default-features = false }
 
 [dev-dependencies]
+criterion = { version = "0.5", default-features = false }
 nsh-testing.workspace = true
+
+[[bench]]
+name = "ui_hotpaths"
+harness = false
 
 [lints]
 workspace = true

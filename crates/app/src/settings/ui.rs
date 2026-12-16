@@ -7,7 +7,7 @@ use nsh_core::prelude::{
     Signal, Styled, px, rgba, text, view,
 };
 
-use crate::theme::SurfaceTheme;
+use crate::theme::{SurfaceTheme, reduced_transparency_enabled};
 
 pub(crate) use crate::icons::{
     ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CIRCLE_CHECK, ICON_FOLDER, ICON_KEYBOARD,
@@ -24,7 +24,7 @@ pub(crate) fn svg_icon(
 }
 
 /// Resolved monochrome desktop palette for the Preferences window, reacting
-/// immediately to [`ThemePreference`] changes.
+/// immediately to [`ThemePreference`] and accessibility transparency changes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PrefsPalette {
     pub background: Hsla,
@@ -55,36 +55,101 @@ pub(crate) struct PrefsPalette {
 }
 
 impl PrefsPalette {
-    /// Resolves the Preferences palette from `pref` via [`SurfaceTheme`].
+    /// Resolves the Preferences palette from `pref` via [`SurfaceTheme`] while
+    /// honoring system "Reduce transparency" / "Increase contrast" preferences.
     #[must_use]
     pub(crate) fn resolve(pref: ThemePreference) -> Self {
         let surface = SurfaceTheme::resolve(pref);
+        Self::from_surface(surface, reduced_transparency_enabled())
+    }
+
+    /// Resolves the Preferences palette from `surface` and `reduce_transparency`.
+    #[must_use]
+    pub(crate) fn from_surface(surface: SurfaceTheme, reduce_transparency: bool) -> Self {
         if surface.is_dark {
+            if reduce_transparency {
+                Self {
+                    background: rgba(0x141416FF).into(),
+                    title_bar: rgba(0x18181BFF).into(),
+                    title_bar_border: rgba(0xFFFFFF33).into(),
+                    foreground: rgba(0xF4F4F5FF).into(),
+                    muted: rgba(0x222226FF).into(),
+                    muted_foreground: rgba(0xD4D4D8FF).into(),
+                    border: rgba(0xFFFFFF45).into(),
+                    accent: rgba(0x323236FF).into(),
+                    accent_foreground: rgba(0xFFFFFFFF).into(),
+                    secondary: rgba(0x27272AFF).into(),
+                    secondary_hover: rgba(0x323236FF).into(),
+                    secondary_active: rgba(0x3F3F46FF).into(),
+                    primary: rgba(0x0A84FFFF).into(),
+                    primary_hover: rgba(0x2292FFFF).into(),
+                    primary_active: rgba(0x0071E3FF).into(),
+                    primary_foreground: rgba(0xFFFFFFFF).into(),
+                    primary_tint: rgba(0x0A84FF3D).into(),
+                    primary_border: rgba(0x0A84FFFF).into(),
+                    link: rgba(0x409CFFFF).into(),
+                    info: rgba(0x38BDF8FF).into(),
+                    success: rgba(0x4ADE80FF).into(),
+                    warning: rgba(0xF59E0BFF).into(),
+                    danger: rgba(0xF87171FF).into(),
+                    switch_track_off: rgba(0x52525BFF).into(),
+                    switch_thumb: rgba(0xFFFFFFFF).into(),
+                }
+            } else {
+                Self {
+                    background: rgba(0x141416FF).into(),
+                    title_bar: rgba(0x18181BFF).into(),
+                    title_bar_border: rgba(0xFFFFFF0D).into(),
+                    foreground: rgba(0xF4F4F5EB).into(),
+                    muted: rgba(0xFFFFFF0A).into(),
+                    muted_foreground: rgba(0xFFFFFF9E).into(),
+                    border: rgba(0xFFFFFF1A).into(),
+                    accent: rgba(0xFFFFFF17).into(),
+                    accent_foreground: rgba(0xFFFFFFFF).into(),
+                    secondary: rgba(0xFFFFFF14).into(),
+                    secondary_hover: rgba(0xFFFFFF1F).into(),
+                    secondary_active: rgba(0xFFFFFF29).into(),
+                    primary: rgba(0x0A84FFFF).into(),
+                    primary_hover: rgba(0x2292FFFF).into(),
+                    primary_active: rgba(0x0071E3FF).into(),
+                    primary_foreground: rgba(0xFFFFFFFF).into(),
+                    primary_tint: rgba(0x0A84FF24).into(),
+                    primary_border: rgba(0x0A84FF61).into(),
+                    link: rgba(0x409CFFFF).into(),
+                    info: rgba(0x38BDF8FF).into(),
+                    success: rgba(0x4ADE80D9).into(),
+                    warning: rgba(0xF59E0BD9).into(),
+                    danger: rgba(0xF87171FF).into(),
+                    switch_track_off: rgba(0xFFFFFF24).into(),
+                    switch_thumb: rgba(0xFFFFFFFF).into(),
+                }
+            }
+        } else if reduce_transparency {
             Self {
-                background: rgba(0x141416FF).into(),
-                title_bar: rgba(0x18181BFF).into(),
-                title_bar_border: rgba(0xFFFFFF0D).into(),
-                foreground: rgba(0xF4F4F5EB).into(),
-                muted: rgba(0xFFFFFF0A).into(),
-                muted_foreground: rgba(0xFFFFFF9E).into(),
-                border: rgba(0xFFFFFF1A).into(),
-                accent: rgba(0xFFFFFF17).into(),
-                accent_foreground: rgba(0xFFFFFFFF).into(),
-                secondary: rgba(0xFFFFFF14).into(),
-                secondary_hover: rgba(0xFFFFFF1F).into(),
-                secondary_active: rgba(0xFFFFFF29).into(),
-                primary: rgba(0x0A84FFFF).into(),
-                primary_hover: rgba(0x2292FFFF).into(),
-                primary_active: rgba(0x0071E3FF).into(),
+                background: rgba(0xFFFFFFFF).into(),
+                title_bar: rgba(0xF4F4F5FF).into(),
+                title_bar_border: rgba(0x0000002E).into(),
+                foreground: rgba(0x18181BFF).into(),
+                muted: rgba(0xF4F4F5FF).into(),
+                muted_foreground: rgba(0x3F3F46FF).into(),
+                border: rgba(0x0000003D).into(),
+                accent: rgba(0xE4E4E7FF).into(),
+                accent_foreground: rgba(0x09090BFF).into(),
+                secondary: rgba(0xF4F4F5FF).into(),
+                secondary_hover: rgba(0xE4E4E7FF).into(),
+                secondary_active: rgba(0xD4D4D8FF).into(),
+                primary: rgba(0x007AFFFF).into(),
+                primary_hover: rgba(0x1A85FFFF).into(),
+                primary_active: rgba(0x0062CCFF).into(),
                 primary_foreground: rgba(0xFFFFFFFF).into(),
-                primary_tint: rgba(0x0A84FF24).into(),
-                primary_border: rgba(0x0A84FF61).into(),
-                link: rgba(0x409CFFFF).into(),
-                info: rgba(0x38BDF8FF).into(),
-                success: rgba(0x4ADE80D9).into(),
-                warning: rgba(0xF59E0BD9).into(),
-                danger: rgba(0xF87171FF).into(),
-                switch_track_off: rgba(0xFFFFFF24).into(),
+                primary_tint: rgba(0x007AFF33).into(),
+                primary_border: rgba(0x007AFFFF).into(),
+                link: rgba(0x0066D6FF).into(),
+                info: rgba(0x0284C7FF).into(),
+                success: rgba(0x15803DFF).into(),
+                warning: rgba(0xB45309FF).into(),
+                danger: rgba(0xDC2626FF).into(),
+                switch_track_off: rgba(0xA1A1AAFF).into(),
                 switch_thumb: rgba(0xFFFFFFFF).into(),
             }
         } else {
@@ -456,4 +521,25 @@ pub(crate) fn external_link(
                 .text_color(move || PrefsPalette::resolve(theme_sig.get()).link),
         )
         .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduced_transparency_hardens_prefs_palette_alphas() {
+        let dark_std = PrefsPalette::from_surface(SurfaceTheme::dark(), false);
+        let dark_solid = PrefsPalette::from_surface(SurfaceTheme::dark(), true);
+        assert!(dark_solid.foreground.a > dark_std.foreground.a);
+        assert!((dark_solid.foreground.a - 1.0).abs() < 0.01);
+        assert!((dark_solid.muted.a - 1.0).abs() < 0.01);
+        assert!(dark_solid.border.a > dark_std.border.a);
+
+        let light_std = PrefsPalette::from_surface(SurfaceTheme::light(), false);
+        let light_solid = PrefsPalette::from_surface(SurfaceTheme::light(), true);
+        assert!((light_solid.background.a - 1.0).abs() < 0.01);
+        assert!((light_solid.muted.a - 1.0).abs() < 0.01);
+        assert!(light_solid.border.a > light_std.border.a);
+    }
 }

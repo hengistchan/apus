@@ -24,7 +24,7 @@ use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::geometry::Axis;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, KeyEvent, ParentElement,
-    Styled, cleanup, dynamic, effect, point, px, scroll, size, text, view,
+    Styled, cleanup, dynamic, effect, on_key, point, px, scroll, size, text, view,
 };
 
 use crate::bridge::AppBridge;
@@ -52,6 +52,41 @@ pub enum PreferencesTab {
     Permissions,
     /// Visual keycap reference for Overlay and Smart Pin shortcuts.
     Shortcuts,
+}
+
+impl PreferencesTab {
+    /// All Preferences tabs in display order.
+    #[must_use]
+    pub const fn all() -> [Self; 4] {
+        [
+            Self::General,
+            Self::Toolbar,
+            Self::Permissions,
+            Self::Shortcuts,
+        ]
+    }
+
+    /// Returns the next tab in display order, wrapping around at the end.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::General => Self::Toolbar,
+            Self::Toolbar => Self::Permissions,
+            Self::Permissions => Self::Shortcuts,
+            Self::Shortcuts => Self::General,
+        }
+    }
+
+    /// Returns the previous tab in display order, wrapping around at the start.
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::General => Self::Shortcuts,
+            Self::Toolbar => Self::General,
+            Self::Permissions => Self::Toolbar,
+            Self::Shortcuts => Self::Permissions,
+        }
+    }
 }
 
 /// Reactive host for the Captr Preferences window.
@@ -91,7 +126,9 @@ pub fn preferences_host(bridge: AppBridge) -> AnyElement {
 
 /// Inner content of the Preferences window (directly mountable in headless tests).
 pub fn preferences_content(bridge: AppBridge) -> AnyElement {
-    bridge.set_preferences_window(Some(current_window()));
+    let window_ref = current_window();
+    window_ref.focus();
+    bridge.set_preferences_window(Some(window_ref));
     let state = PrefsState::new(bridge.clone());
 
     let state_cleanup = state.clone();
@@ -101,6 +138,34 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
         state_cleanup.cancel_update_install();
         bridge_cleanup.set_preferences_window(None);
     });
+
+    // Window-scoped Left/Right arrow tab navigation and Escape handling.
+    {
+        let s = state.clone();
+        on_key("left", move |_| {
+            if s.recording_target.get_untracked().is_none() {
+                s.select_prev_tab();
+            }
+        });
+    }
+    {
+        let s = state.clone();
+        on_key("right", move |_| {
+            if s.recording_target.get_untracked().is_none() {
+                s.select_next_tab();
+            }
+        });
+    }
+    {
+        let s = state.clone();
+        on_key("escape", move |_| {
+            if s.recording_target.get_untracked().is_some() {
+                s.cancel_recording_hotkey();
+            } else {
+                s.bridge.close_preferences();
+            }
+        });
+    }
 
     // React to "Check for Updates..." triggered from the system tray.
     let check_updates_sig = bridge.preferences_check_updates;

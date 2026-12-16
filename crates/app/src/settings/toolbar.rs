@@ -6,12 +6,10 @@ use nsh_core::prelude::{
 };
 
 use crate::i18n::{resolve_language, strings};
+use crate::icons::{ICON_CHEVRON_DOWN, ICON_CHEVRON_UP};
 
 use super::state::PrefsState;
-use super::ui::{
-    ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, PrefsPalette, caption_text, icon_button, outline_button,
-    styled_switch,
-};
+use super::ui::{PrefsPalette, caption_text, icon_button, outline_button, styled_switch};
 
 /// Renders the Toolbar Preferences tab reactively.
 pub(crate) fn render_toolbar_tab(state: PrefsState) -> AnyElement {

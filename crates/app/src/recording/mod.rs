@@ -503,6 +503,27 @@ fn floating_hud_window(
         .into_element()
 }
 
+/// Renders the floating Recording HUD capsule content (directly mountable in headless tests).
+#[must_use]
+pub fn recording_hud_content(bridge: AppBridge, initial_options: RecordingOptions) -> AnyElement {
+    let elapsed_secs = signal(0u64);
+    let pulse_on = signal(true);
+    let recording_error: Signal<Option<String>> = signal(None);
+    let options_sig = signal(initial_options);
+    let show_click_highlight = signal(initial_options.show_click_highlight);
+    let show_keystrokes = signal(initial_options.show_keystrokes);
+    hud_capsule_content(
+        bridge,
+        initial_options,
+        elapsed_secs,
+        pulse_on,
+        recording_error,
+        options_sig,
+        show_click_highlight,
+        show_keystrokes,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hud_capsule_content(
     bridge: AppBridge,
@@ -530,13 +551,17 @@ fn hud_capsule_content(
 
     let settings_sig = bridge.settings;
     let theme_pref = bridge.theme_pref;
+    let hud_notice: Signal<Option<String>> = signal(None);
+    let b_keys = bridge.clone();
     let b_cancel_btn = bridge.clone();
     let b_stop = bridge.clone();
+    let owner = nsh_core::prelude::Owner::current();
 
     let audio = initial_options.effective_audio();
 
     // Left cluster: red pulse dot + elapsed MM:SS timer & format + audio badges.
     let mut left_cluster = view()
+        .flex_1()
         .flex()
         .flex_row()
         .items_center()
@@ -556,6 +581,8 @@ fn hud_capsule_content(
                 let t = strings(lang);
                 if let Some(err) = recording_error.get() {
                     format!("{}: {err}", t.rec_error_prefix)
+                } else if let Some(note) = hud_notice.get() {
+                    note
                 } else {
                     let opts = options_sig.get();
                     format!(
@@ -571,6 +598,8 @@ fn hud_capsule_content(
             .text_color(move || {
                 if recording_error.get().is_some() {
                     SurfaceTheme::hsla(0xF87171FF)
+                } else if hud_notice.get().is_some() {
+                    SurfaceTheme::hsla(0xF59E0BFF)
                 } else {
                     SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
                 }
@@ -605,140 +634,210 @@ fn hud_capsule_content(
     }
 
     // Effects quick-toggles (Click Ripples / Keystroke HUD)
-    let clicks_toggle = button()
-        .selected(show_click_highlight)
-        .on_press(move || {
-            let next = !show_click_highlight.get_untracked();
-            show_click_highlight.set(next);
-            options_sig.update(|o| o.show_click_highlight = next);
-        })
-        .h(px(metrics::CAPSULE_BTN_SIZE))
-        .px(px(7.0))
-        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-        .bg(move || {
-            let t = SurfaceTheme::resolve(theme_pref.get());
-            if show_click_highlight.get() {
-                SurfaceTheme::hsla(t.active_bg)
-            } else {
-                SurfaceTheme::hsla(t.hover_bg)
-            }
-        })
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .child(reactive_icon(ICON_CLICK, 12.0, move || {
-            let t = SurfaceTheme::resolve(theme_pref.get());
-            if show_click_highlight.get() {
-                SurfaceTheme::hsla(t.ink_strong)
-            } else {
-                SurfaceTheme::hsla(t.ink_muted)
-            }
-        }))
-        .child(
-            text(move || {
+    let clicks_toggle = view().window_drag(false).child(
+        button()
+            .test_id("rec-hud-clicks")
+            .selected(show_click_highlight)
+            .tooltip(text(move || {
                 let lang = resolve_language(settings_sig.get().language);
                 strings(lang).rec_click_highlight
+            }))
+            .on_press(move || {
+                let next = !show_click_highlight.get_untracked();
+                show_click_highlight.set(next);
+                options_sig.update(|o| o.show_click_highlight = next);
             })
-            .text_xs()
-            .text_color(move || {
+            .h(px(metrics::CAPSULE_BTN_SIZE))
+            .px(px(7.0))
+            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+            .bg(move || {
+                let t = SurfaceTheme::resolve(theme_pref.get());
+                if show_click_highlight.get() {
+                    SurfaceTheme::hsla(t.active_bg)
+                } else {
+                    SurfaceTheme::hsla(t.hover_bg)
+                }
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(reactive_icon(ICON_CLICK, 12.0, move || {
                 let t = SurfaceTheme::resolve(theme_pref.get());
                 if show_click_highlight.get() {
                     SurfaceTheme::hsla(t.ink_strong)
                 } else {
                     SurfaceTheme::hsla(t.ink_muted)
                 }
-            }),
-        );
+            }))
+            .child(
+                text(move || {
+                    let lang = resolve_language(settings_sig.get().language);
+                    strings(lang).rec_click_highlight
+                })
+                .text_xs()
+                .text_color(move || {
+                    let t = SurfaceTheme::resolve(theme_pref.get());
+                    if show_click_highlight.get() {
+                        SurfaceTheme::hsla(t.ink_strong)
+                    } else {
+                        SurfaceTheme::hsla(t.ink_muted)
+                    }
+                }),
+            ),
+    );
 
-    let keys_toggle = button()
-        .selected(show_keystrokes)
-        .on_press(move || {
-            let next = !show_keystrokes.get_untracked();
-            show_keystrokes.set(next);
-            options_sig.update(|o| o.show_keystrokes = next);
-        })
-        .h(px(metrics::CAPSULE_BTN_SIZE))
-        .px(px(7.0))
-        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-        .bg(move || {
-            let t = SurfaceTheme::resolve(theme_pref.get());
-            if show_keystrokes.get() {
-                SurfaceTheme::hsla(t.active_bg)
-            } else {
-                SurfaceTheme::hsla(t.hover_bg)
-            }
-        })
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .child(reactive_icon(ICON_KEYBOARD, 12.0, move || {
-            let t = SurfaceTheme::resolve(theme_pref.get());
-            if show_keystrokes.get() {
-                SurfaceTheme::hsla(t.ink_strong)
-            } else {
-                SurfaceTheme::hsla(t.ink_muted)
-            }
-        }))
-        .child(
-            text(move || {
+    let b_keys_tip = b_keys.clone();
+    let keys_toggle = view().window_drag(false).child(
+        button()
+            .test_id("rec-hud-keys")
+            .selected(show_keystrokes)
+            .tooltip(text(move || {
                 let lang = resolve_language(settings_sig.get().language);
-                strings(lang).rec_keystrokes
+                let t = strings(lang);
+                let ax_ok = b_keys_tip.services.as_ref().is_none_or(|svc| {
+                    svc.permissions.accessibility_status() == PermissionStatus::Granted
+                });
+                if ax_ok {
+                    t.rec_keystrokes
+                } else {
+                    t.rec_keystrokes_denied
+                }
+            }))
+            .on_press(move || {
+                if show_keystrokes.get_untracked() {
+                    show_keystrokes.set(false);
+                    options_sig.update(|o| o.show_keystrokes = false);
+                    hud_notice.set(None);
+                    return;
+                }
+                if let Some(services) = b_keys.services.clone()
+                    && services.permissions.accessibility_status() != PermissionStatus::Granted
+                {
+                    let lang = resolve_language(settings_sig.get_untracked().language);
+                    hud_notice.set(Some(strings(lang).rec_keystrokes_denied.to_string()));
+                    let services_bg = Arc::clone(&services.permissions);
+                    b_keys.spawn_detached(async move {
+                        let res = blocking(move || services_bg.request_accessibility()).await;
+                        if owner.is_live() && matches!(res, Ok(Ok(()))) {
+                            show_keystrokes.set(true);
+                            options_sig.update(|o| o.show_keystrokes = true);
+                            hud_notice.set(None);
+                        } else {
+                            timer(Duration::from_secs(4)).await;
+                            if owner.is_live() {
+                                hud_notice.set(None);
+                            }
+                        }
+                    });
+                    return;
+                }
+                show_keystrokes.set(true);
+                options_sig.update(|o| o.show_keystrokes = true);
+                hud_notice.set(None);
             })
-            .text_xs()
-            .text_color(move || {
+            .h(px(metrics::CAPSULE_BTN_SIZE))
+            .px(px(7.0))
+            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+            .bg(move || {
+                let t = SurfaceTheme::resolve(theme_pref.get());
+                if show_keystrokes.get() {
+                    SurfaceTheme::hsla(t.active_bg)
+                } else {
+                    SurfaceTheme::hsla(t.hover_bg)
+                }
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(reactive_icon(ICON_KEYBOARD, 12.0, move || {
                 let t = SurfaceTheme::resolve(theme_pref.get());
                 if show_keystrokes.get() {
                     SurfaceTheme::hsla(t.ink_strong)
                 } else {
                     SurfaceTheme::hsla(t.ink_muted)
                 }
-            }),
-        );
+            }))
+            .child(
+                text(move || {
+                    let lang = resolve_language(settings_sig.get().language);
+                    strings(lang).rec_keystrokes
+                })
+                .text_xs()
+                .text_color(move || {
+                    let t = SurfaceTheme::resolve(theme_pref.get());
+                    if show_keystrokes.get() {
+                        SurfaceTheme::hsla(t.ink_strong)
+                    } else {
+                        SurfaceTheme::hsla(t.ink_muted)
+                    }
+                }),
+            ),
+    );
 
     // Cancel & Stop action buttons
-    let cancel_btn = button()
-        .on_press(move || b_cancel_btn.close_recording())
-        .w(px(metrics::CAPSULE_BTN_SIZE))
-        .h(px(metrics::CAPSULE_BTN_SIZE))
-        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-        .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hover_bg))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(reactive_icon(ICON_CLOSE, 14.0, move || {
-            SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
-        }));
+    let cancel_btn = view().window_drag(false).child(
+        button()
+            .test_id("rec-hud-cancel")
+            .accessibility_label(move || {
+                let lang = resolve_language(settings_sig.get().language);
+                Some(nsh_core::prelude::SharedString::from(
+                    strings(lang).rec_cancel,
+                ))
+            })
+            .tooltip(text(move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).rec_cancel
+            }))
+            .on_press(move || b_cancel_btn.close_recording())
+            .w(px(metrics::CAPSULE_BTN_SIZE))
+            .h(px(metrics::CAPSULE_BTN_SIZE))
+            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+            .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hover_bg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(reactive_icon(ICON_CLOSE, 14.0, move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
+            })),
+    );
 
-    let stop_btn = button()
-        .on_press(move || b_stop.stop_recording())
-        .h(px(metrics::CAPSULE_BTN_SIZE))
-        .px(px(10.0))
-        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-        .bg(rgba(0xDC2626FF))
-        .hover(|s| s.bg(rgba(0xEF4444FF)))
-        .active(|s| s.bg(rgba(0xB91C1CFF)))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .child(
-            view()
-                .w(px(7.0))
-                .h(px(7.0))
-                .rounded(px(1.5))
-                .bg(rgba(0xFFFFFFFF)),
-        )
-        .child(
-            text(move || {
+    let stop_btn = view().window_drag(false).child(
+        button()
+            .test_id("rec-hud-stop")
+            .tooltip(text(move || {
                 let lang = resolve_language(settings_sig.get().language);
                 strings(lang).rec_stop
-            })
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgba(0xFFFFFFFF)),
-        );
+            }))
+            .on_press(move || b_stop.stop_recording())
+            .h(px(metrics::CAPSULE_BTN_SIZE))
+            .px(px(10.0))
+            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+            .bg(rgba(0xDC2626FF))
+            .hover(|s| s.bg(rgba(0xEF4444FF)))
+            .active(|s| s.bg(rgba(0xB91C1CFF)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                view()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded(px(1.5))
+                    .bg(rgba(0xFFFFFFFF)),
+            )
+            .child(
+                text(move || {
+                    let lang = resolve_language(settings_sig.get().language);
+                    strings(lang).rec_stop
+                })
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgba(0xFFFFFFFF)),
+            ),
+    );
 
     view()
         .size_full()
@@ -762,6 +861,7 @@ fn hud_capsule_content(
         .child(left_cluster)
         .child(
             view()
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
