@@ -1233,21 +1233,36 @@ fn unique_timestamped_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
 }
 
 /// Hook for probing stuck macOS `WindowManager` overlays covering active pins.
-///
-/// Wired to `captr_platform::probe_stuck_pin_overlay` once Wave 2 platform
-/// parity lands.
 fn probe_stuck_pin_overlay_hook(
-    _pin_frames: &[(u64, LogicalRect)],
+    pin_frames: &[(u64, LogicalRect)],
 ) -> Option<PinStuckOverlayReport> {
-    None
+    let all_rects: Vec<LogicalRect> = pin_frames.iter().map(|&(_, rect)| rect).collect();
+    if !captr_platform::probe_stuck_pin_overlay(&all_rects) {
+        return None;
+    }
+
+    let mut affected_pin_ids: Vec<u64> = pin_frames
+        .iter()
+        .filter(|&&(_, rect)| captr_platform::probe_stuck_pin_overlay(&[rect]))
+        .map(|&(id, _)| id)
+        .collect();
+    if affected_pin_ids.is_empty() {
+        affected_pin_ids = pin_frames.iter().map(|&(id, _)| id).collect();
+    }
+
+    Some(PinStuckOverlayReport {
+        os_version: std::env::consts::OS.to_string(),
+        window_manager_present: true,
+        displays: Vec::new(),
+        blocking_overlay_frames: Vec::new(),
+        pin_frames: pin_frames.to_vec(),
+        affected_pin_ids,
+    })
 }
 
 /// Hook for user-triggered recovery of unresponsive Smart Pins.
-///
-/// Wired to `captr_platform::recover_unresponsive_pins` once Wave 2 platform
-/// parity lands.
 fn recover_unresponsive_pins_hook() -> Result<(), String> {
-    Ok(())
+    captr_platform::recover_unresponsive_pins().map_err(|err| err.to_string())
 }
 
 impl Default for AppBridge {
