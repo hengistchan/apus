@@ -18,7 +18,8 @@
     "openUrl": true,
     "windows": {
       "overlay": true,
-      "kinds": ["normal", "dialog", "panel", "popup", "overlay"]
+      "kinds": ["normal", "dialog", "panel", "popup", "overlay"],
+      "levels": ["normal", "floating", "aboveDock", "screenSaver"]
     }
   }
 }

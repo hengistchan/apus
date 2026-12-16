@@ -1,4 +1,4 @@
-//! Captr desktop application library powered by NSH v0.9.0 (Pure Rust mode).
+//! Captr desktop application library powered by NSH v0.10.0 (Pure Rust mode).
 //!
 //! ## Architecture
 //! - [`bridge::AppBridge`]: centralized command, state, and reactive signal
@@ -27,7 +27,7 @@ pub mod theme;
 pub mod window_presets;
 
 use nsh_core::access::Capabilities;
-use nsh_core::desktop::QuitMode;
+use nsh_core::desktop::{QuitMode, WindowLevel};
 use nsh_core::element::desktop::set_quit_mode;
 use nsh_core::prelude::{
     Component, IntoElement, NoEvent, ParentElement, Scope, provide_context, view,
@@ -69,6 +69,12 @@ pub fn captr_root() -> Root {
     let mut capabilities = Capabilities::all();
     if let Some(windows) = capabilities.windows.as_mut() {
         windows.overlay = true;
+        windows.levels = vec![
+            WindowLevel::Normal,
+            WindowLevel::Floating,
+            WindowLevel::AboveDock,
+            WindowLevel::ScreenSaver,
+        ];
     }
     Root::new::<CaptrApp>(|| ())
         .app_id("com.captr.app")
@@ -110,6 +116,15 @@ mod tests {
                 .check_window(
                     WindowKind::Overlay,
                     &crate::window_presets::passive_hud_overlay(WindowLevel::AboveDock),
+                    0,
+                )
+                .is_ok()
+        );
+        assert!(
+            access
+                .check_window(
+                    WindowKind::Overlay,
+                    &crate::window_presets::passive_hud_overlay(WindowLevel::ScreenSaver),
                     0,
                 )
                 .is_ok()
