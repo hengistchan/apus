@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds a release macOS .app bundle for Captr (menu-bar-only LSUIElement app,
-# powered by NSH v0.9.0) at target/bundle/Captr.app. Keeps bundle metadata
+# powered by NSH v0.10.0) at target/bundle/Captr.app. Keeps bundle metadata
 # aligned with `nsh.json` (`com.captr.app`, macOS 15.0+, accessory activation
 # policy) while adding macOS TCC usage descriptions and cross-arch CI support.
 # (Local developers can also explore `nsh package --target macos`; this script
@@ -30,6 +30,11 @@ if [ -n "$TARGET_TRIPLE" ]; then
 else
     cargo build --release -p captr-app --manifest-path "$ROOT_DIR/Cargo.toml"
     BIN_PATH="$ROOT_DIR/target/release/captr-app"
+fi
+
+if [ ! -x "$BIN_PATH" ]; then
+    echo "ERROR: expected compiled binary at $BIN_PATH" >&2
+    exit 1
 fi
 
 echo "==> Assembling ${APP_DIR}..."

@@ -10,9 +10,9 @@ All contributors (human and AI agents) must follow these rules before proposing 
 
 - **Project Name & Namespace**: `Captr` (Cargo crates: `captr-core`, `captr-platform`, `captr-app`).
 - **License**: Dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT` + `LICENSE-APACHE`).
-- **UI Stack**: **Native Shell (`nsh` v0.9.0)** in Pure Rust mode, powered by `nsh-platform-macos` (AppKit + Core Animation + CoreText) on macOS 15+.
+- **UI Stack**: **Native Shell (`nsh` v0.10.0)** in Pure Rust mode, powered by `nsh-platform-macos` (AppKit + Core Animation + CoreText) on macOS 15+ (`nsh-core`, `nsh-base`, `nsh-engine`, `nsh-macros`, `nsh-platform-macos`, and `nsh-testing` v0.10.0).
   - Core capture experience (dimmed overlay, Smart Snap highlight, pixel loupe & color picker, dimension ruler, inline frosted-glass toolbar, vector annotations, in-selection OCR text layer, borderless Smart Pin, scroll capture guide, and active recording HUD/effects) is built with `nsh-core` elements, reactive `Signal`s, and `canvas` inside `WindowKind::Overlay` and `WindowKind::Panel` windows.
-  - Outer chrome (Preferences, Hotkeys, Permissions, Appearance/Language, Diagnostics/Updater, Recording Preview) uses `nsh-base` controls with semantic monochrome surface tokens (`crates/app/src/theme.rs`) and bilingual localization (`crates/app/src/i18n.rs`).
+  - Outer chrome (Preferences, Hotkeys, Permissions, Appearance/Language, Diagnostics/Updater, modular Recording Preview under `crates/app/src/recording/preview/`) uses `nsh-base` controls with semantic monochrome surface tokens (`crates/app/src/theme.rs`), shared Lucide SVG helpers (`crates/app/src/icons.rs`), and bilingual localization (`crates/app/src/i18n.rs`).
   - **TSX Extension Points Reserved**: Root `nsh.json` and `crates/app/src/bridge.rs` (`AppBridge`) centralize all domain commands and reactive state so future TSX views or community plugins can bind directly via `#[native_module("captr/native")]` without rewriting core or platform logic.
   - **Headless UI Testing**: Interactive views and reactive state flows are verified via `nsh-testing` (`nsh_testing::Headless`) without requiring a live display server.
 - **Multi-Monitor & Mixed-DPI**: **Per-Display Overlay** — triggering capture spawns one borderless `WindowKind::Overlay` window per active display, each freezing its own frame at its native `backingScaleFactor`. A single selection is confined to its originating display.
@@ -38,12 +38,12 @@ Captr/
 ├── .github/workflows/ci.yml    # fmt + clippy + test + boundary CI pipeline
 ├── scripts/                    # macOS .app bundling & packaging scripts
 └── crates/
-    ├── core/                   # captr-core: pure Rust domain logic
+    ├── core/                   # captr-core: pure Rust domain logic + Criterion benches (benches/)
     ├── platform/               # captr-platform: OS trait abstractions & backends
     │   └── src/
     │       ├── lib.rs          # Trait definitions & platform-agnostic DTOs
-    │       └── macos/          # macOS 15+ implementation (ScreenCaptureKit, objc2, Vision)
-    └── app/                    # captr-app: NSH v0.9.0 binary, AppBridge, overlay/pin/scroll/recording/settings views
+    │       └── macos/          # macOS 15+ implementation (ScreenCaptureKit, objc2, Vision, AVPlayer)
+    └── app/                    # captr-app: NSH v0.10.0 binary, AppBridge, shared icons.rs, overlay/pin/scroll/recording/preview/settings views, benches/ & nsh-testing tests
 ```
 
 ### Dependency Direction (Strict DAG)
@@ -117,7 +117,8 @@ macOS overlay and screenshot apps fail in subtle ways if these invariants are ig
    - Keep all coordinate conversions isolated in `captr-core` (pure functions with unit tests covering negative-origin secondary monitors, top/bottom arrangements, and mixed 1x/2x scale factors).
 
 4. **Overlay Window Level, Spaces & Full-Screen Apps**:
-   - Capture overlays and click-through region/effects guides use NSH `WindowKind::Overlay` (declared in `nsh.json` under `capabilities.windows.overlay = true`), with `transparent(true)` and `WindowPointerEvents::None` for click-through overlays.
+   - Interactive capture overlays and click-through region/effects guides use NSH `WindowKind::Overlay` with `transparent(true)` and `WindowPointerEvents::None` for passive HUDs.
+   - **Explicit `WindowLevel::ScreenSaver` Capability Policy**: Both `nsh.json` (`capabilities.windows.overlay = true`, `capabilities.windows.levels = ["normal", "floating", "aboveDock", "screenSaver"]`) and `captr_root()` (`crates/app/src/lib.rs`, configuring `Capabilities::all()` with `windows.overlay = true` and `WindowLevel::{Normal, Floating, AboveDock, ScreenSaver}`) explicitly declare and grant `WindowLevel::ScreenSaver`. `crates/app/src/window_presets.rs::interactive_overlay` sets `WindowLevel::ScreenSaver` so capture overlays appear above open macOS popup menus, the Dock, and the menu bar.
    - Underneath, macOS overlays must appear instantaneously over full-screen apps and the menu bar without triggering a macOS Space switch:
      - `styleMask`: `NSWindowStyleMask::Borderless`
      - `level`: `NSScreenSaverWindowLevel` (above Dock and menu bar; avoid `CGMaximumWindowLevel` which can interfere with system alerts).
@@ -161,8 +162,29 @@ cargo clippy --workspace --all-targets -- -D warnings
 # 3. Full workspace unit, integration & nsh-testing headless UI tests
 cargo test --workspace
 
-# 4. Fast pure-domain feedback loop (no GUI/OS dependencies)
+# 4. Compile all Criterion benchmark targets without running
+cargo check --workspace --benches
+
+# 5. Fast pure-domain feedback loop (no GUI/OS dependencies)
 cargo test -p captr-core
+
+# 6. Shell syntax validation for bundling & signing scripts
+bash -n scripts/*.sh
+```
+
+### Benchmark & Hardware Perf Verification
+
+Run Criterion micro-benchmarks and release hardware performance tests locally when optimizing hot paths:
+
+```bash
+# Pure-domain 5K swizzle, Smart Snap, scroll stitching & 2-pass GIF quantizer benchmarks
+cargo bench -p captr-core
+
+# App UI & headless render/buffer hot-path benchmarks
+cargo bench -p captr-app
+
+# macOS release hardware capture, Vision OCR & MP4-to-GIF export perf tests
+cargo test -p captr-platform --release -- --ignored
 ```
 
 ### Architecture Boundary Check

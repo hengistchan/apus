@@ -34,7 +34,7 @@ Most capture tools either feel sluggish (Electron wrappers, heavy standalone edi
 ### 🎬 Hardware-Accelerated Screen Recording (MP4 & GIF)
 Press `⌘⇧R` (or pick **Record Screen** from the menu bar) to select any window or region with Smart Snap and configure recording inline:
 - **MP4 (H.264 / HEVC) at 30 / 60 FPS**: Uses macOS 15+ `ScreenCaptureKit` (`SCStream` + `SCRecordingOutput`) for zero-copy hardware Media Engine encoding. Switch between universal **H.264** and compact high-clarity **HEVC** right in the setup bar.
-- **Crisp, Compact GIFs at 10 / 15 FPS**: GPU-side hardware downscaling with cursor capture, frame-delta dirty-rectangle compression, and NeuQuant palette optimization keep GIFs sharp and lightweight.
+- **Crisp, Compact GIFs at 10 / 15 FPS**: GPU-side hardware downscaling with cursor capture, frame-delta dirty-rectangle compression, and Wu's Minimum-Variance + Oklab palette optimization keep GIFs sharp and lightweight.
 - **System Audio & Microphone**: Capture system audio (with automatic self-audio exclusion to prevent feedback loops) and toggle microphone input with progressive permission prompting.
 - **Presentation Overlays (Clicks & Keystrokes)**: Optional live animated click highlight ripples and an adaptive-width floating Keystroke HUD pill (capped at 80% of the recording region / 560px with smooth fade-out) recorded right into your MP4/GIF (honoring macOS Reduce Motion).
 - **Floating Recording HUD, Timeline Trim & Instant Preview**: A minimal floating pill shows live elapsed time and Stop (`■`) outside your capture region (press `⌘⇧R` again anytime to stop globally). Stopping opens a native preview modal with instant streaming Frame 0 playback, interactive **In/Out timeline Trim handles** (lossless MP4 Passthrough + GIF frame trimming), **Open in Player**, **Save to Disk (`⌘S`)**, **Copy to Clipboard (`⌘C`)**, or **Discard (`Esc`)**.
@@ -150,11 +150,11 @@ cargo run -p captr-app
 Captr enforces a strict, clean crate DAG so platform backends stay isolated and domain logic stays 100% testable without a display server:
 
 ```text
-nsh.json        # NSH v0.9.0 app manifest (capabilities, accessory policy, TSX extension hook)
+nsh.json        # NSH v0.10.0 app manifest (overlay & screenSaver window level policy, accessory mode, TSX extension hook)
 crates/
-├── core/       # Pure Rust domain logic (coords, Smart Snap, annotations, scroll stitching, GIF delta, OCR/Pin state)
-├── platform/   # Cross-platform OS traits + macOS 15+ backend (ScreenCaptureKit, SCRecordingOutput, objc2, Vision)
-└── app/        # Native Shell (NSH v0.9.0) Pure Rust views, AppBridge controller & nsh-testing headless UI tests
+├── core/       # Pure Rust domain logic (coords, Smart Snap, annotations, scroll stitching, GIF delta/quantizer, OCR/Pin state)
+├── platform/   # Cross-platform OS traits + macOS 15+ backend (ScreenCaptureKit, SCRecordingOutput, AVPlayer audio preview, objc2, Vision)
+└── app/        # Native Shell (NSH v0.10.0) Pure Rust views (overlay, pin, scroll, modular recording/preview, settings), shared icons.rs, AppBridge & nsh-testing UI tests
 scripts/
 └── bundle-macos.sh
 ```
@@ -163,12 +163,19 @@ scripts/
 # Run all unit tests + NSH headless UI tests
 cargo test --workspace
 
-# Check formatting and strict Clippy lints
+# Check formatting, strict Clippy lints, benchmark targets & shell scripts
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace --benches
+bash -n scripts/*.sh
+
+# Run Criterion benchmarks & release macOS hardware perf tests
+cargo bench -p captr-core
+cargo bench -p captr-app
+cargo test -p captr-platform --release -- --ignored --nocapture
 ```
 
-`captr-app` runs in Pure Rust mode on `nsh-platform-macos` (AppKit + Core Animation + CoreText) with `AppBridge` (`crates/app/src/bridge.rs`) and `nsh.json` structured so future TSX views or community extensions can bind cleanly via `#[native_module]` without rewriting core or platform code.
+`captr-app` runs in Pure Rust mode on **Native Shell (NSH) 0.10.0** via `nsh-platform-macos` (AppKit + Core Animation + CoreText), with `captr_root()` (`crates/app/src/lib.rs`), `AppBridge` (`crates/app/src/bridge.rs`), and `nsh.json` structured so future TSX views or community extensions can bind cleanly via `#[native_module("captr/native")]` without rewriting core or platform code.
 
 Want to contribute a **Windows** or **Linux** backend? All OS integrations sit behind clean traits in `crates/platform/src/traits.rs` — see [CONTRIBUTING.md](./CONTRIBUTING.md) and [AGENTS.md](./AGENTS.md).
 

@@ -34,7 +34,7 @@
 ### 🎬 硬件加速录屏（MP4 & GIF）
 按下 `⌘⇧R`（或从菜单栏点击 **录屏**），通过智能吸附快速框选任意窗口或区域，在选区下方磨砂胶囊条中直接配置并开录：
 - **MP4（H.264 / HEVC，30 / 60 FPS）**：基于 macOS 15+ `ScreenCaptureKit`（`SCStream` + `SCRecordingOutput`）走硬件 Media Engine 零拷贝编码。可在通用兼容的 **H.264** 与体积省近一半、更锐利的 **HEVC** 之间一键切换。
-- **高画质紧凑 GIF（10 / 15 FPS）**：GPU 硬件端直接完成缩放与光标采集，配合帧间差分脏矩形裁剪（静止帧零字节合并延迟）与 NeuQuant 调色板优化，画面清晰且体积小巧。
+- **高画质紧凑 GIF（10 / 15 FPS）**：GPU 硬件端直接完成缩放与光标采集，配合帧间差分脏矩形裁剪（静止帧零字节合并延迟）与 Wu 最小方差 + Oklab 感知调色板优化，画面清晰且体积小巧。
 - **系统音频与麦克风录制**：支持同时录制系统内录声音（自动排除应用自身音频，杜绝回环啸叫）与麦克风人声（渐进式按需授权，点击允许后自动选中）。
 - **演示高亮与按键回显**：支持在录制准备栏一键开启鼠标点击波纹高亮（左键天蓝/右键珊瑚红）与底部自适应宽度悬浮按键回显（Keystroke HUD，按录制区域 80% 与 560px 上限动态排布并平滑渐隐），直接清晰录进 MP4 与 GIF，并自动遵循系统「减弱动态效果」。
 - **轻量录制悬浮条、时间轴裁剪 & 录后即时预览**：录制中在选区外显示极简时长与停止（`■`）悬浮胶囊（也可随时再按 `⌘⇧R` 全局停止）。停止后自动弹出原生预览窗口，支持流式首帧秒开、**进度条左右首尾裁剪手柄**（MP4 无损秒裁 / GIF 帧区间裁剪）、**用播放器打开**、**保存到本地（`⌘S`）**、**复制到剪贴板（`⌘C`）**或**放弃（`Esc`）**。
@@ -150,11 +150,11 @@ cargo run -p captr-app
 Captr 采用严格的单向 Crate 依赖边界，确保核心领域逻辑零 OS/UI 依赖、100% 可单测，同时方便社区贡献跨平台后端：
 
 ```text
-nsh.json        # NSH v0.9.0 应用清单（权限能力声明、菜单栏 Accessory 策略与未来 TSX 扩展入口）
+nsh.json        # NSH v0.10.0 应用清单（包含 overlay 与 screenSaver 窗口层级策略、菜单栏 Accessory 策略与 TSX 扩展入口）
 crates/
-├── core/       # 纯 Rust 领域逻辑（坐标换算、智能吸附、矢量标注与模糊、滚动拼接、GIF 差分、OCR/贴图状态机）
-├── platform/   # 跨平台 Trait 抽象与 macOS 15+ 实现（ScreenCaptureKit / SCRecordingOutput / objc2 / Apple Vision）
-└── app/        # 基于 Native Shell (NSH v0.9.0) 的纯 Rust 视图、AppBridge 控制器与 nsh-testing 无头 UI 测试
+├── core/       # 纯 Rust 领域逻辑（坐标换算、智能吸附、矢量标注与模糊、滚动拼接、GIF 差分与量化、OCR/贴图状态机）
+├── platform/   # 跨平台 Trait 抽象与 macOS 15+ 实现（ScreenCaptureKit / SCRecordingOutput / AVPlayer 音频预览 / objc2 / Apple Vision）
+└── app/        # 基于 Native Shell (NSH v0.10.0) 的纯 Rust 视图（overlay / pin / scroll / 模块化 recording/preview / settings）、共享 icons.rs、AppBridge 与 nsh-testing 无头 UI 测试
 scripts/
 └── bundle-macos.sh
 ```
@@ -163,12 +163,19 @@ scripts/
 # 运行全部单元测试与 NSH 无头 UI 测试
 cargo test --workspace
 
-# 格式化与严格 Clippy 检查
+# 格式化、严格 Clippy、基准编译与脚本语法检查
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace --benches
+bash -n scripts/*.sh
+
+# 运行 Criterion 性能基准测试与 Release 硬件性能测试
+cargo bench -p captr-core
+cargo bench -p captr-app
+cargo test -p captr-platform --release -- --ignored --nocapture
 ```
 
-`captr-app` 当前以纯 Rust 模式运行在 `nsh-platform-macos`（AppKit + Core Animation + CoreText）上，并通过 `AppBridge`（`crates/app/src/bridge.rs`）与 `nsh.json` 预留了 `#[native_module]` 扩展边界，未来无需重写核心与平台层即可无缝接入 TSX 视图或社区扩展。
+`captr-app` 当前以纯 Rust 模式运行在 **Native Shell (NSH) 0.10.0** 的 `nsh-platform-macos`（AppKit + Core Animation + CoreText）后端上，并通过 `captr_root()`（`crates/app/src/lib.rs`）、`AppBridge`（`crates/app/src/bridge.rs`）与 `nsh.json` 预留了 `#[native_module("captr/native")]` 扩展边界，未来无需重写核心与平台层即可无缝接入 TSX 视图或社区扩展。
 
 欢迎共建 **Windows** / **Linux** 后端！所有系统能力均收敛在 `crates/platform/src/traits.rs` 中，详见 [CONTRIBUTING.md](./CONTRIBUTING.md) 与 [AGENTS.md](./AGENTS.md)。
 
