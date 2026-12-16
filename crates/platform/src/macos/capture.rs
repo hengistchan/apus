@@ -902,14 +902,39 @@ mod tests {
     use crate::macos::MacPermissionChecker;
     use crate::traits::{PermissionChecker, PermissionStatus};
 
+    fn can_capture_live_displays(capturer: &MacScreenCapturer, test_name: &str) -> bool {
+        if MacPermissionChecker.screen_recording_status() != PermissionStatus::Granted {
+            eprintln!("skipping {test_name} (Screen Recording not granted)");
+            return false;
+        }
+        if let Ok(displays) = capturer.list_displays()
+            && !displays.is_empty()
+            && displays
+                .iter()
+                .all(|d| objc2_core_graphics::CGDisplayIsAsleep(d.id))
+        {
+            eprintln!("skipping {test_name} (all active displays are asleep)");
+            return false;
+        }
+        if let Ok(shareable) = fetch_shareable_content() {
+            // SAFETY: `SCShareableContent::displays` returns a retained `NSArray<SCDisplay>`.
+            let sc_displays = unsafe { shareable.displays() };
+            if sc_displays.is_empty() {
+                eprintln!(
+                    "skipping {test_name} (ScreenCaptureKit returned zero active displays; display may be asleep or locked)"
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     #[test]
     fn screen_capture_cache_and_lossless_bgra_smoke() {
-        if MacPermissionChecker.screen_recording_status() != PermissionStatus::Granted {
-            eprintln!("skipping live ScreenCaptureKit test (Screen Recording not granted)");
+        let capturer = MacScreenCapturer::new();
+        if !can_capture_live_displays(&capturer, "screen_capture_cache_and_lossless_bgra_smoke") {
             return;
         }
-
-        let capturer = MacScreenCapturer::new();
 
         let cold_start = Instant::now();
         let cold_frames = capturer
@@ -1013,14 +1038,10 @@ mod tests {
     #[test]
     #[ignore = "run in --release with Screen Recording permission to benchmark live display capture"]
     fn perf_capture_all_displays_cold_warm() {
-        if MacPermissionChecker.screen_recording_status() != PermissionStatus::Granted {
-            eprintln!(
-                "skipping perf_capture_all_displays_cold_warm (Screen Recording not granted)"
-            );
+        let capturer = MacScreenCapturer::new();
+        if !can_capture_live_displays(&capturer, "perf_capture_all_displays_cold_warm") {
             return;
         }
-
-        let capturer = MacScreenCapturer::new();
         let cold_t = Instant::now();
         let cold_frames = capturer.capture_all_displays().expect("cold capture");
         let cold_ms = cold_t.elapsed().as_secs_f64() * 1000.0;

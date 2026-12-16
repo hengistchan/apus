@@ -191,6 +191,36 @@ mod tests {
 
     #[test]
     fn background_thread_autoreleasepool_bounds_rss_growth() {
+        // Measure background-thread ObjC RSS growth in an isolated child process
+        // so parallel `cargo test` sibling allocations never inflate process RSS.
+        let exe = std::env::current_exe().expect("current_exe should resolve");
+        let output = std::process::Command::new(exe)
+            .env("CAPTR_TEXT_RSS_PROBE_CHILD", "1")
+            .args([
+                "--exact",
+                "macos::text::tests::background_thread_autoreleasepool_rss_probe_child",
+                "--nocapture",
+            ])
+            .output()
+            .expect("isolated text RSS probe child process should launch");
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
+        if !child_stderr.trim().is_empty() {
+            eprintln!("{}", child_stderr.trim_end());
+        }
+        assert!(
+            output.status.success(),
+            "isolated text RSS probe failed (status={:?}):\nstdout={}\nstderr={child_stderr}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+        );
+    }
+
+    #[test]
+    fn background_thread_autoreleasepool_rss_probe_child() {
+        if std::env::var_os("CAPTR_TEXT_RSS_PROBE_CHILD").is_none() {
+            return;
+        }
+
         let (avg_ms, warmup_mib, final_mib, delta_mib) = std::thread::spawn(|| {
             let size = PhysicalSize::new(1200, 800);
             let mut img = RgbaImageData {
