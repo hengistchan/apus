@@ -12,14 +12,12 @@ rust-version.workspace = true
 captr-core.workspace = true
 ed25519-dalek.workspace = true
 png.workspace = true
-raw-window-handle.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
 dispatch2.workspace = true
 gif.workspace = true
-global-hotkey.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-av-foundation.workspace = true
@@ -33,7 +31,6 @@ objc2-quartz-core.workspace = true
 objc2-screen-capture-kit.workspace = true
 objc2-vision.workspace = true
 tracing.workspace = true
-tray-icon.workspace = true
 
 [lints]
 workspace = true

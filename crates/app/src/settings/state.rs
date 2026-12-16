@@ -167,9 +167,6 @@ impl PrefsState {
         self.recording_target.set(Some(target));
         self.status_note.set(None);
         unregister_all_global_shortcuts();
-        if let Some(services) = &self.bridge.services {
-            let _ = services.overlay.set_hotkeys_suspended(true);
-        }
     }
 
     /// Cancels an in-progress shortcut recording and resumes global shortcuts.
@@ -177,9 +174,6 @@ impl PrefsState {
         if self.recording_target.get_untracked().is_some() {
             self.recording_target.set(None);
             self.bridge.sync_global_shortcuts();
-            if let Some(services) = &self.bridge.services {
-                let _ = services.overlay.set_hotkeys_suspended(false);
-            }
         }
     }
 
@@ -354,10 +348,6 @@ impl PrefsState {
     /// Updates the active UI language preference reactively.
     pub(crate) fn select_language(&self, pref: LanguagePreference) {
         self.bridge.update_settings(|s| s.language = pref);
-        let resolved = resolve_language(pref);
-        if let Some(services) = &self.bridge.services {
-            let _ = services.overlay.set_shell_language(resolved);
-        }
         self.status_note.set(None);
     }
 

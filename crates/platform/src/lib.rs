@@ -2,7 +2,7 @@
 //!
 //! This crate owns all operating-system integrations behind platform-agnostic
 //! traits and the [`PlatformServices`] dependency-injection container. It
-//! intentionally has **zero** dependency on GPUI or `gpui-kit`.
+//! intentionally has **zero** UI framework dependency.
 //!
 //! - macOS 15+ implementation lives under [`macos`] (`#[cfg(target_os = "macos")]`).
 //! - Future Windows and Linux backends can implement the exact same traits under
@@ -19,24 +19,18 @@ pub mod macos;
 
 pub use error::PlatformError;
 pub use export::{encode_rgba_to_png, save_rgba_as_png};
-pub use services::{
-    PlatformServices, PlatformShellHandle, ShellEvent, default_services, init_platform_shell,
-    system_locale,
-};
+pub use services::{PlatformServices, default_services, system_locale};
 pub use traits::{
-    ActiveRecording, CapturedFrame, ClipboardProvider, GlobalHotkeyManager, HotkeySpec,
-    ImageFilterBackend, InputActivityEvent, InputActivityMonitor, InputMonitorGuard,
-    LaunchAtLoginProvider, NativePinConfig, NativePinPalette, NativePinStrings, NativePinWindow,
-    NativeVideoPlayer, OcrBlock, OcrEngine, OverlayWindowMode, PermissionChecker, PermissionStatus,
-    PreviewFrame, RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder,
-    TextRasterizer, TrayAction, TrayManager, UiElementDetector, WindowDetector, WindowOverlayExt,
+    ActiveRecording, CapturedFrame, ClipboardProvider, ImageFilterBackend, InputActivityEvent,
+    InputActivityMonitor, InputMonitorGuard, LaunchAtLoginProvider, OcrBlock, OcrEngine,
+    PermissionChecker, PermissionStatus, PreviewFrame, RecordingRequest, RegionFrameStream,
+    ScreenCapturer, ScreenRecorder, TextRasterizer, UiElementDetector, WindowDetector,
 };
 pub use update::{StagedUpdate, UpdateProgress};
 
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
 ///
-/// Must be cheap enough to call while building animations. Returns `false` on
-/// platforms without a backend and when called off the main thread.
+/// Safe and cheap to call from any thread (including NSH's engine thread).
 #[must_use]
 pub fn prefers_reduced_motion() -> bool {
     #[cfg(target_os = "macos")]
@@ -52,7 +46,7 @@ pub fn prefers_reduced_motion() -> bool {
 /// Returns `true` when the user enabled the system "Reduce transparency" or
 /// "Increase contrast" accessibility preference.
 ///
-/// Returns `false` on platforms without a backend and when called off the main thread.
+/// Safe and cheap to call from any thread (including NSH's engine thread).
 #[must_use]
 pub fn prefers_reduced_transparency() -> bool {
     #[cfg(target_os = "macos")]
@@ -62,139 +56,6 @@ pub fn prefers_reduced_transparency() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
-    }
-}
-
-/// Returns `true` if registering the initial global capture hotkey failed at startup.
-#[must_use]
-pub fn startup_hotkey_failed() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        macos::startup_hotkey_failed()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
-}
-
-/// Spawns a pure native floating Smart Pin window (`NSPanel` + `CALayer` on
-/// macOS), avoiding per-pin GPUI Metal swapchain and atlas memory overhead.
-pub fn spawn_native_pin_window(
-    config: NativePinConfig,
-) -> Result<Box<dyn NativePinWindow>, PlatformError> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::pin::spawn_native_pin_window(config)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = config;
-        Err(PlatformError::Unimplemented("native smart pin"))
-    }
-}
-
-/// Diagnostic snapshot returned by [`probe_stuck_pin_overlay`].
-#[derive(Debug, Clone, Default)]
-pub struct StuckOverlayProbe {
-    /// Host OS version string (e.g. `"Version 15.4 (Build 24E248)"`).
-    pub os_version: String,
-    /// `true` when at least one on-screen window owned by `WindowManager` exists.
-    pub window_manager_present: bool,
-    /// Active display bounds in global top-left logical coordinates.
-    pub displays: Vec<captr_core::coords::LogicalRect>,
-    /// On-screen `WindowManager` `"Gesture Blocking Overlay"` bounds intersecting
-    /// at least one active Smart Pin.
-    pub blocking_overlay_frames: Vec<captr_core::coords::LogicalRect>,
-    /// Live Smart Pin frames `(pin_id, bounds)` in global top-left coordinates.
-    pub pin_frames: Vec<(u64, captr_core::coords::LogicalRect)>,
-    /// Pin IDs whose frame intersects a blocking overlay.
-    pub affected_pin_ids: Vec<u64>,
-}
-
-impl StuckOverlayProbe {
-    /// Returns `true` when at least one active Smart Pin is covered by a
-    /// `WindowManager` `Gesture Blocking Overlay`.
-    #[must_use]
-    pub fn is_blocking(&self) -> bool {
-        !self.affected_pin_ids.is_empty()
-    }
-}
-
-/// Returns active display frames in global top-left logical coordinates.
-#[must_use]
-pub fn display_layout_snapshot() -> Vec<captr_core::coords::LogicalRect> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::pin::display_layout_snapshot()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Vec::new()
-    }
-}
-
-/// Inspects on-screen OS windows for a stuck `WindowManager`
-/// `"Gesture Blocking Overlay"` intersecting any live Smart Pin (including
-/// optional `extra_pin_frames` from GPUI fallback pins).
-#[must_use]
-pub fn probe_stuck_pin_overlay(
-    extra_pin_frames: &[(u64, captr_core::coords::LogicalRect)],
-) -> StuckOverlayProbe {
-    #[cfg(target_os = "macos")]
-    {
-        macos::pin::probe_stuck_pin_overlay(extra_pin_frames)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = extra_pin_frames;
-        StuckOverlayProbe::default()
-    }
-}
-
-/// User-initiated recovery action for unresponsive Smart Pins: restarts macOS
-/// `WindowManager` (re-launched immediately by `launchd`) and re-syncs pin
-/// hover state. Never invoked automatically.
-pub fn recover_unresponsive_pins() -> Result<(), PlatformError> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::pin::recover_unresponsive_pins()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(PlatformError::Unimplemented("pin recovery"))
-    }
-}
-
-/// Enables or disables the tray menu's `"Fix Unresponsive Pins"` item live.
-pub fn set_recover_pins_menu_enabled(enabled: bool) -> Result<(), PlatformError> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::set_recover_pins_menu_enabled(enabled)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = enabled;
-        Ok(())
-    }
-}
-
-/// Attaches a native hardware-accelerated video player (`AVPlayer` +
-/// `AVPlayerLayer` on macOS) to the preview window's content view for smooth
-/// 60fps MP4 playback with synchronized audio and zero GPU atlas uploads.
-pub fn attach_native_video_player(
-    raw_window: raw_window_handle::RawWindowHandle,
-    path: &std::path::Path,
-    initial_bounds: captr_core::coords::LogicalRect,
-) -> Result<Box<dyn NativeVideoPlayer>, PlatformError> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::player::attach_native_video_player(raw_window, path, initial_bounds)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (raw_window, path, initial_bounds);
-        Err(PlatformError::Unimplemented("native video player"))
     }
 }
 
