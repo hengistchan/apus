@@ -26,10 +26,10 @@ use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
-    AnyElement, Bounds, Cursor, FontWeight, Interactive, IntoElement, ParentElement, Points,
-    PressEvent, ResizeMode, ResponderEvent, Signal, Styled, TouchClaim, blocking, cleanup, image,
-    on_key, open_path, px, relative, reveal_path, rgba, set_interval, signal, size, spawn, text,
-    timer, view, when,
+    AnyElement, Bounds, Cursor, FontWeight, Interactive, IntoElement, ParentElement, PointerEvents,
+    Points, PressEvent, ResizeMode, ResponderEvent, Signal, Styled, TouchClaim, blocking, cleanup,
+    image, on_key, open_path, px, relative, reveal_path, rgba, set_interval, signal, size, spawn,
+    text, timer, view, when,
 };
 
 use crate::bridge::AppBridge;
@@ -1858,7 +1858,8 @@ fn build_timeline_section(
                 .bg(rgba(0x0A84FF38))
                 .border_2()
                 .border_color(rgba(0x0A84FFFF))
-                .rounded(px(4.0)),
+                .rounded(px(4.0))
+                .pointer_events(PointerEvents::None),
         )
         // Left trim handle indicator
         .child(
@@ -1874,7 +1875,8 @@ fn build_timeline_section(
                 })
                 .w(px(6.0))
                 .rounded(px(3.0))
-                .bg(rgba(0x0A84FFFF)),
+                .bg(rgba(0x0A84FFFF))
+                .pointer_events(PointerEvents::None),
         )
         // Right trim handle indicator
         .child(
@@ -1890,7 +1892,8 @@ fn build_timeline_section(
                 })
                 .w(px(6.0))
                 .rounded(px(3.0))
-                .bg(rgba(0x0A84FFFF)),
+                .bg(rgba(0x0A84FFFF))
+                .pointer_events(PointerEvents::None),
         )
         // Playhead needle
         .child(
@@ -1905,7 +1908,8 @@ fn build_timeline_section(
                     px((x - 1.0).clamp(0.0, (w - 2.0).max(0.0)))
                 })
                 .w(px(2.0))
-                .bg(rgba(0xFFFFFFFF)),
+                .bg(rgba(0xFFFFFFFF))
+                .pointer_events(PointerEvents::None),
         );
 
     view()

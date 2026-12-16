@@ -142,6 +142,7 @@ pub fn recording_effects_window(
 
     desktop_window()
         .id(format!("captr-recording-effects-{session_id}"))
+        .title(captr_platform::RECORDING_EFFECTS_WINDOW_TITLE)
         .kind(WindowKind::Overlay)
         .default_position(WindowPosition::At(point(
             px(global_region.x as f32),

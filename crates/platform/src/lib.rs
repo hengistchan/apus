@@ -28,6 +28,11 @@ pub use traits::{
 };
 pub use update::{StagedUpdate, UpdateProgress};
 
+/// Window title applied to the Screen Recording presentation effects overlay
+/// (click highlight ripples + Keystroke HUD) so `ScreenCaptureKit` includes it
+/// in recorded video while still excluding all other Captr windows.
+pub const RECORDING_EFFECTS_WINDOW_TITLE: &str = "CaptrRecordingEffects";
+
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
 ///
 /// Safe and cheap to call from any thread (including NSH's engine thread).
