@@ -13,7 +13,7 @@ use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
     AnyElement, FontWeight, IntoElement, Painter, ParentElement, Signal, Styled, canvas, cleanup,
-    effect, point, px, rgba, set_interval, signal, size, text, view, when,
+    dynamic, effect, point, px, rgba, set_interval, signal, size, text, view,
 };
 
 use crate::bridge::AppBridge;
@@ -343,93 +343,93 @@ fn effects_overlay_content(
     .size_full();
 
     // Keystroke HUD badge pill anchored near the bottom center of the region.
-    let keystroke_hud = when(
-        move || {
-            let _tick = frame_tick.get();
-            !keystrokes.get().is_empty()
-        },
-        move || {
-            let _tick = frame_tick.get();
-            let entries = keystrokes.get();
-            let now = Instant::now();
-            let reduced = reduced_motion_enabled();
+    // Uses `dynamic` (not `when`) so every new keystroke and 30fps fade tick
+    // re-renders the pill entries and opacity smoothly.
+    let keystroke_hud = dynamic(move || {
+        let _tick = frame_tick.get();
+        let entries = keystrokes.get();
+        if entries.is_empty() {
+            return view().into_element();
+        }
+        let now = Instant::now();
+        let reduced = reduced_motion_enabled();
 
-            let max_pill_w = max_keystroke_pill_width(region_w);
-            let available_w = (max_pill_w - KEYSTROKE_PILL_PAD_X * 2.0).max(24.0);
+        let max_pill_w = max_keystroke_pill_width(region_w);
+        let available_w = (max_pill_w - KEYSTROKE_PILL_PAD_X * 2.0).max(24.0);
 
-            let newest_alpha = entries
-                .last()
-                .map_or(0.0, |entry| {
-                    let elapsed = now.duration_since(entry.created_at).as_millis() as f32;
-                    keystroke_opacity(elapsed, reduced)
-                })
-                .clamp(0.0, 1.0);
-
-            let bg_alpha = (newest_alpha * 0xE8 as f32).round() as u32;
-            let border_alpha = (newest_alpha * 0x2E as f32).round() as u32;
-            let pill_bg = 0x18181B00 | bg_alpha;
-            let pill_border = 0xFFFFFF00 | border_alpha;
-
-            let total_est_w: f32 = entries
-                .iter()
-                .enumerate()
-                .map(|(i, entry)| {
-                    estimate_keystroke_width(&entry.label)
-                        + if i > 0 { KEYSTROKE_PILL_GAP } else { 0.0 }
-                })
-                .sum();
-            let near_capacity = entries.len() >= 5 && total_est_w > available_w * 0.72;
-
-            let mut pill = view()
-                .max_w(px(max_pill_w))
-                .overflow_hidden()
-                .px(px(KEYSTROKE_PILL_PAD_X))
-                .py(px(7.0))
-                .rounded(px(10.0))
-                .bg(rgba(pill_bg))
-                .border_1()
-                .border_color(rgba(pill_border))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(KEYSTROKE_PILL_GAP));
-
-            for (idx, entry) in entries.iter().enumerate() {
+        let newest_alpha = entries
+            .last()
+            .map_or(0.0, |entry| {
                 let elapsed = now.duration_since(entry.created_at).as_millis() as f32;
-                let time_alpha = keystroke_opacity(elapsed, reduced);
-                let edge_factor = if near_capacity {
-                    match idx {
-                        0 => 0.42,
-                        1 => 0.72,
-                        _ => 1.0,
-                    }
-                } else {
-                    1.0
-                };
-                let ink_alpha = ((time_alpha * edge_factor).clamp(0.0, 1.0) * 255.0).round() as u32;
-                let ink = 0xFAFAFA00 | ink_alpha;
+                keystroke_opacity(elapsed, reduced)
+            })
+            .clamp(0.0, 1.0);
 
-                pill = pill.child(
-                    text(entry.label.clone())
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgba(ink))
-                        .whitespace_nowrap(),
-                );
-            }
+        let bg_alpha = (newest_alpha * 0xE8 as f32).round() as u32;
+        let border_alpha = (newest_alpha * 0x2E as f32).round() as u32;
+        let pill_bg = 0x18181B00 | bg_alpha;
+        let pill_border = 0xFFFFFF00 | border_alpha;
 
-            view()
-                .absolute()
-                .bottom(px(22.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .flex_row()
-                .justify_center()
-                .child(pill)
-        },
-    );
+        let total_est_w: f32 = entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                estimate_keystroke_width(&entry.label)
+                    + if i > 0 { KEYSTROKE_PILL_GAP } else { 0.0 }
+            })
+            .sum();
+        let near_capacity = entries.len() >= 5 && total_est_w > available_w * 0.72;
+
+        let mut pill = view()
+            .max_w(px(max_pill_w))
+            .overflow_hidden()
+            .px(px(KEYSTROKE_PILL_PAD_X))
+            .py(px(7.0))
+            .rounded(px(10.0))
+            .bg(rgba(pill_bg))
+            .border_1()
+            .border_color(rgba(pill_border))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(KEYSTROKE_PILL_GAP));
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let elapsed = now.duration_since(entry.created_at).as_millis() as f32;
+            let time_alpha = keystroke_opacity(elapsed, reduced);
+            let edge_factor = if near_capacity {
+                match idx {
+                    0 => 0.42,
+                    1 => 0.72,
+                    _ => 1.0,
+                }
+            } else {
+                1.0
+            };
+            let ink_alpha = ((time_alpha * edge_factor).clamp(0.0, 1.0) * 255.0).round() as u32;
+            let ink = 0xFAFAFA00 | ink_alpha;
+
+            pill = pill.child(
+                text(entry.label.clone())
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba(ink))
+                    .whitespace_nowrap(),
+            );
+        }
+
+        view()
+            .absolute()
+            .bottom(px(22.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_row()
+            .justify_center()
+            .child(pill)
+            .into_element()
+    });
 
     view()
         .relative()

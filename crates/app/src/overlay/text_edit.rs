@@ -5,7 +5,8 @@
 //! emoji, selection, copy/paste) is never interrupted by per-keystroke
 //! element teardown.
 
-use nsh_core::element::input;
+use nsh_core::element::{KeyOptions, input, on_key_with};
+use nsh_core::keymap::When;
 use nsh_core::prelude::{AnyElement, IntoElement, ParentElement, Styled, px, rgba, view, when};
 
 use super::state::OverlayController;
@@ -26,6 +27,19 @@ pub fn inline_text_editor(ctrl: OverlayController) -> AnyElement {
             let ctrl_change = ctrl.clone();
             let ctrl_key = ctrl.clone();
             let ctrl_submit = ctrl.clone();
+            let ctrl_commit_key = ctrl.clone();
+
+            // `input().multiline(true)` defaults `SubmitBehavior::Newline` and
+            // swallows standard `KeyDown` while focused, so bind `Cmd+Enter`
+            // (macOS) / `Ctrl+Enter` with `When::Always` inside this `when()`
+            // owner so it commits inline text reliably and unregisters on exit.
+            let commit_opts = KeyOptions {
+                when: When::Always,
+                ..KeyOptions::default()
+            };
+            on_key_with("mod+enter", commit_opts, move |_| {
+                ctrl_commit_key.commit_text_edit();
+            });
 
             view()
                 .absolute()

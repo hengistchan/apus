@@ -7,6 +7,7 @@
 //! MP4-to-GIF export with live progress, and offers Save, Save As, Copy, Open,
 //! Reveal, and Discard actions.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -283,6 +284,97 @@ fn finalizing_placeholder(
         .into_element()
 }
 
+/// Tracks temporary recording/export files owned by a Preview session so
+/// retaining one file (e.g. a trimmed MP4 copied to the clipboard) never leaks
+/// sibling temp files (such as the untrimmed original recording).
+#[derive(Clone, Default)]
+struct TempFileRegistry {
+    inner: Arc<Mutex<TempFileRegistryInner>>,
+}
+
+#[derive(Default)]
+struct TempFileRegistryInner {
+    owned: Vec<PathBuf>,
+    retained: HashSet<PathBuf>,
+}
+
+impl TempFileRegistry {
+    fn track(&self, path: PathBuf) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.owned.contains(&path) {
+            guard.owned.push(path);
+        }
+    }
+
+    fn retain(&self, path: &Path) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retained.insert(path.to_path_buf());
+    }
+
+    fn unretain(&self, path: &Path) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retained.remove(path);
+    }
+
+    fn remove_unretained(&self, path: &Path) {
+        let should_delete = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.owned.retain(|p| p != path);
+            !guard.retained.contains(path)
+        };
+        if should_delete {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn cleanup_all(&self) {
+        let to_delete = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retained = &guard.retained;
+            let doomed: Vec<PathBuf> = guard
+                .owned
+                .iter()
+                .filter(|p| !retained.contains(*p))
+                .cloned()
+                .collect();
+            guard.owned.clear();
+            doomed
+        };
+        for path in to_delete {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn discard_all(&self) {
+        let to_delete = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retained.clear();
+            std::mem::take(&mut guard.owned)
+        };
+        for path in to_delete {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PreviewController {
     bridge: AppBridge,
@@ -304,8 +396,7 @@ struct PreviewController {
     prebake_seq: Arc<AtomicU64>,
     prebake_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     alive: Arc<AtomicBool>,
-    keep_temp_file: Arc<AtomicBool>,
-    keep_prebaked_gif: Arc<AtomicBool>,
+    temp_files: TempFileRegistry,
     saved_output_path: Signal<Option<PathBuf>>,
 }
 
@@ -320,10 +411,8 @@ impl PreviewController {
         }
         let prev = self.prebaked_gif.get_untracked();
         self.prebaked_gif.set(PrebakedGifState::Idle);
-        if let PrebakedGifState::Ready { path, .. } = prev
-            && !self.keep_prebaked_gif.load(Ordering::Acquire)
-        {
-            let _ = std::fs::remove_file(&path);
+        if let PrebakedGifState::Ready { path, .. } = prev {
+            self.temp_files.remove_unretained(&path);
         }
     }
 
@@ -353,7 +442,6 @@ impl PreviewController {
 
     fn start_prebake_gif(&self) {
         self.cancel_and_cleanup_prebaked_gif();
-        self.keep_prebaked_gif.store(false, Ordering::Release);
         let seq = self.prebake_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let range = self.trim.get_untracked();
         let fps = self.gif_fps.get_untracked();
@@ -441,6 +529,7 @@ impl PreviewController {
 
             match res {
                 Ok(Ok(file_size_bytes)) => {
+                    ctrl.temp_files.track(dst_bg.clone());
                     ctrl.prebaked_gif.set(PrebakedGifState::Ready {
                         range,
                         fps,
@@ -456,7 +545,7 @@ impl PreviewController {
                                 ctrl.finalize_save_prebaked_gif(dst_bg, dest);
                             }
                             PendingGifAction::Copy => {
-                                ctrl.finalize_copy_file(&dst_bg, true);
+                                ctrl.finalize_copy_file(&dst_bg);
                             }
                         }
                     }
@@ -579,13 +668,14 @@ impl PreviewController {
     fn finalize_save_prebaked_gif(&self, gif_path: PathBuf, dest: PathBuf) {
         if std::fs::rename(&gif_path, &dest).is_ok() {
             tracing::info!(path = %dest.display(), "saved prebaked GIF to disk");
-            self.keep_prebaked_gif.store(true, Ordering::Release);
+            self.temp_files.retain(&gif_path);
             self.saved_output_path.set(Some(dest));
             self.bridge.close_recording();
             return;
         }
         self.exporting.set(true);
-        self.keep_prebaked_gif.store(true, Ordering::Release);
+        self.temp_files.retain(&gif_path);
+        let gif_path_err = gif_path.clone();
         let ctrl = self.clone();
         spawn(async move {
             let dst_bg = dest.clone();
@@ -604,19 +694,19 @@ impl PreviewController {
                 }
                 Ok(Err(err)) => {
                     ctrl.exporting.set(false);
-                    ctrl.keep_prebaked_gif.store(false, Ordering::Release);
+                    ctrl.temp_files.unretain(&gif_path_err);
                     ctrl.status_note.set(Some(err.to_string()));
                 }
                 Err(err) => {
                     ctrl.exporting.set(false);
-                    ctrl.keep_prebaked_gif.store(false, Ordering::Release);
+                    ctrl.temp_files.unretain(&gif_path_err);
                     ctrl.status_note.set(Some(err.to_string()));
                 }
             }
         });
     }
 
-    fn finalize_copy_file(&self, path: &Path, is_prebaked_gif: bool) {
+    fn finalize_copy_file(&self, path: &Path) {
         let copy_res = if let Some(services) = self.bridge.services.as_ref() {
             services
                 .clipboard
@@ -629,11 +719,7 @@ impl PreviewController {
 
         match copy_res {
             Ok(()) => {
-                if is_prebaked_gif {
-                    self.keep_prebaked_gif.store(true, Ordering::Release);
-                } else {
-                    self.keep_temp_file.store(true, Ordering::Release);
-                }
+                self.temp_files.retain(path);
                 self.bridge.close_recording();
             }
             Err(err) => {
@@ -695,13 +781,13 @@ impl PreviewController {
         // MP4 save path
         if !trim.is_trimmed(total_ms) {
             if std::fs::rename(&self.temp_path, &dest).is_ok() {
-                self.keep_temp_file.store(true, Ordering::Release);
+                self.temp_files.retain(&self.temp_path);
                 self.saved_output_path.set(Some(dest));
                 self.bridge.close_recording();
                 return;
             }
             self.exporting.set(true);
-            self.keep_temp_file.store(true, Ordering::Release);
+            self.temp_files.retain(&self.temp_path);
             let src = self.temp_path.clone();
             let ctrl = self.clone();
             spawn(async move {
@@ -720,12 +806,12 @@ impl PreviewController {
                     }
                     Ok(Err(err)) => {
                         ctrl.exporting.set(false);
-                        ctrl.keep_temp_file.store(false, Ordering::Release);
+                        ctrl.temp_files.unretain(&ctrl.temp_path);
                         ctrl.status_note.set(Some(err.to_string()));
                     }
                     Err(err) => {
                         ctrl.exporting.set(false);
-                        ctrl.keep_temp_file.store(false, Ordering::Release);
+                        ctrl.temp_files.unretain(&ctrl.temp_path);
                         ctrl.status_note.set(Some(err.to_string()));
                     }
                 }
@@ -824,7 +910,7 @@ impl PreviewController {
                     path,
                     ..
                 } if range == trim && p_fps == fps && p_w == max_width => {
-                    self.finalize_copy_file(&path, true);
+                    self.finalize_copy_file(&path);
                     return;
                 }
                 PrebakedGifState::Running {
@@ -847,7 +933,7 @@ impl PreviewController {
         }
 
         if !trim.is_trimmed(total_ms) {
-            self.finalize_copy_file(&self.temp_path, false);
+            self.finalize_copy_file(&self.temp_path);
             return;
         }
 
@@ -880,7 +966,8 @@ impl PreviewController {
                         let _ = std::fs::remove_file(&trimmed_path);
                         return;
                     }
-                    ctrl.finalize_copy_file(&trimmed_path, false);
+                    ctrl.temp_files.track(trimmed_path.clone());
+                    ctrl.finalize_copy_file(&trimmed_path);
                 }
                 Ok(Err(err)) => {
                     let _ = std::fs::remove_file(&trimmed_path);
@@ -926,9 +1013,8 @@ impl PreviewController {
     }
 
     fn discard_and_close(&self) {
-        self.keep_temp_file.store(false, Ordering::Release);
-        self.keep_prebaked_gif.store(false, Ordering::Release);
         self.cancel_and_cleanup_prebaked_gif();
+        self.temp_files.discard_all();
         self.bridge.close_recording();
     }
 }
@@ -952,8 +1038,8 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
     let saved_output_path: Signal<Option<PathBuf>> = signal(None);
 
     let alive = Arc::new(AtomicBool::new(true));
-    let keep_temp_file = Arc::new(AtomicBool::new(false));
-    let keep_prebaked_gif = Arc::new(AtomicBool::new(false));
+    let temp_files = TempFileRegistry::default();
+    temp_files.track(rec.temp_path.clone());
     let prebake_seq = Arc::new(AtomicU64::new(0));
     let prebake_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
@@ -977,8 +1063,7 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
         prebake_seq,
         prebake_cancel,
         alive: Arc::clone(&alive),
-        keep_temp_file: Arc::clone(&keep_temp_file),
-        keep_prebaked_gif: Arc::clone(&keep_prebaked_gif),
+        temp_files,
         saved_output_path,
     };
 
@@ -1105,9 +1190,7 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
         tick_task.cancel();
         ctrl_cleanup.alive.store(false, Ordering::SeqCst);
         ctrl_cleanup.cancel_and_cleanup_prebaked_gif();
-        if !ctrl_cleanup.keep_temp_file.load(Ordering::Acquire) {
-            let _ = std::fs::remove_file(&ctrl_cleanup.temp_path);
-        }
+        ctrl_cleanup.temp_files.cleanup_all();
     });
 
     // Window-scoped keyboard shortcuts matching the previous Preview modal.
@@ -2095,5 +2178,32 @@ mod tests {
     fn gif_quality_presets_have_ordered_widths() {
         assert!(GifQualityPreset::Compact.max_width() < GifQualityPreset::Standard.max_width());
         assert!(GifQualityPreset::Standard.max_width() < GifQualityPreset::High.max_width());
+    }
+
+    #[test]
+    fn temp_file_registry_retains_trimmed_copy_and_cleans_original() {
+        let dir = std::env::temp_dir().join(format!("captr-test-reg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let original = dir.join("orig.mp4");
+        let trimmed = dir.join("trimmed.mp4");
+        let _ = std::fs::write(&original, b"orig");
+        let _ = std::fs::write(&trimmed, b"trim");
+
+        let reg = TempFileRegistry::default();
+        reg.track(original.clone());
+        reg.track(trimmed.clone());
+        reg.retain(&trimmed);
+        reg.cleanup_all();
+
+        assert!(
+            !original.exists(),
+            "unretained original temp MP4 should be deleted"
+        );
+        assert!(
+            trimmed.exists(),
+            "retained trimmed copy should remain for clipboard"
+        );
+        let _ = std::fs::remove_file(&trimmed);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
