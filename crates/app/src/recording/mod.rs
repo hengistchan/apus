@@ -31,8 +31,8 @@ use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::element::{ComponentBuilder, ImageSrc};
 use nsh_core::prelude::{
     AnyElement, FontWeight, Interactive, IntoElement, ParentElement, Signal, Styled, blocking,
-    cleanup, effect, on_key, point, px, rgba, set_interval, signal, size, spawn, svg, text, timer,
-    view, when,
+    cleanup, effect, on_key, point, px, rgba, set_interval, signal, size, svg, text, timer, view,
+    when,
 };
 
 use self::effects::recording_effects_window;
@@ -145,7 +145,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                     if let Ok(mut guard) = handle_eff.lock()
                         && let Some(prev) = guard.take()
                     {
-                        spawn(async move {
+                        bridge_eff.spawn_detached(async move {
                             let _ = blocking(move || prev.cancel()).await;
                         });
                     }
@@ -200,7 +200,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                     let startup_bg = Arc::clone(&startup_eff);
                     let my_session_id = session.id;
 
-                    spawn(async move {
+                    bridge_eff.spawn_detached(async move {
                         let started = blocking(move || recorder.start_recording(request)).await;
                         match started {
                             Ok(Ok(handle)) => {
@@ -251,7 +251,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                     let my_session_id = session.id;
                     let bridge_fin = bridge_eff.clone();
 
-                    spawn(async move {
+                    bridge_eff.spawn_detached(async move {
                         let wait_start = Instant::now();
                         while !startup_wait.load(Ordering::Acquire)
                             && wait_start.elapsed() < Duration::from_secs(3)
@@ -315,7 +315,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                         if let Ok(mut guard) = handle_eff.lock()
                             && let Some(rec) = guard.take()
                         {
-                            spawn(async move {
+                            bridge_eff.spawn_detached(async move {
                                 let _ = blocking(move || rec.cancel()).await;
                             });
                         }

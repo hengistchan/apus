@@ -27,8 +27,8 @@ use nsh_core::desktop::{WindowFrame, WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{WindowRef, current_window, window as desktop_window};
 use nsh_core::prelude::{
-    AnyElement, Bounds, ContextMenuEvent, Cursor, Interactive, IntoElement, MouseEvent, Painter,
-    ParentElement, PinchEvent, PointerEvents, Points, PressEvent, ResponderEvent, Signal,
+    AnyElement, Bounds, ContextMenuEvent, Cursor, Interactive, IntoElement, MouseEvent, Owner,
+    Painter, ParentElement, PinchEvent, PointerEvents, Points, PressEvent, ResponderEvent, Signal,
     SignalEquals, Styled, TouchClaim, WheelEvent, blocking, bounds, canvas, dynamic, each, image,
     on_key, point, px, rgba, set_timeout, signal, signal_with, size, spawn, view, when,
 };
@@ -103,6 +103,9 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
 /// Cheap to clone (`Copy` signals + `Arc` pixel buffer + [`AppBridge`] + [`WindowRef`]).
 #[derive(Clone)]
 pub(crate) struct PinController {
+    /// Window-root NSH [`Owner`] so tasks and toast timers started from the
+    /// `dynamic` micro-toolbar survive toolbar reruns and cancel on pin close.
+    owner: Owner,
     pub(crate) pin_id: u64,
     pub(crate) rgba: Arc<[u8]>,
     pub(crate) pixel_size: PhysicalSize,
@@ -124,6 +127,7 @@ impl PinController {
     fn new(entry: &PinEntry, bridge: AppBridge, window_ref: WindowRef) -> Self {
         let initial_size = entry.state.current_size();
         Self {
+            owner: Owner::current(),
             pin_id: entry.id,
             rgba: Arc::clone(&entry.rgba),
             pixel_size: entry.pixel_size,
@@ -142,6 +146,12 @@ impl PinController {
         }
     }
 
+    fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            drop(spawn(future));
+        });
+    }
+
     fn lang(&self) -> ResolvedLanguage {
         resolve_language(self.bridge.settings.get_untracked().language)
     }
@@ -154,14 +164,16 @@ impl PinController {
 
         let toast_sig = self.toast;
         let seq_sig = self.toast_seq;
-        drop(set_timeout(
-            Duration::from_millis(TOAST_AUTO_DISMISS_MS),
-            move || {
-                if seq_sig.get_untracked() == next_seq {
-                    toast_sig.set(None);
-                }
-            },
-        ));
+        self.owner.run(|| {
+            drop(set_timeout(
+                Duration::from_millis(TOAST_AUTO_DISMISS_MS),
+                move || {
+                    if seq_sig.get_untracked() == next_seq {
+                        toast_sig.set(None);
+                    }
+                },
+            ));
+        });
     }
 
     /// Displays a persistent toast until cleared or replaced (used while OCR is running).
@@ -331,7 +343,7 @@ impl PinController {
         let ocr_engine = Arc::clone(&services.ocr);
         let ctrl = self.clone();
 
-        spawn(async move {
+        self.spawn_in_window(async move {
             let started = Instant::now();
             let result = blocking(move || ocr_engine.recognize_rgba(&rgba, phys_size)).await;
 
@@ -412,7 +424,7 @@ impl PinController {
         let bridge = self.bridge.clone();
         self.show_toast(strings(self.lang()).pin_copied_image);
 
-        spawn(async move {
+        self.spawn_in_window(async move {
             let res =
                 blocking(move || bridge.copy_rgba_image(phys_size.width, phys_size.height, &rgba))
                     .await;
@@ -434,7 +446,7 @@ impl PinController {
         let phys_size = self.pixel_size;
         let ctrl = self.clone();
 
-        spawn(async move {
+        self.spawn_in_window(async move {
             let target_path = match ctrl
                 .bridge
                 .prompt_save_file(&default_name, "PNG Image", &["png"])

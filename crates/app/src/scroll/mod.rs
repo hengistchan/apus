@@ -51,6 +51,8 @@ const GUIDE_PULSE_TICKS: u32 = 10;
 /// action handlers for a single [`ScrollSession`].
 #[derive(Clone)]
 pub struct ScrollHudState {
+    /// Window-root NSH [`Owner`] so export tasks survive HUD `dynamic` reruns.
+    owner: nsh_core::prelude::Owner,
     pub(crate) phase: Signal<ScrollPhase>,
     pub(crate) stitched_size: Signal<PhysicalSize>,
     pub(crate) frame_count: Signal<usize>,
@@ -70,6 +72,7 @@ impl ScrollHudState {
     #[must_use]
     pub fn new(pipeline: ScrollPipeline, scale_factor: f64, global_origin: LogicalPoint) -> Self {
         Self {
+            owner: nsh_core::prelude::Owner::current(),
             phase: signal(ScrollPhase::Capturing),
             stitched_size: signal(PhysicalSize::new(0, 0)),
             frame_count: signal(0),
@@ -83,6 +86,12 @@ impl ScrollHudState {
             scale_factor: scale_factor.max(1.0),
             global_origin,
         }
+    }
+
+    fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            drop(spawn(future));
+        });
     }
 
     /// Applies an incremental [`ScrollProgress`] snapshot to the reactive HUD signals.
@@ -145,7 +154,7 @@ impl ScrollHudState {
         self.error_message.set(None);
 
         let state = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let pipeline = state.pipeline.clone();
             let bridge_bg = bridge.clone();
             let res = blocking(move || {
@@ -197,7 +206,7 @@ impl ScrollHudState {
 
         let path = default_scroll_save_path(&bridge.shared_settings);
         let state = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let pipeline = state.pipeline.clone();
             let path_bg = path.clone();
             let res = blocking(move || {
@@ -254,7 +263,7 @@ impl ScrollHudState {
         let scale = self.scale_factor.max(1.0);
         let origin = self.global_origin;
         let state = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let pipeline = state.pipeline.clone();
             let image_res = blocking(move || pipeline.take_stitched_image()).await;
 

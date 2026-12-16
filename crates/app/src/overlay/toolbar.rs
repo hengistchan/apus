@@ -17,8 +17,8 @@ use captr_core::settings::{ResolvedLanguage, ToolbarToolId};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{
     AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
-    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, PressEvent, Styled, dynamic, px,
-    rgba, svg, text, view,
+    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, PressEvent, Styled, computed,
+    dynamic, px, rgba, svg, text, view,
 };
 
 use super::icons::{
@@ -616,12 +616,20 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
     let rec_sig = ctrl.recording_options;
     let settings_sig = ctrl.bridge.settings;
 
-    dynamic(move || {
+    // Decouple high-frequency pointer moves (which update `session_sig` with
+    // `SignalEquals::Never`) from rebuilding the toolbar subtree: the toolbar
+    // only needs to rebuild when entering/leaving `Selected` or when the
+    // selection rectangle itself changes.
+    let selected_rect = computed(move || {
         let session = session_sig.get();
         if session.phase() != CapturePhase::Selected {
-            return view().into_element();
+            return None;
         }
-        let Some(sel) = session.selection() else {
+        session.selection().map(|sel| sel.rect())
+    });
+
+    dynamic(move || {
+        let Some(sel_rect) = selected_rect.get() else {
             return view().into_element();
         };
 
@@ -635,7 +643,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         if ctrl.mode == OverlayMode::Record {
             return render_recording_setup_bar(
                 &ctrl,
-                sel.rect(),
+                sel_rect,
                 display_size,
                 safe_area,
                 rec_sig.get(),
@@ -693,7 +701,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         let secondary_h = if secondary_w > 0.0 { toolbar_h } else { 0.0 };
 
         let layout = compute_toolbar_layout_with_insets(
-            sel.rect(),
+            sel_rect,
             display_size,
             LogicalSize::new(primary_w, toolbar_h),
             LogicalSize::new(secondary_w, secondary_h),

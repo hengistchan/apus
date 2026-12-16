@@ -23,7 +23,7 @@ use captr_core::selection::{ResizeHandle, SelectionHit};
 use captr_core::window::WindowSnapshot;
 use captr_platform::{CapturedFrame, PermissionStatus, save_rgba_as_png};
 use nsh_core::prelude::{
-    Cursor, KeyEvent, Signal, SignalEquals, blocking, signal, signal_with, spawn, timer,
+    Cursor, KeyEvent, Owner, Signal, SignalEquals, blocking, signal, signal_with, spawn, timer,
 };
 
 use crate::bridge::{AppBridge, OverlayMode};
@@ -208,6 +208,9 @@ pub enum OcrUiState {
 /// Shared reactive controller for one display's capture overlay window.
 #[derive(Clone)]
 pub struct OverlayController {
+    /// Window-root NSH [`Owner`] so tasks spawned from `dynamic` toolbar
+    /// callbacks survive toolbar reruns and cancel cleanly when the overlay closes.
+    owner: Owner,
     /// Global app bridge (settings, platform services, cross-window actions).
     pub bridge: AppBridge,
     /// Screenshot vs. Screen Recording region selection mode.
@@ -270,6 +273,7 @@ impl OverlayController {
         let style = settings.annotation_style;
 
         Self {
+            owner: Owner::current(),
             bridge,
             mode,
             display,
@@ -295,6 +299,13 @@ impl OverlayController {
         }
     }
 
+    /// Spawns an overlay-scoped async task under the window-root [`Owner`].
+    fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            drop(spawn(future));
+        });
+    }
+
     /// Shows a floating toast message that auto-dismisses after `duration_ms`
     /// (unless `duration_ms == 0`, which keeps it visible until replaced).
     pub fn show_toast(&self, message: impl Into<String>, kind: ToastKind, duration_ms: u64) {
@@ -306,7 +317,7 @@ impl OverlayController {
         }));
         if duration_ms > 0 {
             let toast_sig = self.toast;
-            spawn(async move {
+            self.spawn_in_window(async move {
                 timer(Duration::from_millis(duration_ms)).await;
                 toast_sig.update(|slot| {
                     if slot.as_ref().is_some_and(|t| t.id == id) {
@@ -1117,7 +1128,7 @@ impl OverlayController {
             .map(|w| w.owner_pid);
         let cached_sig = self.cached_ax_rect;
 
-        spawn(async move {
+        self.spawn_in_window(async move {
             let res =
                 blocking(move || services.ui_elements.hit_test_element(global_pt, target_pid))
                     .await;
@@ -1293,7 +1304,7 @@ impl OverlayController {
         let ctrl = self.clone();
         let sel_rect = sel.rect();
 
-        spawn(async move {
+        self.spawn_in_window(async move {
             let result = blocking(move || services.ocr.recognize_rgba(&img.rgba, img.size)).await;
             match result {
                 Ok(Ok(blocks)) => {

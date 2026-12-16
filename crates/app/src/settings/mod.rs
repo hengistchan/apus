@@ -20,7 +20,7 @@ use nsh_base::{tab, tabs};
 use nsh_core::desktop::{
     TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition,
 };
-use nsh_core::element::desktop::window as desktop_window;
+use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::geometry::Axis;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, KeyEvent, ParentElement,
@@ -91,11 +91,14 @@ pub fn preferences_host(bridge: AppBridge) -> AnyElement {
 
 /// Inner content of the Preferences window (directly mountable in headless tests).
 pub fn preferences_content(bridge: AppBridge) -> AnyElement {
+    bridge.set_preferences_window(Some(current_window()));
     let state = PrefsState::new(bridge.clone());
 
     let state_cleanup = state.clone();
+    let bridge_cleanup = bridge.clone();
     cleanup(move || {
         state_cleanup.cancel_recording_hotkey();
+        bridge_cleanup.set_preferences_window(None);
     });
 
     // React to "Check for Updates..." triggered from the system tray.

@@ -377,6 +377,8 @@ impl TempFileRegistry {
 
 #[derive(Clone)]
 struct PreviewController {
+    /// Window-root NSH [`Owner`] so prebake/export tasks survive `when`/`dynamic` reruns.
+    owner: nsh_core::prelude::Owner,
     bridge: AppBridge,
     temp_path: PathBuf,
     scale_factor: f64,
@@ -401,6 +403,12 @@ struct PreviewController {
 }
 
 impl PreviewController {
+    fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            drop(spawn(future));
+        });
+    }
+
     fn cancel_and_cleanup_prebaked_gif(&self) {
         self.prebake_seq.fetch_add(1, Ordering::SeqCst);
         self.pending_gif_action.set(None);
@@ -428,7 +436,7 @@ impl PreviewController {
         }
         let my_seq = self.prebake_seq.load(Ordering::SeqCst);
         let ctrl = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             timer(delay).await;
             if ctrl.alive.load(Ordering::Acquire)
                 && ctrl.prebake_seq.load(Ordering::SeqCst) == my_seq
@@ -483,7 +491,7 @@ impl PreviewController {
         };
 
         let ctrl_poll = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             while !done_for_poll.load(Ordering::Acquire) && ctrl_poll.alive.load(Ordering::Acquire)
             {
                 timer(Duration::from_millis(80)).await;
@@ -506,7 +514,7 @@ impl PreviewController {
         });
 
         let ctrl = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let dst_inner = dst_bg.clone();
             let res = blocking(move || {
                 export_mp4_to_gif(&src, &dst_inner, opts, &cancel_bg, |p| {
@@ -677,7 +685,7 @@ impl PreviewController {
         self.temp_files.retain(&gif_path);
         let gif_path_err = gif_path.clone();
         let ctrl = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let dst_bg = dest.clone();
             let res = blocking(move || {
                 std::fs::copy(&gif_path, &dst_bg)?;
@@ -790,7 +798,7 @@ impl PreviewController {
             self.temp_files.retain(&self.temp_path);
             let src = self.temp_path.clone();
             let ctrl = self.clone();
-            spawn(async move {
+            self.spawn_in_window(async move {
                 let dst_bg = dest.clone();
                 let res = blocking(move || {
                     std::fs::copy(&src, &dst_bg)?;
@@ -826,7 +834,7 @@ impl PreviewController {
             .set(Some(strings(lang).rec_trimming.to_string()));
         let src = self.temp_path.clone();
         let ctrl = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let dst_bg = dest.clone();
             let res = blocking(move || {
                 trim_recording(
@@ -878,7 +886,7 @@ impl PreviewController {
         let filter_name = format.label();
         let ext = format.extension();
         let ctrl = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             match ctrl
                 .bridge
                 .prompt_save_file(&default_name, filter_name, &[ext])
@@ -947,7 +955,7 @@ impl PreviewController {
             .map_or(0, |d| d.as_secs());
         let trimmed_path = std::env::temp_dir().join(format!("captr-trimmed-{ts}.mp4"));
         let ctrl = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let trimmed_bg = trimmed_path.clone();
             let res = blocking(move || {
                 trim_recording(
@@ -999,7 +1007,7 @@ impl PreviewController {
         let target = self.current_preview_file();
         if open_file_in_default_app(&target).is_err() {
             let path_fallback = target.clone();
-            spawn(async move {
+            self.spawn_in_window(async move {
                 let _ = open_path(path_fallback).await;
             });
         }
@@ -1007,7 +1015,7 @@ impl PreviewController {
 
     fn reveal_in_finder(&self) {
         let target = self.current_preview_file();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let _ = reveal_path(target).await;
         });
     }
@@ -1044,6 +1052,7 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
     let prebake_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
     let ctrl = PreviewController {
+        owner: nsh_core::prelude::Owner::current(),
         bridge: bridge.clone(),
         temp_path: rec.temp_path.clone(),
         scale_factor: rec.scale_factor.max(1.0),

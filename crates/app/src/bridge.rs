@@ -27,7 +27,8 @@ use captr_platform::{
     CapturedFrame, PermissionStatus, PlatformError, PlatformServices, default_services,
 };
 use nsh_core::element::desktop::{
-    MenuItem, quit, register_global_shortcut, set_tray, tray, unregister_all_global_shortcuts,
+    MenuItem, WindowRef, quit, register_global_shortcut, set_tray, tray,
+    unregister_all_global_shortcuts,
 };
 use nsh_core::element::{Answer, ImageSrc};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
@@ -353,6 +354,19 @@ pub struct AppBridge {
     capture_in_flight: Arc<AtomicBool>,
     /// Active RAII global-shortcut suspension count (e.g. while recording a hotkey).
     shortcut_suspensions: Arc<AtomicUsize>,
+    /// Monotonic generation counter invalidating superseded async shortcut registrations.
+    shortcut_generation: Arc<AtomicU64>,
+    /// Live handle to the Preferences window so re-opening focuses it when already open.
+    preferences_window: Signal<Option<WindowRef>>,
+}
+
+/// RAII guard releasing [`AppBridge::capture_in_flight`] even if the capture task is cancelled.
+struct CaptureInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for CaptureInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// RAII guard that temporarily suspends global shortcuts while active (e.g.
@@ -434,6 +448,8 @@ impl AppBridge {
             next_id: Arc::new(AtomicU64::new(1)),
             capture_in_flight: Arc::new(AtomicBool::new(false)),
             shortcut_suspensions: Arc::new(AtomicUsize::new(0)),
+            shortcut_generation: Arc::new(AtomicU64::new(0)),
+            preferences_window: signal(None),
         }
     }
 
@@ -530,12 +546,14 @@ impl AppBridge {
 
     /// Registers `capture_hotkey` and `record_hotkey` under a detached NSH
     /// [`Owner`] (so closing Preferences never unregisters them) and returns
-    /// the raw `(capture_ok, record_ok)` registration answers.
+    /// `(generation, capture_ok, record_ok)` so callers can ignore superseded
+    /// registration answers.
     pub fn register_shortcuts_for(
         &self,
         capture_hotkey: Hotkey,
         record_hotkey: Hotkey,
-    ) -> (Answer<bool>, Answer<bool>) {
+    ) -> (u64, Answer<bool>, Answer<bool>) {
+        let generation = self.shortcut_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let capture_keystroke = hotkey_to_nsh_keystroke(capture_hotkey);
         let record_keystroke = hotkey_to_nsh_keystroke(record_hotkey);
         let bridge_cap = self.clone();
@@ -553,11 +571,18 @@ impl AppBridge {
         });
 
         tracing::info!(
+            generation,
             capture = %capture_keystroke,
             record = %record_keystroke,
             "registered NSH global shortcuts"
         );
-        (capture_answer, record_answer)
+        (generation, capture_answer, record_answer)
+    }
+
+    /// Returns `true` when `generation` is still the latest global-shortcut registration.
+    #[must_use]
+    pub fn is_latest_shortcut_generation(&self, generation: u64) -> bool {
+        self.shortcut_generation.load(Ordering::Acquire) == generation
     }
 
     /// Temporarily suspends all global shortcuts until the returned
@@ -566,6 +591,7 @@ impl AppBridge {
     pub fn suspend_global_shortcuts(&self) -> ShortcutSuspensionGuard {
         let prev = self.shortcut_suspensions.fetch_add(1, Ordering::AcqRel);
         if prev == 0 {
+            self.shortcut_generation.fetch_add(1, Ordering::AcqRel);
             unregister_all_global_shortcuts();
         }
         ShortcutSuspensionGuard {
@@ -581,13 +607,17 @@ impl AppBridge {
         let current = self.settings.get_untracked();
         let cap_label = hotkey_to_nsh_keystroke(current.capture_hotkey);
         let rec_label = hotkey_to_nsh_keystroke(current.record_hotkey);
-        let (capture_answer, record_answer) =
+        let (generation, capture_answer, record_answer) =
             self.register_shortcuts_for(current.capture_hotkey, current.record_hotkey);
 
+        let bridge = self.clone();
         let failed_sig = self.startup_hotkey_failed;
         self.spawn_detached(async move {
             let cap_ok = capture_answer.await;
             let rec_ok = record_answer.await;
+            if !bridge.is_latest_shortcut_generation(generation) {
+                return;
+            }
             let any_failed = !cap_ok || !rec_ok;
             failed_sig.set(any_failed);
             if !cap_ok {
@@ -629,12 +659,17 @@ impl AppBridge {
             MenuItem::new(quit_text).on_select(quit),
         ];
 
-        set_tray(
-            tray()
-                .icon(ImageSrc::svg_markup(TRAY_VIEWFINDER_SVG))
-                .tooltip("Captr")
-                .menu(menu),
-        );
+        // Bind the tray menu to a detached Owner so calling `sync_tray()` from
+        // inside a `dynamic` or `effect` (e.g., switching language in Preferences)
+        // never disposes the tray handlers when that reactive scope reruns.
+        Owner::detached().run(|| {
+            set_tray(
+                tray()
+                    .icon(ImageSrc::svg_markup(TRAY_VIEWFINDER_SVG))
+                    .tooltip("Captr")
+                    .menu(menu),
+            );
+        });
     }
 
     /// Triggers a fresh per-display capture session:
@@ -653,11 +688,12 @@ impl AppBridge {
             return;
         }
 
+        let _in_flight_guard = CaptureInFlightGuard(Arc::clone(&self.capture_in_flight));
+
         // Hide any existing overlay BEFORE taking a fresh snapshot.
         self.overlay_session.set(None);
 
         let Some(services) = self.services.clone() else {
-            self.capture_in_flight.store(false, Ordering::Release);
             tracing::warn!("start_capture called without platform services");
             return;
         };
@@ -665,13 +701,13 @@ impl AppBridge {
         if services.permissions.screen_recording_status() != PermissionStatus::Granted {
             tracing::warn!("Screen Recording permission not granted; requesting access");
             let _ = services.permissions.request_screen_recording();
-            self.capture_in_flight.store(false, Ordering::Release);
             self.open_preferences();
             return;
         }
 
         let bridge = self.clone();
-        spawn(async move {
+        self.spawn_detached(async move {
+            let _guard = _in_flight_guard;
             let started = Instant::now();
             let result = blocking(move || {
                 std::thread::scope(|scope| {
@@ -685,7 +721,7 @@ impl AppBridge {
             })
             .await;
 
-            bridge.capture_in_flight.store(false, Ordering::Release);
+            drop(_guard);
 
             match result {
                 Ok(Ok((frames, windows))) => {
@@ -815,16 +851,36 @@ impl AppBridge {
         self.recording_session.set(None);
     }
 
+    /// Registers or clears the active Preferences [`WindowRef`] so re-opening
+    /// Preferences while it is already open brings it to the front.
+    pub fn set_preferences_window(&self, window: Option<WindowRef>) {
+        self.preferences_window.set(window);
+    }
+
+    fn focus_preferences_if_open(&self) {
+        if let Some(win) = self.preferences_window.get_untracked() {
+            win.focus();
+        }
+    }
+
     /// Opens or focuses the Preferences window.
     pub fn open_preferences(&self) {
         self.preferences_check_updates.set(false);
+        let already_open = self.preferences_open.get_untracked();
         self.preferences_open.set(true);
+        if already_open {
+            self.focus_preferences_if_open();
+        }
     }
 
     /// Opens the Preferences window and triggers an immediate update check.
     pub fn open_preferences_check_updates(&self) {
         self.preferences_check_updates.set(true);
+        let already_open = self.preferences_open.get_untracked();
         self.preferences_open.set(true);
+        if already_open {
+            self.focus_preferences_if_open();
+        }
     }
 
     /// Closes the Preferences window.

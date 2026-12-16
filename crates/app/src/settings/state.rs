@@ -50,6 +50,9 @@ pub(crate) enum UpdateCheckState {
 #[derive(Clone)]
 pub(crate) struct PrefsState {
     pub bridge: AppBridge,
+    /// Window-root NSH [`Owner`] so tasks spawned from `dynamic`/`effect` UI
+    /// callbacks survive subtree reruns and cancel cleanly when Preferences closes.
+    owner: Owner,
     pub active_tab: Signal<PreferencesTab>,
     pub recording_target: Signal<Option<HotkeyTarget>>,
     pub status_note: Signal<Option<String>>,
@@ -92,6 +95,7 @@ impl PrefsState {
 
         let state = Self {
             bridge,
+            owner: Owner::current(),
             active_tab: signal(PreferencesTab::General),
             recording_target: signal(None),
             status_note: signal(initial_note),
@@ -124,7 +128,7 @@ impl PrefsState {
 
         // Query NSH desktop login-item status asynchronously (no-op in headless tests).
         let state_login = state.clone();
-        spawn(async move {
+        state.spawn_in_window(async move {
             let enabled = launch_at_login().await;
             if enabled {
                 state_login.launch_at_login_enabled.set(true);
@@ -132,6 +136,13 @@ impl PrefsState {
         });
 
         state
+    }
+
+    /// Spawns a Preferences-scoped async task under the window-root [`Owner`].
+    fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            drop(spawn(future));
+        });
     }
 
     /// Switches the active Preferences tab and cancels any active hotkey recording.
@@ -231,15 +242,18 @@ impl PrefsState {
             HotkeyTarget::Capture => (hotkey, current.record_hotkey),
             HotkeyTarget::Record => (current.capture_hotkey, hotkey),
         };
-        let (cap_answer, rec_answer) = self
+        let (generation, cap_answer, rec_answer) = self
             .bridge
             .register_shortcuts_for(next_capture, next_record);
 
         let state = self.clone();
-        let prefs_owner = Owner::current();
+        let prefs_owner = self.owner;
         self.bridge.spawn_detached(async move {
             let cap_ok = cap_answer.await;
             let rec_ok = rec_answer.await;
+            if !state.bridge.is_latest_shortcut_generation(generation) {
+                return;
+            }
             let target_ok = match target {
                 HotkeyTarget::Capture => cap_ok,
                 HotkeyTarget::Record => rec_ok,
@@ -343,7 +357,7 @@ impl PrefsState {
     /// Opens the native folder picker via `AppBridge::prompt_pick_folder` (`pick_paths`).
     pub(crate) fn choose_custom_save_dir(&self) {
         let state = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let Ok(Some(chosen)) = state.bridge.prompt_pick_folder().await else {
                 return;
             };
@@ -374,7 +388,7 @@ impl PrefsState {
     /// to `captr_platform`'s provider when running outside a packaged NSH bundle).
     pub(crate) fn toggle_launch_at_login(&self, checked: bool) {
         let state = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             match set_launch_at_login(checked).await {
                 Ok(()) => {
                     state.launch_at_login_enabled.set(checked);
@@ -450,7 +464,7 @@ impl PrefsState {
         self.update_state.set(UpdateCheckState::Checking);
         let state = self.clone();
         let current_ver = env!("CARGO_PKG_VERSION").to_string();
-        spawn(async move {
+        self.spawn_in_window(async move {
             let result =
                 blocking(move || check_for_update("hengistchan/captr", &current_ver)).await;
             let next = match result {
@@ -490,7 +504,7 @@ impl PrefsState {
 
         // Background progress publisher.
         let state_poll = self.clone();
-        spawn(async move {
+        self.spawn_in_window(async move {
             loop {
                 nsh_core::prelude::timer(std::time::Duration::from_millis(200)).await;
                 if state_poll.update_seq.get_untracked() != seq
@@ -508,7 +522,7 @@ impl PrefsState {
         });
 
         let cancel_check = Arc::clone(&cancel);
-        spawn(async move {
+        self.spawn_in_window(async move {
             let result = blocking(move || {
                 download_update(
                     "hengistchan/captr",
