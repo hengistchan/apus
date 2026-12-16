@@ -9,10 +9,7 @@ use std::time::{Duration, Instant};
 
 use captr_core::coords::{LogicalPoint, LogicalRect};
 use captr_platform::{InputActivityEvent, InputMonitorGuard};
-use nsh_core::desktop::{
-    WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPointerEvents,
-    WindowPosition, Workspaces,
-};
+use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
     AnyElement, FontWeight, IntoElement, Painter, ParentElement, Signal, Styled, canvas, cleanup,
@@ -137,18 +134,7 @@ pub fn recording_effects_window(
     capture_keys: Signal<bool>,
     bridge: AppBridge,
 ) -> AnyElement {
-    let mut attrs = WindowAttributes::default();
-    attrs.frame = Some(WindowFrameStyle::None);
-    attrs.level = Some(WindowLevel::Floating);
-    attrs.workspaces = Some(Workspaces::All);
-    attrs.transparent = Some(true);
-    attrs.shadow = Some(false);
-    attrs.activate = Some(false);
-    attrs.focusable = Some(false);
-    attrs.taskbar = Some(false);
-    attrs.resizable = Some(false);
-    attrs.movable = Some(false);
-    attrs.pointer_events = Some(WindowPointerEvents::None);
+    let attrs = crate::window_presets::passive_hud_overlay(WindowLevel::Floating);
 
     let region_origin = LogicalPoint::new(global_region.x, global_region.y);
     let region_w = global_region.width.max(1.0) as f32;

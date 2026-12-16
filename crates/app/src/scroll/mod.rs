@@ -24,10 +24,7 @@ use captr_core::image::RgbaImageData;
 use captr_core::pin::PinState;
 use captr_core::settings::ResolvedLanguage;
 use captr_platform::save_rgba_as_png;
-use nsh_core::desktop::{
-    WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPointerEvents,
-    WindowPosition, Workspaces,
-};
+use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
@@ -367,18 +364,7 @@ fn mount_scroll_session(bridge: AppBridge, session: ScrollSession) -> AnyElement
 
 /// Builds the click-through borderless overlay window framing the scroll region.
 fn build_guide_window(session_id: u64, bounds: LogicalRect, state: ScrollHudState) -> AnyElement {
-    let mut attrs = WindowAttributes::default();
-    attrs.frame = Some(WindowFrameStyle::None);
-    attrs.level = Some(WindowLevel::AboveDock);
-    attrs.workspaces = Some(Workspaces::All);
-    attrs.transparent = Some(true);
-    attrs.shadow = Some(false);
-    attrs.activate = Some(false);
-    attrs.focusable = Some(false);
-    attrs.taskbar = Some(false);
-    attrs.resizable = Some(false);
-    attrs.movable = Some(false);
-    attrs.pointer_events = Some(WindowPointerEvents::None);
+    let attrs = crate::window_presets::passive_hud_overlay(WindowLevel::AboveDock);
 
     let phase_sig = state.phase;
     let mismatch_sig = state.last_mismatch;
@@ -425,16 +411,8 @@ fn build_hud_window(
     bridge: AppBridge,
     state: ScrollHudState,
 ) -> AnyElement {
-    let mut attrs = WindowAttributes::default();
-    attrs.frame = Some(WindowFrameStyle::None);
-    attrs.level = Some(WindowLevel::Floating);
-    attrs.workspaces = Some(Workspaces::All);
-    attrs.transparent = Some(true);
-    attrs.shadow = Some(true);
-    attrs.taskbar = Some(false);
-    attrs.resizable = Some(false);
+    let mut attrs = crate::window_presets::floating_panel(false);
     attrs.close_on_escape = Some(false);
-    attrs.pointer_events = Some(WindowPointerEvents::Auto);
 
     let bridge_close = bridge.clone();
     let state_close = state.clone();

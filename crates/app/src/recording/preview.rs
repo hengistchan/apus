@@ -25,9 +25,10 @@ use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
-    AnyElement, Bounds, Cursor, FontWeight, Interactive, IntoElement, MouseEvent, ParentElement,
-    Points, PressEvent, ResizeMode, Signal, Styled, blocking, cleanup, image, on_key, open_path,
-    px, relative, reveal_path, rgba, set_interval, signal, size, spawn, text, timer, view, when,
+    AnyElement, Bounds, Cursor, FontWeight, Interactive, IntoElement, ParentElement, Points,
+    PressEvent, ResizeMode, ResponderEvent, Signal, Styled, TouchClaim, blocking, cleanup, image,
+    on_key, open_path, px, relative, reveal_path, rgba, set_interval, signal, size, spawn, text,
+    timer, view, when,
 };
 
 use crate::bridge::AppBridge;
@@ -1698,12 +1699,13 @@ fn build_timeline_section(
         .on_layout(move |bounds: &Bounds<Points>| {
             track_width.set(bounds.size.width.0.max(1.0));
         })
-        .on_press_down(move |e: &PressEvent| {
+        .claim_touches(TouchClaim::on_start())
+        .on_responder_grant(move |e: &ResponderEvent| {
             if c_down.exporting.get_untracked() {
                 return;
             }
             let w = track_width.get_untracked().max(1.0);
-            let rel = (e.position.x.0 / w).clamp(0.0, 1.0);
+            let rel = (e.location.x.0 / w).clamp(0.0, 1.0);
             let cur_trim = c_down.trim.get_untracked();
             let tot = c_down.total_ms.get_untracked().max(1) as f32;
             let start_rel = cur_trim.start_ms as f32 / tot;
@@ -1726,7 +1728,7 @@ fn build_timeline_section(
             }
             apply_ratio(&c_down, target, rel);
         })
-        .on_mouse_move(move |e: &MouseEvent| {
+        .on_responder_move(move |e: &ResponderEvent| {
             if c_move.exporting.get_untracked() {
                 drag_target.set(None);
                 drag_initial_trim.set(None);
@@ -1734,11 +1736,11 @@ fn build_timeline_section(
             }
             if let Some(target) = drag_target.get_untracked() {
                 let w = track_width.get_untracked().max(1.0);
-                let rel = (e.position.x.0 / w).clamp(0.0, 1.0);
+                let rel = (e.location.x.0 / w).clamp(0.0, 1.0);
                 apply_ratio(&c_move, target, rel);
             }
         })
-        .on_mouse_up(move |_: &MouseEvent| {
+        .on_responder_release(move |_: &ResponderEvent| {
             let prev = drag_target.get_untracked();
             let init = drag_initial_trim.get_untracked();
             drag_target.set(None);
@@ -1750,6 +1752,10 @@ fn build_timeline_section(
             {
                 c_up.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
             }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            drag_target.set(None);
+            drag_initial_trim.set(None);
         })
         // Active trim range highlight
         .child(

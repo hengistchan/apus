@@ -19,10 +19,7 @@ pub mod toast;
 pub mod toolbar;
 
 use captr_core::coords::LogicalPoint;
-use nsh_core::desktop::{
-    WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPointerEvents,
-    WindowPosition, Workspaces,
-};
+use nsh_core::desktop::{WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
@@ -67,21 +64,12 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
                     return view().into_element();
                 };
                 let bounds = frame.display.bounds;
-                let mut attrs = WindowAttributes::default();
-                attrs.frame = Some(WindowFrameStyle::None);
-                attrs.level = Some(WindowLevel::AboveDock);
-                attrs.workspaces = Some(Workspaces::All);
-                attrs.transparent = Some(true);
-                attrs.shadow = Some(false);
-                attrs.activate = Some(false);
-                attrs.focusable = Some(true);
-                attrs.taskbar = Some(false);
-                attrs.resizable = Some(false);
-                attrs.movable = Some(false);
-                attrs.pointer_events = Some(WindowPointerEvents::Auto);
-                // Escape is handled inside the overlay so it first exits text edit,
-                // OCR, or active annotation tools before dismissing the session.
-                attrs.close_on_escape = Some(false);
+                let primary_idx = session
+                    .frames
+                    .iter()
+                    .position(|f| f.display.is_primary)
+                    .unwrap_or(0);
+                let attrs = crate::window_presets::interactive_overlay(idx == primary_idx);
 
                 let ctrl = OverlayController::new(
                     bridge.clone(),

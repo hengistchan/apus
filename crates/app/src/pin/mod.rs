@@ -23,17 +23,14 @@ use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::{MIN_PIN_DIMENSION, PinState};
 use captr_core::settings::ResolvedLanguage;
-use nsh_core::desktop::{
-    WindowAttributes, WindowFrame, WindowFrameStyle, WindowKind, WindowLevel, WindowPosition,
-    Workspaces,
-};
+use nsh_core::desktop::{WindowFrame, WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{WindowRef, current_window, window as desktop_window};
 use nsh_core::prelude::{
     AnyElement, Bounds, ContextMenuEvent, Cursor, Interactive, IntoElement, MouseEvent, Painter,
-    ParentElement, PinchEvent, PointerEvents, Points, PressEvent, Signal, SignalEquals, Styled,
-    WheelEvent, blocking, bounds, canvas, dynamic, each, image, on_key, point, px, rgba,
-    set_timeout, signal, signal_with, size, spawn, view, when,
+    ParentElement, PinchEvent, PointerEvents, Points, PressEvent, ResponderEvent, Signal,
+    SignalEquals, Styled, TouchClaim, WheelEvent, blocking, bounds, canvas, dynamic, each, image,
+    on_key, point, px, rgba, set_timeout, signal, signal_with, size, spawn, view, when,
 };
 
 use self::toolbar::{pin_hover_trigger, pin_micro_toolbar, pin_toast_badge};
@@ -75,16 +72,7 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
                 let min_w = MIN_PIN_DIMENSION.min(entry.state.base_size().width) as f32;
                 let min_h = MIN_PIN_DIMENSION.min(entry.state.base_size().height) as f32;
 
-                let mut attrs = WindowAttributes::default();
-                attrs.frame = Some(WindowFrameStyle::None);
-                attrs.level = Some(WindowLevel::Floating);
-                attrs.workspaces = Some(Workspaces::All);
-                attrs.transparent = Some(true);
-                attrs.shadow = Some(true);
-                attrs.resizable = Some(true);
-                attrs.movable = Some(true);
-                attrs.focusable = Some(true);
-                attrs.taskbar = Some(false);
+                let mut attrs = crate::window_presets::floating_panel(true);
                 attrs.aspect_ratio = Some(aspect);
                 attrs.min_size = Some(Some(size(px(min_w), px(min_h))));
 
@@ -609,8 +597,10 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         move || pin_state_sig.get().is_ocr_active() && ocr_layer_sig.get().is_some(),
         move || {
             let down = ctrl_ocr_down.clone();
-            let mv = ctrl_ocr_move.clone();
+            let hover = ctrl_ocr_move.clone();
+            let drag = ctrl_ocr_move.clone();
             let up = ctrl_ocr_up.clone();
+            let term = ctrl_ocr_up.clone();
             view()
                 .test_id("pin-ocr-overlay")
                 .absolute()
@@ -618,32 +608,53 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
                 .size_full()
                 .window_drag(false)
                 .cursor(Cursor::Text)
-                .on_press_down(move |e: &PressEvent| {
+                .claim_touches(TouchClaim::on_start())
+                .on_mouse_move(move |e: &MouseEvent| {
                     let pos =
                         LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0));
+                    if let Some(existing) = hover.ocr_layer.get_untracked() {
+                        let mut updated = (*existing).clone();
+                        if updated.on_pointer_move(pos) {
+                            hover.ocr_layer.set(Some(Arc::new(updated)));
+                        }
+                    }
+                })
+                .on_responder_grant(move |e: &ResponderEvent| {
+                    let pos =
+                        LogicalPoint::new(f64::from(e.location.x.0), f64::from(e.location.y.0));
                     if let Some(existing) = down.ocr_layer.get_untracked() {
                         let mut updated = (*existing).clone();
                         updated.on_pointer_down(pos);
                         down.ocr_layer.set(Some(Arc::new(updated)));
                     }
                 })
-                .on_mouse_move(move |e: &MouseEvent| {
+                .on_responder_move(move |e: &ResponderEvent| {
                     let pos =
-                        LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0));
-                    if let Some(existing) = mv.ocr_layer.get_untracked() {
+                        LogicalPoint::new(f64::from(e.location.x.0), f64::from(e.location.y.0));
+                    if let Some(existing) = drag.ocr_layer.get_untracked() {
                         let mut updated = (*existing).clone();
                         if updated.on_pointer_move(pos) {
-                            mv.ocr_layer.set(Some(Arc::new(updated)));
+                            drag.ocr_layer.set(Some(Arc::new(updated)));
                         }
                     }
                 })
-                .on_mouse_up(move |e: &MouseEvent| {
+                .on_responder_release(move |e: &ResponderEvent| {
                     let pos =
-                        LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0));
+                        LogicalPoint::new(f64::from(e.location.x.0), f64::from(e.location.y.0));
                     if let Some(existing) = up.ocr_layer.get_untracked() {
                         let mut updated = (*existing).clone();
                         if updated.on_pointer_up(pos) {
                             up.ocr_layer.set(Some(Arc::new(updated)));
+                        }
+                    }
+                })
+                .on_responder_terminate(move |e: &ResponderEvent| {
+                    let pos =
+                        LogicalPoint::new(f64::from(e.location.x.0), f64::from(e.location.y.0));
+                    if let Some(existing) = term.ocr_layer.get_untracked() {
+                        let mut updated = (*existing).clone();
+                        if updated.on_pointer_up(pos) {
+                            term.ocr_layer.set(Some(Arc::new(updated)));
                         }
                     }
                 })

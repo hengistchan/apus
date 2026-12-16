@@ -24,6 +24,7 @@ pub mod recording;
 pub mod scroll;
 pub mod settings;
 pub mod theme;
+pub mod window_presets;
 
 use nsh_core::desktop::QuitMode;
 use nsh_core::element::desktop::set_quit_mode;

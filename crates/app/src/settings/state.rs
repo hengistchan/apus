@@ -11,12 +11,10 @@ use captr_platform::{
     PermissionStatus, ReleaseUpdateInfo, UpdateProgress, check_for_update, download_update,
     install_update, open_file_in_default_app, relaunch_app,
 };
-use nsh_core::element::desktop::{
-    launch_at_login, quit, set_launch_at_login, unregister_all_global_shortcuts,
-};
+use nsh_core::element::desktop::{launch_at_login, quit, set_launch_at_login};
 use nsh_core::prelude::{KeyEvent, Owner, Signal, blocking, signal, spawn};
 
-use crate::bridge::AppBridge;
+use crate::bridge::{AppBridge, ShortcutSuspensionGuard};
 use crate::diagnostics;
 use crate::i18n::{
     fmt_hotkey_conflict, fmt_hotkey_failed, fmt_hotkey_updated, fmt_record_hotkey_updated,
@@ -64,6 +62,8 @@ pub(crate) struct PrefsState {
     update_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     /// Monotonic sequence number guarding async update install / cancel races.
     update_seq: Signal<u64>,
+    /// RAII guard keeping global shortcuts suspended while recording a custom hotkey.
+    hotkey_suspension: Arc<Mutex<Option<ShortcutSuspensionGuard>>>,
 }
 
 impl PrefsState {
@@ -103,6 +103,7 @@ impl PrefsState {
             microphone_granted: signal(mic_ok),
             update_cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             update_seq: signal(0),
+            hotkey_suspension: Arc::new(Mutex::new(None)),
         };
 
         // Surface async startup hotkey registration failures if they resolve
@@ -166,15 +167,25 @@ impl PrefsState {
         }
         self.recording_target.set(Some(target));
         self.status_note.set(None);
-        unregister_all_global_shortcuts();
+        let mut slot = self
+            .hotkey_suspension
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(self.bridge.suspend_global_shortcuts());
+        }
     }
 
-    /// Cancels an in-progress shortcut recording and resumes global shortcuts.
+    /// Cancels an in-progress shortcut recording and restores global shortcuts
+    /// automatically when the RAII [`ShortcutSuspensionGuard`] drops.
     pub(crate) fn cancel_recording_hotkey(&self) {
-        if self.recording_target.get_untracked().is_some() {
-            self.recording_target.set(None);
-            self.bridge.sync_global_shortcuts();
-        }
+        self.recording_target.set(None);
+        let guard = self
+            .hotkey_suspension
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(guard);
     }
 
     /// Validates, persists, and live-registers a new global shortcut.
@@ -193,6 +204,14 @@ impl PrefsState {
         }
 
         self.recording_target.set(None);
+        let suspension = self
+            .hotkey_suspension
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(guard) = suspension {
+            guard.disarm();
+        }
 
         // In headless tests (no platform services), persist directly without
         // awaiting an OS global-shortcut daemon.

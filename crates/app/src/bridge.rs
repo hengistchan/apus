@@ -14,7 +14,7 @@
 //! capture, annotation, OCR, pin, scroll, recording, or settings logic.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -351,6 +351,43 @@ pub struct AppBridge {
     next_id: Arc<AtomicU64>,
     /// Re-entrancy guard preventing overlapping `ScreenCaptureKit` snapshots.
     capture_in_flight: Arc<AtomicBool>,
+    /// Active RAII global-shortcut suspension count (e.g. while recording a hotkey).
+    shortcut_suspensions: Arc<AtomicUsize>,
+}
+
+/// RAII guard that temporarily suspends global shortcuts while active (e.g.
+/// during live hotkey recording in Preferences) and restores them on drop.
+pub struct ShortcutSuspensionGuard {
+    bridge: AppBridge,
+    disarmed: bool,
+}
+
+impl ShortcutSuspensionGuard {
+    /// Releases the suspension count without re-syncing the old shortcuts
+    /// (used when the caller is immediately registering replacement shortcuts).
+    pub fn disarm(mut self) {
+        if !self.disarmed {
+            self.disarmed = true;
+            self.bridge
+                .shortcut_suspensions
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for ShortcutSuspensionGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let prev = self
+            .bridge
+            .shortcut_suspensions
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.bridge.sync_global_shortcuts();
+        }
+    }
 }
 
 impl AppBridge {
@@ -396,6 +433,7 @@ impl AppBridge {
             startup_hotkey_failed: signal(false),
             next_id: Arc::new(AtomicU64::new(1)),
             capture_in_flight: Arc::new(AtomicBool::new(false)),
+            shortcut_suspensions: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -520,6 +558,20 @@ impl AppBridge {
             "registered NSH global shortcuts"
         );
         (capture_answer, record_answer)
+    }
+
+    /// Temporarily suspends all global shortcuts until the returned
+    /// [`ShortcutSuspensionGuard`] is dropped (or disarmed).
+    #[must_use]
+    pub fn suspend_global_shortcuts(&self) -> ShortcutSuspensionGuard {
+        let prev = self.shortcut_suspensions.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            unregister_all_global_shortcuts();
+        }
+        ShortcutSuspensionGuard {
+            bridge: self.clone(),
+            disarmed: false,
+        }
     }
 
     /// Registers `capture_hotkey` and `record_hotkey` via NSH's built-in

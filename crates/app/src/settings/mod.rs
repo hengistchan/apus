@@ -24,7 +24,7 @@ use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::geometry::Axis;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, KeyEvent, ParentElement,
-    Styled, dynamic, effect, point, px, scroll, size, text, view,
+    Styled, cleanup, dynamic, effect, point, px, scroll, size, text, view,
 };
 
 use crate::bridge::AppBridge;
@@ -92,6 +92,11 @@ pub fn preferences_host(bridge: AppBridge) -> AnyElement {
 /// Inner content of the Preferences window (directly mountable in headless tests).
 pub fn preferences_content(bridge: AppBridge) -> AnyElement {
     let state = PrefsState::new(bridge.clone());
+
+    let state_cleanup = state.clone();
+    cleanup(move || {
+        state_cleanup.cancel_recording_hotkey();
+    });
 
     // React to "Check for Updates..." triggered from the system tray.
     let check_updates_sig = bridge.preferences_check_updates;

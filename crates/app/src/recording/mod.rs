@@ -26,10 +26,7 @@ use captr_core::coords::{LogicalRect, PhysicalRect, display_local_to_physical};
 use captr_core::recording::{RecordingOptions, format_recording_duration};
 use captr_platform::{ActiveRecording, PermissionStatus, RecordingRequest};
 use nsh_base::button;
-use nsh_core::desktop::{
-    WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPointerEvents,
-    WindowPosition, Workspaces,
-};
+use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::element::{ComponentBuilder, ImageSrc};
 use nsh_core::prelude::{
@@ -440,18 +437,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
 
 /// Renders the click-through red-accent recording region guide frame.
 fn region_guide_window(session_id: u64, global_region: LogicalRect) -> AnyElement {
-    let mut attrs = WindowAttributes::default();
-    attrs.frame = Some(WindowFrameStyle::None);
-    attrs.level = Some(WindowLevel::Floating);
-    attrs.workspaces = Some(Workspaces::All);
-    attrs.transparent = Some(true);
-    attrs.shadow = Some(false);
-    attrs.activate = Some(false);
-    attrs.focusable = Some(false);
-    attrs.taskbar = Some(false);
-    attrs.resizable = Some(false);
-    attrs.movable = Some(false);
-    attrs.pointer_events = Some(WindowPointerEvents::None);
+    let attrs = crate::window_presets::passive_hud_overlay(WindowLevel::Floating);
 
     let x = (global_region.x - GUIDE_OUTSET) as f32;
     let y = (global_region.y - GUIDE_OUTSET) as f32;
@@ -488,14 +474,7 @@ fn floating_hud_window(
 ) -> AnyElement {
     let hud_bounds = compute_recording_hud_bounds(session.display.bounds, session.region);
 
-    let mut attrs = WindowAttributes::default();
-    attrs.frame = Some(WindowFrameStyle::None);
-    attrs.level = Some(WindowLevel::Floating);
-    attrs.workspaces = Some(Workspaces::All);
-    attrs.transparent = Some(true);
-    attrs.shadow = Some(true);
-    attrs.taskbar = Some(false);
-    attrs.resizable = Some(false);
+    let attrs = crate::window_presets::floating_panel(false);
 
     let initial_options = session.options;
     let bridge_close = bridge.clone();
