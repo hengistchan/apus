@@ -653,14 +653,14 @@ fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElem
                 .justify_center()
                 .rounded(px(metrics::CAPSULE_INNER_RADIUS))
                 .hover(move |s| {
-                    s.bg(SurfaceTheme::hsla(
-                        SurfaceTheme::resolve(theme_pref_sig.get_untracked()).hover_bg,
-                    ))
+                    s.bg(move || {
+                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hover_bg)
+                    })
                 })
                 .active(move |s| {
-                    s.bg(SurfaceTheme::hsla(
-                        SurfaceTheme::resolve(theme_pref_sig.get_untracked()).press_bg,
-                    ))
+                    s.bg(move || {
+                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).press_bg)
+                    })
                 })
                 .tooltip(text(move || {
                     let lang = resolve_language(settings_sig.get().language);
@@ -783,14 +783,10 @@ fn hud_icon_btn(
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .hover(move |s| {
-            s.bg(SurfaceTheme::hsla(
-                SurfaceTheme::resolve(theme_pref_sig.get_untracked()).hover_bg,
-            ))
+            s.bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hover_bg))
         })
         .active(move |s| {
-            s.bg(SurfaceTheme::hsla(
-                SurfaceTheme::resolve(theme_pref_sig.get_untracked()).press_bg,
-            ))
+            s.bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).press_bg))
         })
         .tooltip(text(tip))
         .on_press(on_press)
@@ -816,14 +812,14 @@ fn hud_primary_btn(
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
         .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_bg))
         .hover(move |s| {
-            s.bg(SurfaceTheme::hsla(
-                SurfaceTheme::resolve(theme_pref_sig.get_untracked()).cta_hover_bg,
-            ))
+            s.bg(move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_hover_bg)
+            })
         })
         .active(move |s| {
-            s.bg(SurfaceTheme::hsla(
-                SurfaceTheme::resolve(theme_pref_sig.get_untracked()).cta_press_bg,
-            ))
+            s.bg(move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_press_bg)
+            })
         })
         .flex()
         .items_center()

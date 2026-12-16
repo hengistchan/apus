@@ -778,9 +778,11 @@ fn hud_capsule_content(
         .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).bg))
         .border_1()
         .border_color(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hairline))
-        .shadow(floating_capsule_shadow_for(
-            SurfaceTheme::resolve(theme_pref.get_untracked()).is_dark,
-        ))
+        .style_with(move |s| {
+            s.shadow(floating_capsule_shadow_for(
+                SurfaceTheme::resolve(theme_pref.get()).is_dark,
+            ))
+        })
         .child(left_cluster)
         .child(
             view()

@@ -466,6 +466,7 @@ pub(crate) fn external_link(
     link()
         .test_id(id)
         .href(Some(SharedString::from(href)))
+        .open_with(nsh_base::LinkOpenWith::App)
         .on_open(move |_: &SharedString| {
             let _ = captr_platform::open_url_in_browser(&href_for_open);
         })

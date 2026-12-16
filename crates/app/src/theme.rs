@@ -163,12 +163,22 @@ impl SurfaceTheme {
 }
 
 /// Resolves whether dark mode should be active for a [`ThemePreference`].
+///
+/// When called inside a live NSH engine (app or headless test), `System`
+/// subscribes reactively to [`nsh_core::prelude::dark()`] so open windows
+/// repaint immediately on macOS Light/Dark appearance toggles.
 #[must_use]
 pub fn resolve_is_dark(pref: ThemePreference) -> bool {
     match pref {
         ThemePreference::Dark => true,
         ThemePreference::Light => false,
-        ThemePreference::System => captr_platform::services::system_prefers_dark_mode(),
+        ThemePreference::System => {
+            if nsh_core::prelude::try_os().is_some() {
+                nsh_core::prelude::dark()
+            } else {
+                captr_platform::services::system_prefers_dark_mode()
+            }
+        }
     }
 }
 

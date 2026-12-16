@@ -23,13 +23,14 @@ use captr_platform::{
 };
 use nsh_base::{button, progress};
 use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
-use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::window as desktop_window;
+use nsh_core::element::{ImageSrc, KeyOptions};
+use nsh_core::keymap::OverFocused;
 use nsh_core::prelude::{
     AnyElement, Bounds, Cursor, FontWeight, Interactive, IntoElement, ParentElement, PointerEvents,
     Points, PressEvent, ResizeMode, ResponderEvent, Signal, Styled, TouchClaim, blocking, cleanup,
-    image, on_key, open_path, px, relative, reveal_path, rgba, set_interval, signal, size, spawn,
-    text, timer, view, when,
+    image, on_key, on_key_with, open_path, px, relative, reveal_path, rgba, set_interval, signal,
+    size, spawn, text, timer, view, when,
 };
 
 use crate::bridge::AppBridge;
@@ -1209,7 +1210,14 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
     }
     {
         let c = ctrl.clone();
-        on_key("space", move |_| c.toggle_play());
+        on_key_with(
+            "space",
+            KeyOptions {
+                over_focused: OverFocused::Pointer,
+                ..KeyOptions::default()
+            },
+            move |_| c.toggle_play(),
+        );
     }
     {
         let c = ctrl.clone();
@@ -1249,7 +1257,14 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
     }
     {
         let c = ctrl.clone();
-        on_key("enter", move |_| c.save_to_default_dir());
+        on_key_with(
+            "enter",
+            KeyOptions {
+                over_focused: OverFocused::Pointer,
+                ..KeyOptions::default()
+            },
+            move |_| c.save_to_default_dir(),
+        );
     }
 
     let settings_sig = bridge.settings;
@@ -1282,6 +1297,7 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
             let b = bridge.clone();
             move || {
                 let b_track = b.clone();
+                let b_ind = b.clone();
                 let pct_sig = move || match prebaked_gif.get() {
                     PrebakedGifState::Running { progress: p, .. } => (p * 100.0).clamp(0.0, 100.0),
                     _ => 50.0,
@@ -1294,10 +1310,24 @@ fn preview_loaded_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElem
                         .value(pct_sig)
                         .indeterminate(is_indet)
                         .w_full()
-                        .h(px(4.0))
-                        .rounded(px(2.0))
-                        .bg(move || SurfaceTheme::hsla(b_track.surface_theme().hover_bg))
-                        .overflow_hidden(),
+                        .track_style(move |s| {
+                            s.w_full()
+                                .h(px(4.0))
+                                .rounded(px(2.0))
+                                .bg(move || SurfaceTheme::hsla(b_track.surface_theme().hover_bg))
+                                .overflow_hidden()
+                        })
+                        .indicator_style(move |s| {
+                            let base = s
+                                .h_full()
+                                .rounded(px(2.0))
+                                .bg(move || SurfaceTheme::hsla(b_ind.surface_theme().cta_bg));
+                            base.style_with(
+                                move |st| {
+                                    if is_indet() { st.w(relative(0.35)) } else { st }
+                                },
+                            )
+                        }),
                 )
             }
         },
