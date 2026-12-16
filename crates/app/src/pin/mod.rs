@@ -13,33 +13,39 @@
 //!   hover floating micro-toolbar, offline Vision OCR text selection, and
 //!   copy/save/close via [`AppBridge`].
 
-mod icons;
 mod toolbar;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use captr_core::pin::{MIN_PIN_DIMENSION, PinState};
 use captr_core::settings::ResolvedLanguage;
+use nsh_core::ImageRendering;
 use nsh_core::desktop::{WindowFrame, WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{WindowRef, current_window, window as desktop_window};
 use nsh_core::prelude::{
     AnyElement, Bounds, ContextMenuEvent, Cursor, Interactive, IntoElement, MouseEvent, Owner,
     Painter, ParentElement, PinchEvent, PointerEvents, Points, PressEvent, ResponderEvent, Signal,
-    SignalEquals, Styled, TouchClaim, WheelEvent, blocking, bounds, canvas, dynamic, each, image,
-    on_key, point, px, rgba, set_timeout, signal, signal_with, size, spawn, view, when,
+    SignalEquals, Styled, TouchClaim, WheelEvent, blocking, bounds, canvas, cleanup, dynamic, each,
+    image, on_key, point, px, rgba, set_timeout, signal, signal_with, size, spawn, view, when,
 };
 
 use self::toolbar::{pin_hover_trigger, pin_micro_toolbar, pin_toast_badge};
-use crate::bridge::{AppBridge, PinEntry};
+use crate::bridge::{AppBridge, PinEntry, timestamp_filename};
 use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, resolve_language, strings};
 use crate::theme::metrics;
 
 /// Duration before transient status toasts automatically dismiss.
 const TOAST_AUTO_DISMISS_MS: u64 = 1_600;
+
+/// Minimum physical width/height before generating an async 0.5× Lanczos mipmap.
+const MIPMAP_MIN_DIM_PX: u32 = 256;
+
+/// Debounce delay before emitting settled drag/zoom lifecycle logs.
+const LIFECYCLE_SETTLE_MS: u64 = 250;
 
 /// Grace window after programmatic zoom during which live layout size updates
 /// are not synced back into [`PinState`].
@@ -91,7 +97,7 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
                     .attributes(attrs)
                     .on_open_change(move |e| {
                         if !e.open {
-                            bridge_close.close_pin(pin_id);
+                            bridge_close.close_pin_with_reason(pin_id, "window_closed");
                         }
                     })
                     .content(move || pin_content(entry.clone(), bridge.clone()))
@@ -123,8 +129,12 @@ pub(crate) struct PinController {
     pub(crate) ocr_seq: Signal<u64>,
     pub(crate) toast: Signal<Option<String>>,
     pub(crate) toast_seq: Signal<u64>,
+    pub(crate) half_image_src: Signal<Option<ImageSrc>>,
     pub(crate) zoom_in_flight_until: Signal<Option<Instant>>,
     pub(crate) last_zoom_bounds: Signal<Option<LogicalRect>>,
+    pub(crate) zoom_log_seq: Signal<u64>,
+    pub(crate) last_origin: Signal<Option<LogicalPoint>>,
+    pub(crate) drag_log_seq: Signal<u64>,
 }
 
 impl PinController {
@@ -146,8 +156,12 @@ impl PinController {
             ocr_seq: signal(0),
             toast: signal(None),
             toast_seq: signal(0),
+            half_image_src: signal_with(None, SignalEquals::Never),
             zoom_in_flight_until: signal(None),
             last_zoom_bounds: signal(None),
+            zoom_log_seq: signal(0),
+            last_origin: signal(Some(entry.origin)),
+            drag_log_seq: signal(0),
         }
     }
 
@@ -265,6 +279,100 @@ impl PinController {
         }
 
         self.show_toast(format!("{}%", next.scale_percent()));
+        self.schedule_zoom_log(next.scale_percent());
+    }
+
+    fn schedule_zoom_log(&self, scale_pct: u32) {
+        let next_seq = self.zoom_log_seq.get_untracked().wrapping_add(1);
+        self.zoom_log_seq.set(next_seq);
+        let seq_sig = self.zoom_log_seq;
+        let pin_id = self.pin_id;
+        self.owner.run(|| {
+            drop(set_timeout(
+                Duration::from_millis(LIFECYCLE_SETTLE_MS),
+                move || {
+                    if seq_sig.get_untracked() == next_seq {
+                        tracing::info!(
+                            target: "captr::pin",
+                            pin_id,
+                            scale_pct,
+                            "pin_zoom_settled"
+                        );
+                    }
+                },
+            ));
+        });
+    }
+
+    fn sync_bounds_change(&self, bounds: LogicalRect) {
+        self.sync_from_layout(bounds.width, bounds.height);
+        let new_origin = LogicalPoint::new(bounds.x, bounds.y);
+        let moved = self.last_origin.get_untracked().is_some_and(|prev| {
+            (prev.x - new_origin.x).abs() > 0.5 || (prev.y - new_origin.y).abs() > 0.5
+        });
+        if moved {
+            self.last_origin.set(Some(new_origin));
+            let next_seq = self.drag_log_seq.get_untracked().wrapping_add(1);
+            self.drag_log_seq.set(next_seq);
+            let seq_sig = self.drag_log_seq;
+            let pin_id = self.pin_id;
+            self.owner.run(|| {
+                drop(set_timeout(
+                    Duration::from_millis(LIFECYCLE_SETTLE_MS),
+                    move || {
+                        if seq_sig.get_untracked() == next_seq {
+                            tracing::info!(
+                                target: "captr::pin",
+                                pin_id,
+                                x = new_origin.x,
+                                y = new_origin.y,
+                                w = bounds.width,
+                                h = bounds.height,
+                                "pin_drag_settled"
+                            );
+                        }
+                    },
+                ));
+            });
+        }
+    }
+
+    /// Generates an async 0.5× Lanczos-3 mipmap off-thread for crisp downscaled
+    /// Smart Pin rendering when zoomed to `<= 60%`.
+    fn spawn_half_mipmap(&self, base_size: LogicalSize) {
+        let expected_len = (self.pixel_size.width as usize)
+            .saturating_mul(self.pixel_size.height as usize)
+            .saturating_mul(4);
+        if self.pixel_size.width < MIPMAP_MIN_DIM_PX
+            || self.pixel_size.height < MIPMAP_MIN_DIM_PX
+            || self.rgba.len() != expected_len
+        {
+            return;
+        }
+        let rgba_bg = Arc::clone(&self.rgba);
+        let src_size = self.pixel_size;
+        let dst = PhysicalSize::new((src_size.width / 2).max(1), (src_size.height / 2).max(1));
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            let down = blocking(move || {
+                captr_core::image::downsample_rgba_lanczos3(&rgba_bg, src_size, dst)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(down) = down {
+                let mip_src = ImageSrc::rgba(
+                    down.size.width,
+                    down.size.height,
+                    Arc::<[u8]>::from(down.rgba),
+                )
+                .size(size(
+                    px(base_size.width as f32),
+                    px(base_size.height as f32),
+                ));
+                ctrl.half_image_src.set(Some(mip_src));
+            }
+        });
     }
 
     /// Resets scale to `100%` and opacity to `100%`, resizing back to base size.
@@ -462,14 +570,23 @@ impl PinController {
         });
     }
 
-    /// Prompts for a PNG destination via NSH's native Save Dialog (falling back
-    /// to the configured save directory when dialogs are unavailable) and writes
-    /// the pinned RGBA buffer off-thread.
+    /// Saves the pinned RGBA buffer directly to the configured save directory
+    /// off-thread (`Cmd+S` / Save button) and shows a confirmation toast.
     pub(crate) fn save_png_action(&self) {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let default_name = format!("Captr-Pin-{ts}.png");
+        let path =
+            self.bridge
+                .save_rgba_auto_png("Captr-Pin", self.pixel_size, Arc::clone(&self.rgba));
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| timestamp_filename("Captr-Pin", "png"));
+        self.show_toast(display_name);
+    }
+
+    /// Prompts for a PNG destination via NSH's native Save Dialog (`Shift+Cmd+S`)
+    /// and writes the pinned RGBA buffer off-thread.
+    pub(crate) fn save_png_as_action(&self) {
+        let default_name = timestamp_filename("Captr-Pin", "png");
         let rgba = Arc::clone(&self.rgba);
         let phys_size = self.pixel_size;
         let ctrl = self.clone();
@@ -522,9 +639,9 @@ impl PinController {
         }
     }
 
-    /// Dismisses this Smart Pin panel via [`AppBridge::close_pin`].
-    pub(crate) fn close(&self) {
-        self.bridge.close_pin(self.pin_id);
+    /// Dismisses this Smart Pin panel via [`AppBridge::close_pin_with_reason`].
+    pub(crate) fn close_with_reason(&self, reason: &'static str) {
+        self.bridge.close_pin_with_reason(self.pin_id, reason);
     }
 
     /// Handles Escape key with layered dismissal: pinned menu -> OCR -> close pin.
@@ -534,7 +651,7 @@ impl PinController {
         } else if self.pin_state.get_untracked().is_ocr_active() {
             self.toggle_ocr();
         } else {
-            self.close();
+            self.close_with_reason("esc_key");
         }
     }
 }
@@ -545,12 +662,26 @@ impl PinController {
 /// verify Smart Pin rendering, opacity, zoom, OCR, and toolbar controls directly.
 pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     let window_ref = current_window();
+    window_ref.focus();
+    bridge.register_pin_window(entry.id, window_ref.clone());
+
+    let bridge_cleanup = bridge.clone();
+    let pin_id_cleanup = entry.id;
+    cleanup(move || {
+        bridge_cleanup.unregister_pin_window(pin_id_cleanup);
+    });
+
     let ctrl = PinController::new(&entry, bridge, window_ref.clone());
 
-    // Sync external window resize events into PinState and OCR projection.
+    // Sync external window resize/move events into PinState, OCR projection, and lifecycle logs.
     let ctrl_bounds = ctrl.clone();
     window_ref.on_bounds_change(move |b| {
-        ctrl_bounds.sync_from_layout(f64::from(b.size.width.0), f64::from(b.size.height.0));
+        ctrl_bounds.sync_bounds_change(LogicalRect::new(
+            f64::from(b.origin.x.0),
+            f64::from(b.origin.y.0),
+            f64::from(b.size.width.0),
+            f64::from(b.size.height.0),
+        ));
     });
 
     // Register window-scoped keyboard shortcuts (cleaned up automatically when
@@ -558,6 +689,8 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     register_pin_shortcuts(&ctrl);
 
     let base_size = entry.state.base_size();
+    ctrl.spawn_half_mipmap(base_size);
+
     let expected_len = (entry.pixel_size.width as usize)
         .saturating_mul(entry.pixel_size.height as usize)
         .saturating_mul(4);
@@ -581,6 +714,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     };
 
     let pin_state_sig = ctrl.pin_state;
+    let half_image_sig = ctrl.half_image_src;
     let hovered_sig = ctrl.hovered;
     let menu_pinned_sig = ctrl.menu_pinned;
     let ocr_layer_sig = ctrl.ocr_layer;
@@ -611,11 +745,23 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
 
     if let Some(src) = image_src {
         image_layer = image_layer.child(
-            image(src)
-                .absolute()
-                .inset_0()
-                .size_full()
-                .rounded(px(metrics::PIN_WINDOW_RADIUS)),
+            image(move || {
+                if pin_state_sig.get().scale() <= 0.6
+                    && let Some(half) = half_image_sig.get()
+                {
+                    half
+                } else {
+                    src.clone()
+                }
+            })
+            .absolute()
+            .inset_0()
+            .size_full()
+            .rounded(px(metrics::PIN_WINDOW_RADIUS))
+            .style_when(
+                move || pin_state_sig.get().scale() > 1.0,
+                |s| s.image_rendering(ImageRendering::Pixelated),
+            ),
         );
     }
 
@@ -788,7 +934,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
                 ctrl_press.menu_pinned.set(false);
             }
             if e.clicks >= 2 && !ctrl_press.pin_state.get_untracked().is_ocr_active() {
-                ctrl_press.close();
+                ctrl_press.close_with_reason("double_click");
             }
         })
         .on_context_menu(move |_: &ContextMenuEvent| {
@@ -808,13 +954,16 @@ fn register_pin_shortcuts(ctrl: &PinController) {
     on_key("escape", move |_| c.handle_escape());
 
     let c = ctrl.clone();
-    on_key("mod+w", move |_| c.close());
+    on_key("mod+w", move |_| c.close_with_reason("cmd_w"));
 
     let c = ctrl.clone();
     on_key("mod+c", move |_| c.copy_action());
 
     let c = ctrl.clone();
     on_key("mod+s", move |_| c.save_png_action());
+
+    let c = ctrl.clone();
+    on_key("mod+shift+s", move |_| c.save_png_as_action());
 
     let c = ctrl.clone();
     on_key("mod+a", move |_| c.select_all_ocr());
@@ -1007,5 +1156,32 @@ mod tests {
 
         let drawing = paint_ocr_overlay(&layer).finish();
         assert!(!drawing.ops.is_empty());
+    }
+
+    #[test]
+    fn headless_pin_reset_badge_only_shows_when_transformed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<HeadlessPinFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        cfg.viewport = size(px(240.0), px(160.0));
+        cfg.environment.window = size(px(240.0), px(160.0));
+        let mut app = nsh_testing::Headless::start(cfg)?;
+        app.wait_for("id:captr-smart-pin-42")?;
+        // Open the micro-toolbar via right-click (context menu).
+        app.right_click("id:captr-smart-pin-42")?;
+        app.wait_for("id:pin-micro-toolbar")?;
+        assert!(!app.screen().matches("id:pin-opacity-indicator")?);
+
+        // Zoom in with '=' -> Reset 100% badge appears.
+        app.press_key("=")?;
+        app.wait_for("id:pin-opacity-indicator")?;
+        assert!(app.screen().matches("Reset 100%")?);
+
+        // Press Reset 100% -> badge disappears cleanly.
+        app.press("id:pin-opacity-indicator")?;
+        app.wait_for("100%")?;
+        assert!(!app.screen().matches("id:pin-opacity-indicator")?);
+        Ok(())
     }
 }

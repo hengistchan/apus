@@ -13,13 +13,16 @@
 //! directly to [`AppBridge`]'s methods and signals without rewriting any
 //! capture, annotation, OCR, pin, scroll, recording, or settings logic.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
-use captr_core::pin::PinState;
+use captr_core::image::RgbaImageData;
+use captr_core::pin::{
+    PinState, StuckOverlayTracker, clamp_pin_origin_to_displays, classify_pin_display_placement,
+};
 use captr_core::recording::RecordingOptions;
 use captr_core::settings::{AppSettings, Hotkey, HotkeyKey, ResolvedLanguage, ThemePreference};
 use captr_core::window::WindowSnapshot;
@@ -27,17 +30,18 @@ use captr_platform::{
     CapturedFrame, PermissionStatus, PlatformError, PlatformServices, default_services,
 };
 use nsh_core::element::desktop::{
-    MenuItem, WindowRef, quit, register_global_shortcut, set_tray, tray,
-    unregister_all_global_shortcuts,
+    MenuItem, WindowRef, displays as desktop_displays, quit, register_global_shortcut, set_tray,
+    tray, unregister_all_global_shortcuts,
 };
 use nsh_core::element::{Answer, ImageSrc};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::{
-    Owner, Signal, blocking, pick_paths, pick_save_path, set_clipboard_text, signal, spawn,
+    Owner, Signal, SignalEquals, blocking, pick_paths, pick_save_path, set_clipboard_text,
+    set_interval, signal, signal_with, spawn, try_os, untracked,
 };
 
-use crate::diagnostics;
-use crate::i18n::resolve_language;
+use crate::diagnostics::{self, PinStuckOverlayReport};
+use crate::i18n::{resolve_language, strings};
 use crate::theme::{SurfaceTheme, apply_theme_preference};
 
 /// Monochrome viewfinder template SVG rendered in the macOS menu bar (18×18pt).
@@ -303,6 +307,8 @@ pub struct ScrollSession {
     pub display: DisplayInfo,
     /// Selected capture region in display-local logical coordinates.
     pub region: LogicalRect,
+    /// Optional frozen crop seeded immediately at t=0 from the overlay frame.
+    pub seed_frame: Option<RgbaImageData>,
 }
 
 /// Active Screen Recording session state (live HUD or post-recording preview).
@@ -336,6 +342,8 @@ pub struct AppBridge {
     pub theme_pref: Signal<ThemePreference>,
     /// Active per-display capture overlay session, if any.
     pub overlay_session: Signal<Option<CaptureSession>>,
+    /// Display id that currently owns an active drag/selection across multi-display overlays.
+    pub locked_display: Signal<Option<u32>>,
     /// Active floating Smart Pin windows.
     pub pins: Signal<Vec<PinEntry>>,
     /// Active Scroll Capture session, if any.
@@ -352,12 +360,16 @@ pub struct AppBridge {
     next_id: Arc<AtomicU64>,
     /// Re-entrancy guard preventing overlapping `ScreenCaptureKit` snapshots.
     capture_in_flight: Arc<AtomicBool>,
+    /// Ensures the 5s Smart Pin stuck-overlay watchdog timer is started once.
+    watchdog_started: Arc<AtomicBool>,
     /// Active RAII global-shortcut suspension count (e.g. while recording a hotkey).
     shortcut_suspensions: Arc<AtomicUsize>,
     /// Monotonic generation counter invalidating superseded async shortcut registrations.
     shortcut_generation: Arc<AtomicU64>,
     /// Live handle to the Preferences window so re-opening focuses it when already open.
     preferences_window: Signal<Option<WindowRef>>,
+    /// Live [`WindowRef`]s for open Smart Pin panels, used by the stuck-overlay watchdog.
+    pin_windows: Signal<Vec<(u64, WindowRef)>>,
 }
 
 /// RAII guard releasing [`AppBridge::capture_in_flight`] even if the capture task is cancelled.
@@ -439,6 +451,7 @@ impl AppBridge {
             settings: signal(initial),
             theme_pref: signal(theme_pref),
             overlay_session: signal(None),
+            locked_display: signal(None),
             pins: signal(Vec::new()),
             scroll_session: signal(None),
             recording_session: signal(None),
@@ -447,9 +460,11 @@ impl AppBridge {
             startup_hotkey_failed: signal(false),
             next_id: Arc::new(AtomicU64::new(1)),
             capture_in_flight: Arc::new(AtomicBool::new(false)),
+            watchdog_started: Arc::new(AtomicBool::new(false)),
             shortcut_suspensions: Arc::new(AtomicUsize::new(0)),
             shortcut_generation: Arc::new(AtomicU64::new(0)),
             preferences_window: signal(None),
+            pin_windows: signal_with(Vec::new(), SignalEquals::Never),
         }
     }
 
@@ -531,6 +546,7 @@ impl AppBridge {
         apply_theme_preference(self.theme_pref.get_untracked());
         self.sync_global_shortcuts();
         self.sync_tray();
+        self.start_pin_watchdog();
 
         // Prewarm ScreenCaptureKit display metadata (when permitted) and Apple
         // Vision OCR off the main thread so the first capture and first OCR
@@ -644,25 +660,36 @@ impl AppBridge {
     pub fn sync_tray(&self) {
         let current = self.settings.get_untracked();
         let lang = resolve_language(current.language);
+        let t = strings(lang);
+        let has_pins = !self.pins.get_untracked().is_empty();
         let (capture_text, record_text, prefs_text, updates_text, quit_text) =
             tray_labels(lang, current.capture_hotkey, current.record_hotkey);
 
         let b_capture = self.clone();
         let b_record = self.clone();
+        let b_recover = self.clone();
         let b_prefs = self.clone();
         let b_updates = self.clone();
 
-        let menu = vec![
+        let mut menu = vec![
             MenuItem::new(capture_text)
                 .on_select(move || b_capture.start_capture(OverlayMode::Screenshot)),
             MenuItem::new(record_text).on_select(move || b_record.trigger_record_shortcut()),
             MenuItem::separator(),
-            MenuItem::new(prefs_text).on_select(move || b_prefs.open_preferences()),
+        ];
+        if has_pins {
+            menu.push(
+                MenuItem::new(t.tray_fix_pins)
+                    .on_select(move || b_recover.recover_unresponsive_pins()),
+            );
+        }
+        menu.push(MenuItem::new(prefs_text).on_select(move || b_prefs.open_preferences()));
+        menu.push(
             MenuItem::new(updates_text)
                 .on_select(move || b_updates.open_preferences_check_updates()),
-            MenuItem::separator(),
-            MenuItem::new(quit_text).on_select(quit),
-        ];
+        );
+        menu.push(MenuItem::separator());
+        menu.push(MenuItem::new(quit_text).on_select(quit));
 
         // Bind the tray menu to a detached Owner so calling `sync_tray()` from
         // inside a `dynamic` or `effect` (e.g., switching language in Preferences)
@@ -696,6 +723,7 @@ impl AppBridge {
         let _in_flight_guard = CaptureInFlightGuard(Arc::clone(&self.capture_in_flight));
 
         // Hide any existing overlay BEFORE taking a fresh snapshot.
+        self.locked_display.set(None);
         self.overlay_session.set(None);
 
         let Some(services) = self.services.clone() else {
@@ -759,10 +787,159 @@ impl AppBridge {
 
     /// Dismisses all active capture overlay windows.
     pub fn close_overlay(&self) {
+        self.locked_display.set(None);
         self.overlay_session.set(None);
     }
 
-    /// Opens a new floating Smart Pin window (`WindowKind::Panel`).
+    /// Registers a live Smart Pin [`WindowRef`] for watchdog bounds probing.
+    pub fn register_pin_window(&self, pin_id: u64, window: WindowRef) {
+        self.pin_windows.update(|list| {
+            list.retain(|(id, _)| *id != pin_id);
+            list.push((pin_id, window));
+        });
+    }
+
+    /// Unregisters a Smart Pin [`WindowRef`] when its panel unmounts.
+    pub fn unregister_pin_window(&self, pin_id: u64) {
+        self.pin_windows.update(|list| {
+            list.retain(|(id, _)| *id != pin_id);
+        });
+    }
+
+    /// Returns a snapshot of live Smart Pin `(id, global_bounds)` pairs.
+    #[must_use]
+    pub fn pin_frames_snapshot(&self) -> Vec<(u64, LogicalRect)> {
+        let windows = self.pin_windows.get_untracked();
+        let mut frames = Vec::with_capacity(windows.len());
+        for (id, win) in windows {
+            if let Some(win_state) = win.state() {
+                let b = win_state.bounds;
+                frames.push((
+                    id,
+                    LogicalRect::new(
+                        f64::from(b.origin.x.0),
+                        f64::from(b.origin.y.0),
+                        f64::from(b.size.width.0),
+                        f64::from(b.size.height.0),
+                    ),
+                ));
+            }
+        }
+        if frames.is_empty() {
+            for pin in self.pins.get_untracked() {
+                let sz = pin.state.current_size();
+                frames.push((
+                    pin.id,
+                    LogicalRect::new(pin.origin.x, pin.origin.y, sz.width, sz.height),
+                ));
+            }
+        }
+        frames
+    }
+
+    fn active_display_bounds(&self) -> Vec<LogicalRect> {
+        let mut rects: Vec<LogicalRect> = if try_os().is_some() {
+            untracked(|| {
+                desktop_displays()
+                    .into_iter()
+                    .map(|d| {
+                        LogicalRect::new(
+                            f64::from(d.bounds.origin.x.0),
+                            f64::from(d.bounds.origin.y.0),
+                            f64::from(d.bounds.size.width.0),
+                            f64::from(d.bounds.size.height.0),
+                        )
+                    })
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+        if rects.is_empty()
+            && let Some(services) = &self.services
+            && let Ok(list) = services.capturer.list_displays()
+        {
+            rects = list.into_iter().map(|d| d.bounds).collect();
+        }
+        rects
+    }
+
+    /// Starts the periodic 5s watchdog detecting stuck macOS `WindowManager`
+    /// `"Gesture Blocking Overlay"` windows covering active Smart Pins.
+    ///
+    /// Runs zero OS queries when no pins are open; never auto-kills processes —
+    /// only logs + reports a single Sentry warning per episode while exposing
+    /// the tray's manual `"Fix Unresponsive Pins"` action.
+    fn start_pin_watchdog(&self) {
+        if try_os().is_none()
+            || self
+                .watchdog_started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        let bridge = self.clone();
+        let tracker = Arc::new(Mutex::new(StuckOverlayTracker::default()));
+        Owner::detached().run(|| {
+            drop(set_interval(Duration::from_secs(5), move || {
+                if bridge.pins.get_untracked().is_empty() {
+                    if let Ok(mut t) = tracker.lock() {
+                        t.reset();
+                    }
+                    return;
+                }
+                let pin_frames = bridge.pin_frames_snapshot();
+                let probe = probe_stuck_pin_overlay_hook(&pin_frames);
+                let is_blocking = probe
+                    .as_ref()
+                    .is_some_and(|p| !p.affected_pin_ids.is_empty());
+                let transition = tracker
+                    .lock()
+                    .ok()
+                    .map(|mut t| t.observe(is_blocking));
+                if let (Some(probe), Some(transition)) = (probe, transition)
+                    && transition.should_report
+                {
+                    tracing::warn!(
+                        target: "captr::pin",
+                        os_version = %probe.os_version,
+                        window_manager_present = probe.window_manager_present,
+                        consecutive_hits = transition.consecutive_hits,
+                        display_count = probe.displays.len(),
+                        affected_pin_ids = ?probe.affected_pin_ids,
+                        blocking_overlays = ?probe.blocking_overlay_frames,
+                        pin_frames = ?probe.pin_frames,
+                        "pin_stuck_overlay detected; user can recover via tray 'Fix Unresponsive Pins'"
+                    );
+                    diagnostics::report_pin_stuck_overlay(&probe, transition.consecutive_hits);
+                }
+            }));
+        });
+    }
+
+    /// Invokes user-triggered Smart Pin recovery (tray `"Fix Unresponsive Pins"`).
+    pub fn recover_unresponsive_pins(&self) {
+        tracing::info!(
+            target: "captr::pin",
+            "user triggered Fix Unresponsive Pins"
+        );
+        std::thread::spawn(move || {
+            if let Err(err) = recover_unresponsive_pins_hook() {
+                tracing::warn!(
+                    target: "captr::pin",
+                    error = %err,
+                    "failed to recover unresponsive Smart Pins"
+                );
+            }
+        });
+        for (_, win) in self.pin_windows.get_untracked() {
+            win.focus();
+        }
+    }
+
+    /// Opens a new floating Smart Pin window (`WindowKind::Panel`), clamping its
+    /// initial origin to active display bounds so it stays reachable.
     pub fn open_pin(
         &self,
         rgba: Arc<[u8]>,
@@ -771,30 +948,95 @@ impl AppBridge {
         state: PinState,
     ) -> u64 {
         let id = self.alloc_id();
+        let pin_size = state.current_size();
+        let display_rects = self.active_display_bounds();
+        let clamped_origin = clamp_pin_origin_to_displays(origin, pin_size, &display_rects, 48.0);
+        let placement = classify_pin_display_placement(
+            LogicalRect::new(
+                clamped_origin.x,
+                clamped_origin.y,
+                pin_size.width,
+                pin_size.height,
+            ),
+            &display_rects,
+        );
+        let was_empty = self.pins.get_untracked().is_empty();
         let entry = PinEntry {
             id,
             rgba,
             pixel_size,
-            origin,
+            origin: clamped_origin,
             state,
         };
         self.pins.update(|list| list.push(entry));
+        tracing::info!(
+            target: "captr::pin",
+            pin_id = id,
+            x = clamped_origin.x,
+            y = clamped_origin.y,
+            w = pin_size.width,
+            h = pin_size.height,
+            cross_display = placement.cross_display,
+            edge_snapped = placement.edge_snapped,
+            display_count = placement.display_count,
+            "pin_created"
+        );
+        if was_empty && try_os().is_some() {
+            self.sync_tray();
+        }
         id
     }
 
     /// Closes a floating Smart Pin window by id.
     pub fn close_pin(&self, pin_id: u64) {
-        self.pins.update(|list| list.retain(|p| p.id != pin_id));
+        self.close_pin_with_reason(pin_id, "closed");
+    }
+
+    /// Closes a floating Smart Pin window by id and logs the lifecycle `reason`.
+    pub fn close_pin_with_reason(&self, pin_id: u64, reason: &'static str) {
+        let mut removed = false;
+        let mut now_empty = false;
+        self.pins.update(|list| {
+            let before = list.len();
+            list.retain(|p| p.id != pin_id);
+            removed = list.len() != before;
+            now_empty = list.is_empty();
+        });
+        self.unregister_pin_window(pin_id);
+        if removed {
+            tracing::info!(
+                target: "captr::pin",
+                pin_id,
+                reason,
+                "pin_closed"
+            );
+            if now_empty && try_os().is_some() {
+                self.sync_tray();
+            }
+        }
     }
 
     /// Starts a Scroll Capture session for `region` on `display`.
     pub fn start_scroll(&self, display: DisplayInfo, region: LogicalRect) -> u64 {
+        self.start_scroll_with_seed(display, region, None)
+    }
+
+    /// Starts a Scroll Capture session for `region` on `display`, optionally
+    /// seeding the stitcher immediately at t=0 from `seed`.
+    pub fn start_scroll_with_seed(
+        &self,
+        display: DisplayInfo,
+        region: LogicalRect,
+        seed: Option<RgbaImageData>,
+    ) -> u64 {
         let id = self.alloc_id();
+        self.locked_display.set(None);
         self.overlay_session.set(None);
         self.scroll_session.set(Some(ScrollSession {
             id,
             display,
             region,
+            seed_frame: seed,
         }));
         id
     }
@@ -933,6 +1175,79 @@ impl AppBridge {
         let picked = pick_paths(dialog).await?;
         Ok(picked.and_then(|mut list| list.pop()))
     }
+
+    /// Resolves a unique PNG path inside [`SharedSettings::save_directory`],
+    /// spawns off-thread PNG encoding, and returns the destination path immediately.
+    #[must_use]
+    pub fn save_rgba_auto_png(&self, prefix: &str, size: PhysicalSize, rgba: Arc<[u8]>) -> PathBuf {
+        let dir = self.shared_settings.save_directory();
+        let path = unique_timestamped_path(&dir, prefix, "png");
+        let path_bg = path.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = captr_platform::save_rgba_as_png(&rgba, size, &path_bg) {
+                tracing::error!(
+                    error = %err,
+                    path = %path_bg.display(),
+                    "failed to save PNG"
+                );
+            } else {
+                tracing::info!(
+                    path = %path_bg.display(),
+                    width = size.width,
+                    height = size.height,
+                    "saved PNG"
+                );
+            }
+        });
+        path
+    }
+}
+
+/// Builds a timestamped filename (`"<prefix>-<unix_secs>.<ext>"`).
+#[must_use]
+pub fn timestamp_filename(prefix: &str, ext: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let ext = ext.trim_start_matches('.');
+    format!("{prefix}-{ts}.{ext}")
+}
+
+fn unique_timestamped_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+    let ext = ext.trim_start_matches('.');
+    let filename = timestamp_filename(prefix, ext);
+    let first = dir.join(&filename);
+    if !first.exists() {
+        return first;
+    }
+    let stem = filename
+        .strip_suffix(&format!(".{ext}"))
+        .unwrap_or(&filename);
+    for n in 2_u32..=999 {
+        let candidate = dir.join(format!("{stem}-{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+/// Hook for probing stuck macOS `WindowManager` overlays covering active pins.
+///
+/// Wired to `captr_platform::probe_stuck_pin_overlay` once Wave 2 platform
+/// parity lands.
+fn probe_stuck_pin_overlay_hook(
+    _pin_frames: &[(u64, LogicalRect)],
+) -> Option<PinStuckOverlayReport> {
+    None
+}
+
+/// Hook for user-triggered recovery of unresponsive Smart Pins.
+///
+/// Wired to `captr_platform::recover_unresponsive_pins` once Wave 2 platform
+/// parity lands.
+fn recover_unresponsive_pins_hook() -> Result<(), String> {
+    Ok(())
 }
 
 impl Default for AppBridge {
@@ -1134,5 +1449,113 @@ mod tests {
             >()))?;
         app.wait_for("id:recording-options-verified")?;
         Ok(())
+    }
+
+    #[test]
+    fn timestamp_filename_and_auto_save_write_png_to_save_dir() {
+        use nsh_core::prelude::{
+            Component, Interactive, IntoElement, NoEvent, Scope, Styled, view,
+        };
+        use nsh_engine::EngineConfig;
+
+        let name = timestamp_filename("Captr-Pin", "png");
+        assert!(name.starts_with("Captr-Pin-"));
+        assert!(name.ends_with(".png"));
+
+        struct AutoSaveFixture;
+        impl Component for AutoSaveFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let tmp = std::env::temp_dir().join(format!(
+                    "captr-bridge-autosave-{}",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos())
+                ));
+                std::fs::create_dir_all(&tmp).expect("create temp dir");
+                let settings = AppSettings {
+                    custom_save_dir: Some(tmp.to_string_lossy().into_owned()),
+                    ..AppSettings::default()
+                };
+                let bridge = AppBridge::headless(settings);
+                let rgba: Arc<[u8]> = vec![255_u8; 2 * 2 * 4].into();
+                let path = bridge.save_rgba_auto_png("Captr-Pin", PhysicalSize::new(2, 2), rgba);
+                assert!(path.starts_with(&tmp));
+
+                // Wait briefly for the background writer thread to flush the PNG.
+                for _ in 0..40 {
+                    if path.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(
+                    path.exists(),
+                    "expected auto-saved PNG at {}",
+                    path.display()
+                );
+                let _ = std::fs::remove_dir_all(&tmp);
+                view().size_full().test_id("autosave-verified")
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                AutoSaveFixture,
+            >()))
+            .expect("headless start");
+        app.wait_for("id:autosave-verified").expect("verified");
+    }
+
+    #[test]
+    fn start_scroll_with_seed_and_locked_display_roundtrip() {
+        use nsh_core::prelude::{
+            Component, Interactive, IntoElement, NoEvent, Scope, Styled, view,
+        };
+        use nsh_engine::EngineConfig;
+
+        struct BridgeParityFixture;
+        impl Component for BridgeParityFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                bridge.locked_display.set(Some(7));
+                assert_eq!(bridge.locked_display.get_untracked(), Some(7));
+                bridge.close_overlay();
+                assert_eq!(bridge.locked_display.get_untracked(), None);
+
+                let display = DisplayInfo {
+                    id: 1,
+                    bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
+                    scale_factor: 2.0,
+                    is_primary: true,
+                };
+                let region = LogicalRect::new(10.0, 20.0, 200.0, 300.0);
+                let seed = RgbaImageData {
+                    size: PhysicalSize::new(2, 2),
+                    rgba: vec![128_u8; 16],
+                };
+                let id = bridge.start_scroll_with_seed(display, region, Some(seed.clone()));
+                let sess = bridge
+                    .scroll_session
+                    .get_untracked()
+                    .expect("scroll session active");
+                assert_eq!(sess.id, id);
+                assert_eq!(sess.seed_frame, Some(seed));
+
+                view().size_full().test_id("bridge-parity-verified")
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                BridgeParityFixture,
+            >()))
+            .expect("headless start");
+        app.wait_for("id:bridge-parity-verified").expect("verified");
     }
 }

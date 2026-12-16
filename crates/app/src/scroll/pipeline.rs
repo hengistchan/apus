@@ -90,8 +90,7 @@ impl ScrollPipeline {
     }
 
     /// Creates a pipeline pre-seeded with a single stitched frame (useful for
-    /// deterministic tests).
-    #[cfg(test)]
+    /// deterministic tests and headless seeded sessions).
     #[must_use]
     pub fn with_seed_frame(frame: RgbaImageData) -> Self {
         let stitcher = ScrollStitcher::new(&frame);
@@ -112,16 +111,34 @@ impl ScrollPipeline {
         phys_rect: PhysicalRect,
         scale_factor: f64,
     ) -> Self {
+        Self::start_with_seed(services, display_id, phys_rect, scale_factor, None)
+    }
+
+    /// Starts the background capture + stitching worker for `phys_rect` on
+    /// `display_id`, optionally seeding the stitcher immediately at t=0 from
+    /// `seed_frame`.
+    #[must_use]
+    pub fn start_with_seed(
+        services: Arc<PlatformServices>,
+        display_id: u32,
+        phys_rect: PhysicalRect,
+        scale_factor: f64,
+        seed_frame: Option<RgbaImageData>,
+    ) -> Self {
         let active = Arc::new(AtomicBool::new(true));
         let paused = Arc::new(AtomicBool::new(false));
         let stitcher: Arc<Mutex<Option<ScrollStitcher>>> = Arc::new(Mutex::new(None));
         let latest_progress: Arc<Mutex<Option<ScrollProgress>>> = Arc::new(Mutex::new(None));
+        let max_edge = preview_max_edge(scale_factor);
+
+        if let Some(seed) = seed_frame {
+            seed_stitcher(&stitcher, &latest_progress, seed, max_edge);
+        }
 
         let active_bg = Arc::clone(&active);
         let paused_bg = Arc::clone(&paused);
         let stitcher_bg = Arc::clone(&stitcher);
         let latest_bg = Arc::clone(&latest_progress);
-        let max_edge = preview_max_edge(scale_factor);
 
         let spawn_res = std::thread::Builder::new()
             .name("captr-scroll-worker".to_string())
@@ -239,9 +256,11 @@ fn run_scroll_worker(
         }
     };
 
-    // Seed with an immediate one-shot frame when polling, or let SCStream push
-    // its initial frame immediately.
+    // Seed with an immediate one-shot frame when polling (unless already
+    // seeded at t=0), or let SCStream push its initial frame immediately.
+    let already_seeded = stitcher.lock().ok().is_some_and(|g| g.is_some());
     if stream.is_none()
+        && !already_seeded
         && active.load(Ordering::Acquire)
         && let Ok(first) = capturer.capture_display_region(display_id, phys_rect)
     {

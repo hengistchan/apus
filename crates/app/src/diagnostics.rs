@@ -93,14 +93,6 @@ pub fn init(initial_enabled: bool) -> DiagnosticsGuard {
             if !DIAGNOSTICS_ENABLED.load(Ordering::Acquire) {
                 return None;
             }
-            // Drop benign GPUI window-teardown noise when AppKit fires a late
-            // `windowDidResignKey:` after GPUI already removed the `WindowId`.
-            if event.message.as_deref().is_some_and(|m| {
-                m.contains("handling active status change for window")
-                    && m.contains("window not found")
-            }) {
-                return None;
-            }
             if let Some(msg) = event.message.take() {
                 event.message = Some(scrub_user_paths(&msg));
             }
@@ -133,6 +125,107 @@ pub fn init(initial_enabled: bool) -> DiagnosticsGuard {
     DiagnosticsGuard {
         _sentry: sentry_guard,
     }
+}
+
+/// Snapshot payload describing a persistent macOS `WindowManager`
+/// `"Gesture Blocking Overlay"` covering one or more active Smart Pin windows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinStuckOverlayReport {
+    /// Host OS version string.
+    pub os_version: String,
+    /// Whether `WindowManager` process is active.
+    pub window_manager_present: bool,
+    /// Active display bounds in primary-top-left global logical coordinates.
+    pub displays: Vec<captr_core::coords::LogicalRect>,
+    /// Detected blocking overlay window bounds.
+    pub blocking_overlay_frames: Vec<captr_core::coords::LogicalRect>,
+    /// Active Smart Pin window ids and bounds.
+    pub pin_frames: Vec<(u64, captr_core::coords::LogicalRect)>,
+    /// Smart Pin ids intersecting a blocking overlay.
+    pub affected_pin_ids: Vec<u64>,
+}
+
+/// Reports a persistent `WindowManager` `"Gesture Blocking Overlay"` covering
+/// one or more active Smart Pin windows to Sentry as a structured `Warning`
+/// event (no-op when diagnostics are disabled or DSN is absent).
+pub fn report_pin_stuck_overlay(probe: &PinStuckOverlayReport, consecutive_hits: u32) {
+    if !DIAGNOSTICS_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut any_cross_display = false;
+    let mut any_edge_snapped = false;
+    for &(pin_id, rect) in &probe.pin_frames {
+        if !probe.affected_pin_ids.contains(&pin_id) {
+            continue;
+        }
+        let placement = captr_core::pin::classify_pin_display_placement(rect, &probe.displays);
+        any_cross_display |= placement.cross_display;
+        any_edge_snapped |= placement.edge_snapped;
+    }
+
+    let fmt_rect = |r: captr_core::coords::LogicalRect| {
+        format!("({:.0},{:.0} {:.0}x{:.0})", r.x, r.y, r.width, r.height)
+    };
+    let displays_summary = probe
+        .displays
+        .iter()
+        .map(|&r| fmt_rect(r))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let overlays_summary = probe
+        .blocking_overlay_frames
+        .iter()
+        .map(|&r| fmt_rect(r))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let pins_summary = probe
+        .pin_frames
+        .iter()
+        .map(|&(id, r)| format!("#{id}:{}", fmt_rect(r)))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    sentry::with_scope(
+        |scope| {
+            scope.set_tag("event_kind", "pin_stuck_overlay");
+            scope.set_tag(
+                "window_manager_present",
+                if probe.window_manager_present {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+            scope.set_tag("display_count", probe.displays.len().to_string());
+            scope.set_tag(
+                "pin_cross_display",
+                if any_cross_display { "true" } else { "false" },
+            );
+            scope.set_tag(
+                "pin_edge_snapped",
+                if any_edge_snapped { "true" } else { "false" },
+            );
+            scope.set_extra("os_version", probe.os_version.clone().into());
+            scope.set_extra("consecutive_hits", u64::from(consecutive_hits).into());
+            scope.set_extra("displays", displays_summary.into());
+            scope.set_extra("blocking_overlays", overlays_summary.into());
+            scope.set_extra("pin_frames", pins_summary.into());
+            scope.set_extra(
+                "affected_pin_ids",
+                probe
+                    .affected_pin_ids
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into(),
+            );
+        },
+        || {
+            sentry::capture_message("pin_stuck_overlay", sentry::Level::Warning);
+        },
+    );
 }
 
 /// Scrubs macOS/Unix home directory usernames (`/Users/<name>/` or `/home/<name>/`)

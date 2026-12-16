@@ -129,6 +129,9 @@ pub struct Strings {
     pub pin_ocr_loading: &'static str,
     pub pin_no_text: &'static str,
     pub pin_copied_image: &'static str,
+    pub pin_reset_transform: &'static str,
+    pub tray_fix_pins: &'static str,
+    pub toast_pins_recovered: &'static str,
 
     // Screen Recording
     pub record_shortcut: &'static str,
@@ -191,6 +194,11 @@ pub struct Strings {
     pub tip_move_down: &'static str,
     pub rec_error_prefix: &'static str,
     pub scroll_export_failed: &'static str,
+    pub preview_reveal: &'static str,
+    pub preview_quality: &'static str,
+    pub preview_quality_orig: &'static str,
+    pub preview_save_as: &'static str,
+    pub prefs_copied_dir: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -300,6 +308,9 @@ const EN: Strings = Strings {
     pin_ocr_loading: "OCR…",
     pin_no_text: "No text detected",
     pin_copied_image: "Copied image",
+    pin_reset_transform: "Reset 100%",
+    tray_fix_pins: "Fix Unresponsive Pins",
+    toast_pins_recovered: "Recovered unresponsive pins",
 
     record_shortcut: "Record shortcut",
     record_shortcut_desc: "Global hotkey to start screen recording",
@@ -360,6 +371,11 @@ const EN: Strings = Strings {
     tip_move_down: "Move down",
     rec_error_prefix: "Recording failed",
     scroll_export_failed: "Export failed",
+    preview_reveal: "Reveal",
+    preview_quality: "Quality",
+    preview_quality_orig: "Orig",
+    preview_save_as: "Save As… (⇧⌘S)",
+    prefs_copied_dir: "Copied",
 };
 
 const ZH_CN: Strings = Strings {
@@ -469,6 +485,9 @@ const ZH_CN: Strings = Strings {
     pin_ocr_loading: "识别中…",
     pin_no_text: "未检测到文字",
     pin_copied_image: "已复制图片",
+    pin_reset_transform: "重置 100%",
+    tray_fix_pins: "修复无响应贴图",
+    toast_pins_recovered: "已修复无响应贴图",
 
     record_shortcut: "录屏快捷键",
     record_shortcut_desc: "随时唤起区域/窗口录屏的全局快捷键",
@@ -529,6 +548,11 @@ const ZH_CN: Strings = Strings {
     tip_move_down: "下移",
     rec_error_prefix: "录制失败",
     scroll_export_failed: "保存失败",
+    preview_reveal: "在访达中显示",
+    preview_quality: "画质",
+    preview_quality_orig: "原画",
+    preview_save_as: "另存为… (⇧⌘S)",
+    prefs_copied_dir: "已复制",
 };
 
 /// Returns the static localized [`Strings`] table for `lang`.
@@ -705,7 +729,7 @@ impl Strings {
 mod tests {
     use super::*;
 
-    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 152] {
+    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 155] {
         [
             ("prefs_window_title", s.prefs_window_title),
             ("prefs_subtitle", s.prefs_subtitle),
@@ -811,6 +835,9 @@ mod tests {
             ("pin_ocr_loading", s.pin_ocr_loading),
             ("pin_no_text", s.pin_no_text),
             ("pin_copied_image", s.pin_copied_image),
+            ("pin_reset_transform", s.pin_reset_transform),
+            ("tray_fix_pins", s.tray_fix_pins),
+            ("toast_pins_recovered", s.toast_pins_recovered),
             ("record_shortcut", s.record_shortcut),
             ("record_shortcut_desc", s.record_shortcut_desc),
             ("rec_start", s.rec_start),
@@ -881,6 +908,11 @@ mod tests {
                 ("tip_move_down", catalog.tip_move_down),
                 ("rec_error_prefix", catalog.rec_error_prefix),
                 ("scroll_export_failed", catalog.scroll_export_failed),
+                ("preview_reveal", catalog.preview_reveal),
+                ("preview_quality", catalog.preview_quality),
+                ("preview_quality_orig", catalog.preview_quality_orig),
+                ("preview_save_as", catalog.preview_save_as),
+                ("prefs_copied_dir", catalog.prefs_copied_dir),
             ];
             for (key, val) in all_entries(catalog).into_iter().chain(extra) {
                 assert!(!val.is_empty(), "{locale}.{key} must not be empty");

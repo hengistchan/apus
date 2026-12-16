@@ -27,7 +27,7 @@ use nsh_core::desktop::{
 pub fn interactive_overlay(activate: bool) -> WindowAttributes {
     let mut attrs = WindowAttributes::default();
     attrs.frame = Some(WindowFrameStyle::None);
-    attrs.level = Some(WindowLevel::AboveDock);
+    attrs.level = Some(WindowLevel::ScreenSaver);
     attrs.workspaces = Some(Workspaces::All);
     attrs.transparent = Some(true);
     attrs.shadow = Some(false);

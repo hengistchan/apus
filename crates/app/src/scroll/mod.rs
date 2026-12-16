@@ -26,20 +26,22 @@ use captr_core::settings::ResolvedLanguage;
 use captr_platform::save_rgba_as_png;
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::ImageSrc;
-use nsh_core::element::desktop::window as desktop_window;
+use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::prelude::{
-    AnyElement, Interactive, IntoElement, KeyEvent, ParentElement, Signal, Styled, batch, blocking,
+    AnyElement, Cursor, Interactive, IntoElement, KeyEvent, MacOsBackdrop, MacOsBackdropBlending,
+    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, Signal, Styled, batch, blocking,
     cleanup, each, image, point, px, set_interval, signal, size, spawn, svg, text, view, when,
 };
 
 use crate::bridge::{AppBridge, ScrollSession};
 use crate::i18n::{resolve_language, strings};
+use crate::icons::{ICON_CLOSE, ICON_DOWNLOAD, ICON_PAUSE, ICON_PIN, ICON_PLAY, stroke_icon};
 use crate::scroll::pipeline::{
     CARD_GAP, CONTROLS_H, HUD_CHROME_PAD, HUD_OUTER_RADIUS, HUD_WIDTH, PREVIEW_WELL_H, ScrollPhase,
     ScrollPipeline, ScrollProgress, compute_scroll_guide_bounds, compute_scroll_hud_bounds,
     default_scroll_save_path, fitted_logical_size,
 };
-use crate::theme::{SurfaceTheme, metrics, reduced_motion_enabled};
+use crate::theme::{SurfaceTheme, metrics, reduced_motion_enabled, reduced_transparency_enabled};
 
 /// Interval at which the UI thread drains coalesced stitcher progress updates.
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(60);
@@ -100,11 +102,12 @@ impl ScrollHudState {
             self.stitched_size.set(progress.size);
             self.frame_count.set(progress.frames);
             self.last_mismatch.set(progress.mismatch);
-            if let Some(preview) = progress.preview
-                && let Some(src) = rgba_preview_src(&preview)
-            {
-                self.preview_size.set(preview.size);
-                self.preview_src.set(Some(src));
+            if let Some(preview) = progress.preview {
+                let preview_size = preview.size;
+                if let Some(src) = rgba_preview_src(preview) {
+                    self.preview_size.set(preview_size);
+                    self.preview_src.set(Some(src));
+                }
             }
         });
     }
@@ -334,12 +337,27 @@ fn mount_scroll_session(bridge: AppBridge, session: ScrollSession) -> AnyElement
     let guide_bounds = compute_scroll_guide_bounds(session.display.bounds, session.region);
     let hud_bounds = compute_scroll_hud_bounds(session.display.bounds, session.region);
 
+    let seed_frame = session.seed_frame;
     let pipeline = match bridge.services.clone() {
-        Some(services) => ScrollPipeline::start(services, session.display.id, phys_rect, scale),
-        None => ScrollPipeline::idle(),
+        Some(services) => ScrollPipeline::start_with_seed(
+            services,
+            session.display.id,
+            phys_rect,
+            scale,
+            seed_frame,
+        ),
+        None => match seed_frame {
+            Some(seed) => ScrollPipeline::with_seed_frame(seed),
+            None => ScrollPipeline::idle(),
+        },
     };
 
     let state = ScrollHudState::new(pipeline.clone(), scale, global_origin);
+    if let Some(progress) = state.pipeline.take_latest_progress() {
+        state.apply_progress(progress);
+    } else if let Some(snapshot) = state.pipeline.snapshot_preview(scale) {
+        state.apply_progress(snapshot);
+    }
 
     // Ensure the background capture stream always stops when this session unmounts.
     let pipeline_cleanup = pipeline.clone();
@@ -448,6 +466,8 @@ fn build_hud_window(
 
 /// Inner content of the floating Scroll HUD (also directly mountable in headless tests).
 pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElement {
+    current_window().focus();
+
     let settings_sig = bridge.settings;
     let theme_pref_sig = bridge.theme_pref;
     let phase_sig = state.phase;
@@ -464,7 +484,7 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
 
     let well_w = HUD_WIDTH - HUD_CHROME_PAD * 2.0;
 
-    view()
+    let mut hud_view = view()
         .size_full()
         .window_drag(true)
         .focusable(true)
@@ -481,7 +501,17 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
         .border_1()
         .border_color(move || {
             SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hairline)
-        })
+        });
+
+    if !reduced_transparency_enabled() {
+        let mut backdrop = MacOsBackdrop::default();
+        backdrop.material = MacOsBackdropMaterial::HudWindow;
+        backdrop.blending = MacOsBackdropBlending::WithinWindow;
+        backdrop.state = MacOsBackdropState::Active;
+        hud_view = hud_view.macos_backdrop(backdrop);
+    }
+
+    hud_view
         // 1. Live stitched preview well
         .child(
             view()
@@ -646,6 +676,8 @@ fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElem
         // Pause / Resume icon button
         .child(
             view()
+                .window_drag(false)
+                .cursor(Cursor::Pointer)
                 .w(px(metrics::CAPSULE_BTN_SIZE))
                 .h(px(metrics::CAPSULE_BTN_SIZE))
                 .flex()
@@ -676,11 +708,10 @@ fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElem
                 .child(
                     svg(move || {
                         let theme = SurfaceTheme::resolve(theme_pref_sig.get());
-                        let color = hex_rgb(theme.ink_primary);
                         if phase_sig.get() == ScrollPhase::Paused {
-                            icon_svg(ICON_PLAY_PATH, &color)
+                            stroke_icon(ICON_PLAY, theme.ink_primary, 14)
                         } else {
-                            icon_svg(ICON_PAUSE_PATH, &color)
+                            stroke_icon(ICON_PAUSE, theme.ink_primary, 14)
                         }
                     })
                     .w(px(14.0))
@@ -689,7 +720,7 @@ fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElem
         )
         // Cancel button (Esc)
         .child(hud_icon_btn(
-            ICON_CLOSE_PATH,
+            ICON_CLOSE,
             theme_pref_sig,
             move || {
                 let lang = resolve_language(settings_sig.get().language);
@@ -729,7 +760,7 @@ fn build_review_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement
         .gap(px(4.0))
         // Pin to screen (P)
         .child(hud_icon_btn(
-            ICON_PIN_PATH,
+            ICON_PIN,
             theme_pref_sig,
             move || {
                 let lang = resolve_language(settings_sig.get().language);
@@ -739,7 +770,7 @@ fn build_review_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement
         ))
         // Save PNG (Cmd+S)
         .child(hud_icon_btn(
-            ICON_SAVE_PATH,
+            ICON_DOWNLOAD,
             theme_pref_sig,
             move || {
                 let lang = resolve_language(settings_sig.get().language);
@@ -749,7 +780,7 @@ fn build_review_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement
         ))
         // Close (Esc)
         .child(hud_icon_btn(
-            ICON_CLOSE_PATH,
+            ICON_CLOSE,
             theme_pref_sig,
             move || {
                 let lang = resolve_language(settings_sig.get().language);
@@ -776,6 +807,8 @@ fn hud_icon_btn(
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     view()
+        .window_drag(false)
+        .cursor(Cursor::Pointer)
         .w(px(metrics::CAPSULE_BTN_SIZE))
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .flex()
@@ -793,7 +826,7 @@ fn hud_icon_btn(
         .child(
             svg(move || {
                 let theme = SurfaceTheme::resolve(theme_pref_sig.get());
-                icon_svg(svg_body, &hex_rgb(theme.ink_primary))
+                stroke_icon(svg_body, theme.ink_primary, 14)
             })
             .w(px(14.0))
             .h(px(14.0)),
@@ -807,6 +840,8 @@ fn hud_primary_btn(
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     view()
+        .window_drag(false)
+        .cursor(Cursor::Pointer)
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .px(px(10.0))
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
@@ -840,7 +875,7 @@ fn handle_hud_key_down(event: &KeyEvent, bridge: &AppBridge, state: &ScrollHudSt
             ScrollPhase::Capturing | ScrollPhase::Paused => state.finish_capture(),
             ScrollPhase::Completed => state.copy_and_close(bridge.clone()),
         },
-        " " if phase != ScrollPhase::Completed => state.toggle_pause(),
+        " " | "space" if phase != ScrollPhase::Completed => state.toggle_pause(),
         "c" | "C" if cmd && phase == ScrollPhase::Completed => {
             state.copy_and_close(bridge.clone());
         }
@@ -854,7 +889,7 @@ fn handle_hud_key_down(event: &KeyEvent, bridge: &AppBridge, state: &ScrollHudSt
     }
 }
 
-fn rgba_preview_src(preview: &RgbaImageData) -> Option<ImageSrc> {
+fn rgba_preview_src(preview: RgbaImageData) -> Option<ImageSrc> {
     let expected = (preview.size.width as usize)
         .checked_mul(preview.size.height as usize)?
         .checked_mul(4)?;
@@ -864,7 +899,7 @@ fn rgba_preview_src(preview: &RgbaImageData) -> Option<ImageSrc> {
     Some(ImageSrc::rgba(
         preview.size.width,
         preview.size.height,
-        preview.rgba.clone(),
+        preview.rgba,
     ))
 }
 
@@ -948,28 +983,6 @@ const fn waiting_label(lang: ResolvedLanguage) -> &'static str {
         ResolvedLanguage::ZhCn => "请在蓝色框内滚动…",
     }
 }
-
-fn hex_rgb(packed_rgba: u32) -> String {
-    let r = (packed_rgba >> 24) & 0xFF;
-    let g = (packed_rgba >> 16) & 0xFF;
-    let b = (packed_rgba >> 8) & 0xFF;
-    format!("#{r:02X}{g:02X}{b:02X}")
-}
-
-fn icon_svg(body: &str, stroke_hex: &str) -> ImageSrc {
-    let markup = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" \
-         fill=\"none\" stroke=\"{stroke_hex}\" stroke-width=\"2\" stroke-linecap=\"round\" \
-         stroke-linejoin=\"round\">{body}</svg>"
-    );
-    ImageSrc::svg_markup(&markup)
-}
-
-const ICON_PAUSE_PATH: &str = "<rect x=\"6\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/><rect x=\"14\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/>";
-const ICON_PLAY_PATH: &str = "<polygon points=\"6 3 20 12 6 21 6 3\"/>";
-const ICON_CLOSE_PATH: &str = "<path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/>";
-const ICON_PIN_PATH: &str = "<path d=\"M12 17v5\"/><path d=\"M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z\"/>";
-const ICON_SAVE_PATH: &str = "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"7 10 12 15 17 10\"/><line x1=\"12\" x2=\"12\" y1=\"15\" y2=\"3\"/>";
 
 #[cfg(test)]
 mod tests {

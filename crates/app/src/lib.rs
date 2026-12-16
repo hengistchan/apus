@@ -18,6 +18,7 @@
 pub mod bridge;
 pub mod diagnostics;
 pub mod i18n;
+pub mod icons;
 pub mod overlay;
 pub mod pin;
 pub mod recording;
