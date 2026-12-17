@@ -2,7 +2,20 @@
 //!
 //! Designed to run off the main thread so UI rendering remains 120fps while
 //! Vision performs neural text recognition on Retina image buffers.
+//!
+//! When running inside the desktop app, [`enable_vision_worker_subprocess`]
+//! routes Vision inference into an isolated `--vision-worker` child process
+//! (reusing the same executable) that exits automatically after 25 seconds of
+//! inactivity so Apple Vision's 50–140 MiB `Espresso`/`BNNS` model buffers are
+//! returned to macOS rather than staying resident in the main process.
 
+use std::ffi::c_char;
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter};
+use std::os::fd::FromRawFd;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use captr_core::coords::PhysicalSize;
@@ -22,7 +35,239 @@ use objc2_vision::{
 };
 
 use crate::error::PlatformError;
+use crate::ocr_worker::{
+    VISION_WORKER_FLAG, read_request, read_response, write_request, write_response,
+};
 use crate::traits::{OcrBlock, OcrEngine};
+
+const STDIN_FILENO: i32 = 0;
+const STDOUT_FILENO: i32 = 1;
+const O_WRONLY: i32 = 0x0001;
+const POLLIN: i16 = 0x0001;
+const SIGPIPE: i32 = 13;
+const SIG_IGN: usize = 1;
+
+/// Idle timeout before the isolated `--vision-worker` subprocess exits and
+/// returns Vision/Espresso model memory to macOS.
+const WORKER_IDLE_TIMEOUT_MS: i32 = 25_000;
+
+static WORKER_ENABLED: AtomicBool = AtomicBool::new(false);
+static WORKER_CLIENT: OnceLock<Mutex<Option<WorkerHandle>>> = OnceLock::new();
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    fn dup(fildes: i32) -> i32;
+    fn dup2(fildes: i32, fildes2: i32) -> i32;
+    fn open(path: *const c_char, oflag: i32, ...) -> i32;
+    fn close(fildes: i32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn _exit(status: i32) -> !;
+}
+
+struct WorkerHandle {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl WorkerHandle {
+    fn spawn() -> io::Result<Self> {
+        let exe = std::env::current_exe()?;
+        let mut child = Command::new(exe)
+            .arg(VISION_WORKER_FLAG)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("vision worker missing stdin pipe"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("vision worker missing stdout pipe"))?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn request(
+        &mut self,
+        rgba: &[u8],
+        size: PhysicalSize,
+    ) -> io::Result<Result<Vec<OcrBlock>, PlatformError>> {
+        write_request(&mut self.stdin, size, rgba)?;
+        read_response(&mut self.stdout)
+    }
+
+    fn shutdown(mut self) {
+        drop(self.stdin);
+        let _ = self.child.try_wait();
+    }
+}
+
+/// Enables routing [`MacVisionOcrEngine`] calls through the isolated
+/// `--vision-worker` subprocess.
+///
+/// Called once at startup by `captr-app` (not in unit-test harnesses whose
+/// test binaries do not handle `--vision-worker`).
+pub fn enable_vision_worker_subprocess() {
+    if std::env::var_os("CAPTR_OCR_IN_PROCESS").is_some() {
+        return;
+    }
+    WORKER_ENABLED.store(true, Ordering::Release);
+}
+
+/// Closes any running `--vision-worker` subprocess pipe so it exits promptly.
+pub fn shutdown_vision_worker() {
+    if let Some(lock) = WORKER_CLIENT.get() {
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = guard.take() {
+            handle.shutdown();
+        }
+    }
+}
+
+/// Entry point for the isolated `--vision-worker` subprocess.
+///
+/// Serves framed OCR requests on `stdin`/`stdout` and exits after 25 seconds
+/// of inactivity (or parent pipe EOF) so all Vision/Espresso allocations are
+/// reclaimed by macOS.
+pub fn run_vision_worker_loop() -> ExitCode {
+    // SAFETY: Ignoring `SIGPIPE` prevents abrupt signal termination if the
+    // parent closes the pipe mid-response.
+    let _ = unsafe { signal(SIGPIPE, SIG_IGN) };
+
+    // Duplicate `stdout` for binary protocol frames and redirect fd 1 to
+    // `/dev/null` so stray Apple Vision / CoreML logs never corrupt frames.
+    // SAFETY: `STDOUT_FILENO` is a valid standard file descriptor.
+    let resp_fd = unsafe { dup(STDOUT_FILENO) };
+    if resp_fd < 0 {
+        return ExitCode::FAILURE;
+    }
+    // SAFETY: `c"/dev/null"` is NUL-terminated; `dup2` + `close` redirect fd 1.
+    let dev_null = unsafe { open(c"/dev/null".as_ptr(), O_WRONLY) };
+    if dev_null >= 0 {
+        unsafe {
+            let _ = dup2(dev_null, STDOUT_FILENO);
+            let _ = close(dev_null);
+        }
+    }
+
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    // SAFETY: `resp_fd` is an owned descriptor returned by `dup(STDOUT_FILENO)`.
+    let resp_file = unsafe { File::from_raw_fd(resp_fd) };
+    let mut writer = BufWriter::new(resp_file);
+
+    while !reader.buffer().is_empty() || poll_stdin_ready(WORKER_IDLE_TIMEOUT_MS) {
+        let req = match read_request(&mut reader) {
+            Ok(Some(req)) => req,
+            Ok(None) | Err(_) => break,
+        };
+        let outcome = autoreleasepool(|_| {
+            recognize_rgba_in_process(&req.rgba, req.size).map_err(|err| err.to_string())
+        });
+        if write_response(&mut writer, &outcome).is_err() {
+            break;
+        }
+    }
+
+    drop(writer);
+    drop(reader);
+    // SAFETY: Exiting directly via `_exit(0)` avoids slow Vision/CoreML atexit
+    // teardown and guarantees immediate full process memory reclamation.
+    unsafe { _exit(0) }
+}
+
+fn poll_stdin_ready(timeout_ms: i32) -> bool {
+    loop {
+        let mut pfd = PollFd {
+            fd: STDIN_FILENO,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `PollFd` struct for `nfds = 1`.
+        let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+fn recognize_via_worker(
+    rgba: &[u8],
+    size: PhysicalSize,
+) -> Option<Result<Vec<OcrBlock>, PlatformError>> {
+    let lock = WORKER_CLIENT.get_or_init(|| Mutex::new(None));
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    for attempt in 0..2 {
+        let needs_spawn = match guard.as_mut() {
+            Some(handle) => !handle.is_alive(),
+            None => true,
+        };
+        if needs_spawn {
+            if let Some(stale) = guard.take() {
+                stale.shutdown();
+            }
+            match WorkerHandle::spawn() {
+                Ok(handle) => *guard = Some(handle),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to spawn --vision-worker; falling back to in-process OCR"
+                    );
+                    return None;
+                }
+            }
+        }
+
+        if let Some(handle) = guard.as_mut() {
+            match handle.request(rgba, size) {
+                Ok(result) => return Some(result),
+                Err(err) => {
+                    tracing::debug!(
+                        attempt,
+                        error = %err,
+                        "--vision-worker IPC failed; recycling worker"
+                    );
+                    if let Some(broken) = guard.take() {
+                        broken.shutdown();
+                    }
+                }
+            }
+        }
+    }
+
+    tracing::warn!("--vision-worker failed after retry; falling back to in-process OCR");
+    None
+}
 
 /// macOS offline [`OcrEngine`] backed by Apple Vision `VNRecognizeTextRequest`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -35,6 +280,7 @@ impl OcrEngine for MacVisionOcrEngine {
         match self.recognize_rgba(&rgba, size) {
             Ok(_) => tracing::debug!(
                 elapsed_ms = started.elapsed().as_millis(),
+                isolated_worker = WORKER_ENABLED.load(Ordering::Acquire),
                 "prewarmed Apple Vision OCR model"
             ),
             Err(err) => tracing::debug!(error = %err, "Apple Vision OCR prewarm skipped"),
@@ -50,80 +296,97 @@ impl OcrEngine for MacVisionOcrEngine {
             return Ok(Vec::new());
         }
 
-        let started = Instant::now();
-        let cg_image = rgba_to_cg_image(rgba, size)?;
+        if WORKER_ENABLED.load(Ordering::Acquire)
+            && let Some(result) = recognize_via_worker(rgba, size)
+        {
+            return result;
+        }
 
-        autoreleasepool(|_| {
-            let request = VNRecognizeTextRequest::new();
-            request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
-            request.setUsesLanguageCorrection(true);
-            // Explicitly listing primary languages avoids Apple Vision's 15+ second
-            // global auto-language-detection sweep while keeping full Chinese +
-            // English accuracy in ~150-400ms.
-            request.setAutomaticallyDetectsLanguage(false);
-            let zh_hans = NSString::from_str("zh-Hans");
-            let zh_hant = NSString::from_str("zh-Hant");
-            let en_us = NSString::from_str("en-US");
-            let langs = NSArray::from_slice(&[&*zh_hans, &*zh_hant, &*en_us]);
-            request.setRecognitionLanguages(&langs);
-
-            let options: Retained<NSDictionary<VNImageOption, AnyObject>> = NSDictionary::new();
-            // SAFETY: `cg_image` and `options` are valid retained CoreGraphics / Foundation objects.
-            let handler = unsafe {
-                VNImageRequestHandler::initWithCGImage_options(
-                    VNImageRequestHandler::alloc(),
-                    &cg_image,
-                    &options,
-                )
-            };
-
-            let request_ref: &VNRequest = &request;
-            let requests: Retained<NSArray<VNRequest>> = NSArray::from_slice(&[request_ref]);
-
-            handler
-                .performRequests_error(&requests)
-                .map_err(|err| PlatformError::Backend(format!("Vision OCR failed: {err}")))?;
-
-            let Some(observations) = request.results() else {
-                return Ok(Vec::new());
-            };
-
-            let mut blocks = Vec::with_capacity(observations.len());
-            for obs in observations.iter() {
-                let candidates = obs.topCandidates(1);
-                let Some(best) = candidates.firstObject() else {
-                    continue;
-                };
-                let text = best.string().to_string();
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let confidence = best.confidence();
-                // SAFETY: `boundingBox()` returns the normalized bottom-left CGRect in `[0, 1]`.
-                let bbox = unsafe { obs.boundingBox() };
-                let normalized_bounds = vision_normalized_to_top_left(
-                    bbox.origin.x,
-                    bbox.origin.y,
-                    bbox.size.width,
-                    bbox.size.height,
-                );
-                blocks.push(OcrBlock {
-                    text,
-                    normalized_bounds,
-                    confidence,
-                });
-            }
-
-            tracing::debug!(
-                width = size.width,
-                height = size.height,
-                blocks = blocks.len(),
-                elapsed_ms = started.elapsed().as_millis(),
-                "Apple Vision OCR completed"
-            );
-            Ok(blocks)
-        })
+        recognize_rgba_in_process(rgba, size)
     }
+}
+
+fn recognize_rgba_in_process(
+    rgba: &[u8],
+    size: PhysicalSize,
+) -> Result<Vec<OcrBlock>, PlatformError> {
+    if size.width == 0 || size.height == 0 {
+        return Ok(Vec::new());
+    }
+
+    let started = Instant::now();
+    let cg_image = rgba_to_cg_image(rgba, size)?;
+
+    autoreleasepool(|_| {
+        let request = VNRecognizeTextRequest::new();
+        request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+        request.setUsesLanguageCorrection(true);
+        // Explicitly listing primary languages avoids Apple Vision's 15+ second
+        // global auto-language-detection sweep while keeping full Chinese +
+        // English accuracy in ~150-400ms.
+        request.setAutomaticallyDetectsLanguage(false);
+        let zh_hans = NSString::from_str("zh-Hans");
+        let zh_hant = NSString::from_str("zh-Hant");
+        let en_us = NSString::from_str("en-US");
+        let langs = NSArray::from_slice(&[&*zh_hans, &*zh_hant, &*en_us]);
+        request.setRecognitionLanguages(&langs);
+
+        let options: Retained<NSDictionary<VNImageOption, AnyObject>> = NSDictionary::new();
+        // SAFETY: `cg_image` and `options` are valid retained CoreGraphics / Foundation objects.
+        let handler = unsafe {
+            VNImageRequestHandler::initWithCGImage_options(
+                VNImageRequestHandler::alloc(),
+                &cg_image,
+                &options,
+            )
+        };
+
+        let request_ref: &VNRequest = &request;
+        let requests: Retained<NSArray<VNRequest>> = NSArray::from_slice(&[request_ref]);
+
+        handler
+            .performRequests_error(&requests)
+            .map_err(|err| PlatformError::Backend(format!("Vision OCR failed: {err}")))?;
+
+        let Some(observations) = request.results() else {
+            return Ok(Vec::new());
+        };
+
+        let mut blocks = Vec::with_capacity(observations.len());
+        for obs in observations.iter() {
+            let candidates = obs.topCandidates(1);
+            let Some(best) = candidates.firstObject() else {
+                continue;
+            };
+            let text = best.string().to_string();
+            if text.trim().is_empty() {
+                continue;
+            }
+            let confidence = best.confidence();
+            // SAFETY: `boundingBox()` returns the normalized bottom-left CGRect in `[0, 1]`.
+            let bbox = unsafe { obs.boundingBox() };
+            let normalized_bounds = vision_normalized_to_top_left(
+                bbox.origin.x,
+                bbox.origin.y,
+                bbox.size.width,
+                bbox.size.height,
+            );
+            blocks.push(OcrBlock {
+                text,
+                normalized_bounds,
+                confidence,
+            });
+        }
+
+        tracing::debug!(
+            width = size.width,
+            height = size.height,
+            blocks = blocks.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "Apple Vision OCR completed"
+        );
+        Ok(blocks)
+    })
 }
 
 fn rgba_to_cg_image(rgba: &[u8], size: PhysicalSize) -> Result<CFRetained<CGImage>, PlatformError> {

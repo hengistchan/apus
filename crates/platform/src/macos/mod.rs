@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod filter;
 pub mod input_monitor;
 pub mod login_item;
+pub mod memory;
 pub mod ocr;
 pub mod permissions;
 pub mod player;
@@ -27,7 +28,11 @@ pub use clipboard::MacClipboardProvider;
 pub use filter::MacImageFilterBackend;
 pub use input_monitor::MacInputActivityMonitor;
 pub use login_item::MacLaunchAtLoginProvider;
-pub use ocr::MacVisionOcrEngine;
+pub use memory::{reclaim_idle_memory, schedule_memory_relief};
+pub use ocr::{
+    MacVisionOcrEngine, enable_vision_worker_subprocess, run_vision_worker_loop,
+    shutdown_vision_worker,
+};
 pub use permissions::MacPermissionChecker;
 pub use player::MacPreviewAudioPlayer;
 pub use recorder::MacScreenRecorder;

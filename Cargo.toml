@@ -148,9 +148,33 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Keep hot pixel, quantizer, and PNG compression crates at opt-level = 3 while
+# shrinking UI and control-plane code with opt-level = "z" + fat LTO.
+[profile.release.package.captr-core]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
 
 # Keep Captr workspace crates fast to compile in dev mode while optimizing
 # pixel/PNG codecs so `cargo run` feels near-release fast on Retina displays.

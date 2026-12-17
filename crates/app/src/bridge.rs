@@ -560,6 +560,10 @@ impl AppBridge {
             }
             let ocr = Arc::clone(&services.ocr);
             std::thread::spawn(move || {
+                // Delay background Vision prewarm slightly so launch CPU stays
+                // snappy; in subprocess mode the worker exits after 25s idle
+                // while leaving compiled CoreML/Vision caches warm on disk.
+                std::thread::sleep(Duration::from_secs(3));
                 ocr.prewarm();
             });
         }
@@ -789,6 +793,7 @@ impl AppBridge {
     pub fn close_overlay(&self) {
         self.locked_display.set(None);
         self.overlay_session.set(None);
+        captr_platform::schedule_memory_relief();
     }
 
     /// Registers a live Smart Pin [`WindowRef`] for watchdog bounds probing.
@@ -1013,6 +1018,7 @@ impl AppBridge {
             if now_empty && try_os().is_some() {
                 self.sync_tray();
             }
+            captr_platform::schedule_memory_relief();
         }
     }
 
@@ -1044,6 +1050,7 @@ impl AppBridge {
     /// Dismisses the active Scroll Capture session.
     pub fn close_scroll(&self) {
         self.scroll_session.set(None);
+        captr_platform::schedule_memory_relief();
     }
 
     /// Handles the global Record Screen shortcut: stops an active recording
@@ -1096,6 +1103,7 @@ impl AppBridge {
     /// Closes the active recording HUD or preview window.
     pub fn close_recording(&self) {
         self.recording_session.set(None);
+        captr_platform::schedule_memory_relief();
     }
 
     /// Registers or clears the active Preferences [`WindowRef`] so re-opening
@@ -1134,6 +1142,7 @@ impl AppBridge {
     pub fn close_preferences(&self) {
         self.preferences_open.set(false);
         self.preferences_check_updates.set(false);
+        captr_platform::schedule_memory_relief();
     }
 
     /// Copies plain UTF-8 text to the system clipboard via NSH's built-in clipboard API.

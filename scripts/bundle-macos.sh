@@ -24,6 +24,8 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 echo "==> Building ${APP_NAME} v${VERSION} (release)..."
+BUNDLE_LINK_FLAGS="-C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs -C link-arg=-Wl,-no_function_starts -C link-arg=-Wl,-objc_stubs_small"
+export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${BUNDLE_LINK_FLAGS}"
 if [ -n "$TARGET_TRIPLE" ]; then
     cargo build --release -p captr-app --target "$TARGET_TRIPLE" --manifest-path "$ROOT_DIR/Cargo.toml"
     BIN_PATH="$ROOT_DIR/target/${TARGET_TRIPLE}/release/captr-app"
@@ -112,4 +114,9 @@ fi
 
 echo "==> Done! Bundle created at:"
 echo "    ${APP_DIR}"
+echo "    Binary size: $(du -sh "$MACOS_DIR/$APP_NAME" | awk '{print $1}')"
+if [ -f "$RESOURCES_DIR/AppIcon.icns" ]; then
+    echo "    Icon size:   $(du -sh "$RESOURCES_DIR/AppIcon.icns" | awk '{print $1}')"
+fi
+echo "    App total:   $(du -sh "$APP_DIR" | awk '{print $1}')"
 echo "    Run: open \"${APP_DIR}\""

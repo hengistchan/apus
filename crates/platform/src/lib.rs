@@ -10,6 +10,7 @@
 
 pub mod error;
 pub mod export;
+pub mod ocr_worker;
 pub mod services;
 pub mod traits;
 pub mod update;
@@ -19,6 +20,7 @@ pub mod macos;
 
 pub use error::PlatformError;
 pub use export::{encode_rgba_to_png, save_rgba_as_png};
+pub use ocr_worker::VISION_WORKER_FLAG;
 pub use services::{PlatformServices, default_services, system_locale};
 pub use traits::{
     ActiveRecording, CapturedFrame, ClipboardProvider, ImageFilterBackend, InputActivityEvent,
@@ -27,6 +29,46 @@ pub use traits::{
     ScreenCapturer, ScreenRecorder, TextRasterizer, UiElementDetector, WindowDetector,
 };
 pub use update::{StagedUpdate, UpdateProgress};
+
+/// Immediately advises the OS allocator to release idle heap pages back to the
+/// operating system (macOS `malloc_zone_pressure_relief(NULL, 0)`).
+pub fn reclaim_idle_memory() {
+    #[cfg(target_os = "macos")]
+    macos::reclaim_idle_memory();
+}
+
+/// Schedules a debounced [`reclaim_idle_memory`] pass after heavy windows or
+/// capture sessions close so Activity Monitor's `phys_footprint` drops promptly.
+pub fn schedule_memory_relief() {
+    #[cfg(target_os = "macos")]
+    macos::schedule_memory_relief();
+}
+
+/// Enables routing Apple Vision OCR into an isolated `--vision-worker`
+/// subprocess that auto-exits after 25s of inactivity.
+pub fn enable_vision_worker_subprocess() {
+    #[cfg(target_os = "macos")]
+    macos::enable_vision_worker_subprocess();
+}
+
+/// Gracefully shuts down any running `--vision-worker` OCR subprocess.
+pub fn shutdown_vision_worker() {
+    #[cfg(target_os = "macos")]
+    macos::shutdown_vision_worker();
+}
+
+/// Runs the isolated `--vision-worker` OCR subprocess loop until idle timeout
+/// or parent pipe EOF.
+pub fn run_vision_worker() -> std::process::ExitCode {
+    #[cfg(target_os = "macos")]
+    {
+        macos::run_vision_worker_loop()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::ExitCode::FAILURE
+    }
+}
 
 /// Window title applied to the Screen Recording presentation effects overlay
 /// (click highlight ripples + Keystroke HUD) so `ScreenCaptureKit` includes it

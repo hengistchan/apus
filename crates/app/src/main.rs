@@ -14,6 +14,15 @@ use captr_app::diagnostics;
 use captr_app::theme::to_nsh_appearance;
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == captr_platform::VISION_WORKER_FLAG)
+    {
+        return captr_platform::run_vision_worker();
+    }
+
+    captr_platform::enable_vision_worker_subprocess();
+
     let initial_settings = SharedSettings::load_default().get();
     let _diagnostics_guard = diagnostics::init(initial_settings.diagnostics_enabled);
 
@@ -37,7 +46,9 @@ fn main() -> ExitCode {
             ..AppOptions::default()
         };
 
-        run_app(AppSource::Rust(captr_app::captr_root()), options)
+        let exit = run_app(AppSource::Rust(captr_app::captr_root()), options);
+        captr_platform::shutdown_vision_worker();
+        exit
     }
 
     #[cfg(not(target_os = "macos"))]
