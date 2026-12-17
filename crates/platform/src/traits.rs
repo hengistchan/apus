@@ -3,11 +3,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use captr_core::annotation::AnnotationShape;
-use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
-use captr_core::image::{PixelFormat, RgbaImageData, crop_to_rgba, swap_red_blue_in_place};
-use captr_core::recording::RecordingOptions;
-use captr_core::window::WindowSnapshot;
+use apus_core::annotation::AnnotationShape;
+use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
+use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba, swap_red_blue_in_place};
+use apus_core::recording::RecordingOptions;
+use apus_core::window::WindowSnapshot;
 
 use crate::error::PlatformError;
 
@@ -101,7 +101,7 @@ pub trait ScreenCapturer: Send + Sync {
 
     /// Starts a push-based live frame stream (e.g. `SCStream` on macOS 15+)
     /// scoped to `phys_rect` on `display_id`, optionally excluding windows owned
-    /// by `exclude_pid` (such as Captr's own Scroll HUD and guide border).
+    /// by `exclude_pid` (such as Apus's own Scroll HUD and guide border).
     fn start_region_stream(
         &self,
         _display_id: u32,
@@ -125,7 +125,7 @@ pub struct RecordingRequest {
     pub options: RecordingOptions,
     /// Destination file path (`.mp4` or `.gif`).
     pub output_path: PathBuf,
-    /// Optional PID whose windows (e.g. Captr's Recording HUD & border) should
+    /// Optional PID whose windows (e.g. Apus's Recording HUD & border) should
     /// be excluded from the recording.
     pub exclude_pid: Option<i32>,
 }
@@ -284,7 +284,7 @@ pub trait PermissionChecker: Send + Sync {
 
 /// Manages OS "Launch at Login" registration (e.g. macOS `SMAppService`).
 pub trait LaunchAtLoginProvider: Send + Sync {
-    /// Returns `true` if Captr is currently registered to launch at login.
+    /// Returns `true` if Apus is currently registered to launch at login.
     fn is_enabled(&self) -> bool;
 
     /// Enables or disables Launch at Login registration.
@@ -334,11 +334,11 @@ pub trait ImageFilterBackend: Send + Sync {
     ///
     /// Returns `Ok(true)` if the GPU backend rendered the filters, or `Ok(false)`
     /// when there were no blur/mosaic shapes or the caller should fall back to
-    /// `captr_core::annotation::composite_annotations` on CPU.
+    /// `apus_core::annotation::composite_annotations` on CPU.
     fn apply_blur_mosaic(
         &self,
         image: &mut RgbaImageData,
-        format: captr_core::image::PixelFormat,
+        format: apus_core::image::PixelFormat,
         selection_origin: LogicalPoint,
         scale_factor: f64,
         annotations: &[AnnotationShape],

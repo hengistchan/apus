@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a crash, freeze, or unexpected behavior in Captr
+description: Report a crash, freeze, or unexpected behavior in Apus
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -12,9 +12,9 @@ body:
       required: true
 
   - type: input
-    id: captr_version
+    id: apus_version
     attributes:
-      label: Captr Version
+      label: Apus Version
       placeholder: e.g. v0.0.13 (Homebrew / DMG)
     validations:
       required: true
@@ -48,11 +48,11 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Relevant Logs (`~/Library/Logs/Captr/captr.log`)
+      label: Relevant Logs (`~/Library/Logs/Apus/apus.log`)
       description: >
         Paste the last ~50 lines around the incident (especially `pin_created`,
         `pin_drag_started`, `pin_drag_ended`, `pin_stuck_overlay`, or `pin_closed`).
-        Usernames in paths are automatically scrubbed by Captr.
+        Usernames in paths are automatically scrubbed by Apus.
       render: text
     validations:
       required: false

@@ -1,8 +1,8 @@
 {
-  "name": "Captr",
-  "id": "com.captr.app",
+  "name": "Apus",
+  "id": "com.apus.app",
   "rust": "crates/app",
-  "root": "CaptrApp",
+  "root": "ApusApp",
   "macos": {
     "activationPolicy": "accessory",
     "minimumVersion": "15.0"

@@ -1,6 +1,6 @@
-//! Centralized NSH [`WindowAttributes`] presets for Captr's `Accessory` app.
+//! Centralized NSH [`WindowAttributes`] presets for Apus's `Accessory` app.
 //!
-//! Because Captr runs with `ActivationPolicy::Accessory` (menu-bar-only, no
+//! Because Apus runs with `ActivationPolicy::Accessory` (menu-bar-only, no
 //! Dock icon), window activation, focusability, click-through behavior, and
 //! Spaces participation must be chosen deliberately per window role:
 //!

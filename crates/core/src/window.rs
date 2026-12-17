@@ -55,7 +55,7 @@ impl WindowSnapshot {
     }
 
     /// Finds the topmost visible window under `local_point` on `display`,
-    /// excluding windows owned by `exclude_pid` (typically Captr's own PID).
+    /// excluding windows owned by `exclude_pid` (typically Apus's own PID).
     ///
     /// Returns the matched window's bounds clipped to `display` in
     /// display-local logical coordinates.
@@ -120,7 +120,7 @@ mod tests {
         };
 
         let snapshot = WindowSnapshot::new(vec![
-            // Captr's own overlay (should be skipped via exclude_pid)
+            // Apus's own overlay (should be skipped via exclude_pid)
             make_window(99, 9999, LogicalRect::new(0.0, 0.0, 1440.0, 900.0)),
             // Frontmost user window
             make_window(1, 100, LogicalRect::new(200.0, 100.0, 400.0, 300.0)),

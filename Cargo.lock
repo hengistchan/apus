@@ -71,6 +71,59 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
+name = "apus-app"
+version = "0.0.13"
+dependencies = [
+ "apus-core",
+ "apus-platform",
+ "criterion",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-macros",
+ "nsh-platform-macos",
+ "nsh-testing",
+ "resvg",
+ "sentry",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "apus-core"
+version = "0.0.13"
+dependencies = [
+ "criterion",
+ "thiserror",
+]
+
+[[package]]
+name = "apus-platform"
+version = "0.0.13"
+dependencies = [
+ "apus-core",
+ "block2",
+ "dispatch2",
+ "ed25519-dalek",
+ "gif",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation",
+ "objc2-quartz-core",
+ "objc2-screen-capture-kit",
+ "objc2-vision",
+ "png",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -275,59 +328,6 @@ dependencies = [
  "io-extras",
  "io-lifetimes 3.0.2",
  "rustix",
-]
-
-[[package]]
-name = "captr-app"
-version = "0.0.13"
-dependencies = [
- "captr-core",
- "captr-platform",
- "criterion",
- "nsh-base",
- "nsh-core",
- "nsh-engine",
- "nsh-macros",
- "nsh-platform-macos",
- "nsh-testing",
- "resvg",
- "sentry",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "captr-core"
-version = "0.0.13"
-dependencies = [
- "criterion",
- "thiserror",
-]
-
-[[package]]
-name = "captr-platform"
-version = "0.0.13"
-dependencies = [
- "block2",
- "captr-core",
- "dispatch2",
- "ed25519-dalek",
- "gif",
- "objc2",
- "objc2-app-kit",
- "objc2-av-foundation",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-image",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation",
- "objc2-quartz-core",
- "objc2-screen-capture-kit",
- "objc2-vision",
- "png",
- "thiserror",
- "tracing",
 ]
 
 [[package]]

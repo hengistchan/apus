@@ -1,7 +1,7 @@
 //! Preferences window module (General, Toolbar, Permissions, Shortcuts, Updates).
 //!
 //! ## Module Contract
-//! - Entrypoint: [`preferences_host`] mounted once inside [`crate::CaptrApp`].
+//! - Entrypoint: [`preferences_host`] mounted once inside [`crate::ApusApp`].
 //! - Inner view: [`preferences_content`] cleanly separated for `nsh-testing`
 //!   headless tests.
 //! - Subscribes to [`AppBridge::preferences_open`], [`AppBridge::preferences_check_updates`],
@@ -89,7 +89,7 @@ impl PreferencesTab {
     }
 }
 
-/// Reactive host for the Captr Preferences window.
+/// Reactive host for the Apus Preferences window.
 pub fn preferences_host(bridge: AppBridge) -> AnyElement {
     let open_sig = bridge.preferences_open;
     let settings_sig = bridge.settings;
@@ -105,7 +105,7 @@ pub fn preferences_host(bridge: AppBridge) -> AnyElement {
     attrs.min_size = Some(Some(size(px(580.0), px(480.0))));
 
     desktop_window()
-        .id("captr-preferences")
+        .id("apus-preferences")
         .kind(WindowKind::Normal)
         .title(move || {
             let lang = resolve_language(settings_sig.get().language);
@@ -186,7 +186,7 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
     let state_footer = state.clone();
 
     view()
-        .test_id("captr-preferences-root")
+        .test_id("apus-preferences-root")
         .focusable(true)
         .size_full()
         .overflow_hidden()

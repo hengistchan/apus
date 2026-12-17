@@ -3,11 +3,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use captr_core::settings::{
+use apus_core::settings::{
     AppSettings, Hotkey, HotkeyKey, HotkeyModifiers, LanguagePreference, SaveLocation,
     ThemePreference, ToolbarToolId,
 };
-use captr_platform::{
+use apus_platform::{
     PermissionStatus, ReleaseUpdateInfo, UpdateProgress, check_for_update, download_update,
     install_update, open_file_in_default_app, relaunch_app,
 };
@@ -411,7 +411,7 @@ impl PrefsState {
     }
 
     /// Toggles Launch at Login using NSH's `set_launch_at_login` API (falling back
-    /// to `captr_platform`'s provider when running outside a packaged NSH bundle).
+    /// to `apus_platform`'s provider when running outside a packaged NSH bundle).
     pub(crate) fn toggle_launch_at_login(&self, checked: bool) {
         let state = self.clone();
         self.spawn_in_window(async move {
@@ -495,8 +495,7 @@ impl PrefsState {
         let state = self.clone();
         let current_ver = env!("CARGO_PKG_VERSION").to_string();
         self.spawn_in_window(async move {
-            let result =
-                blocking(move || check_for_update("hengistchan/captr", &current_ver)).await;
+            let result = blocking(move || check_for_update("hengistchan/apus", &current_ver)).await;
             let next = match result {
                 Ok(Ok(Some(info))) => UpdateCheckState::Available(info),
                 Ok(Ok(None)) => UpdateCheckState::UpToDate,
@@ -508,7 +507,7 @@ impl PrefsState {
     }
 
     /// Downloads, verifies (Ed25519), and installs `info`, then quits to let
-    /// the detached helper swap the bundle and relaunch Captr.
+    /// the detached helper swap the bundle and relaunch Apus.
     pub(crate) fn start_update_install(&self, info: ReleaseUpdateInfo) {
         if matches!(
             self.update_state.get_untracked(),
@@ -555,7 +554,7 @@ impl PrefsState {
         self.spawn_in_window(async move {
             let result = blocking(move || {
                 download_update(
-                    "hengistchan/captr",
+                    "hengistchan/apus",
                     &tag,
                     &mut |p| {
                         if let Ok(mut guard) = progress_writer.lock() {
@@ -614,7 +613,7 @@ impl PrefsState {
     /// Copies the Homebrew cask upgrade command to the system clipboard.
     pub(crate) fn copy_brew_upgrade(&self) {
         let lang = resolve_language(self.bridge.settings.get_untracked().language);
-        self.bridge.copy_text("brew upgrade --cask captr");
+        self.bridge.copy_text("brew upgrade --cask apus");
         self.status_note
             .set(Some(strings(lang).updates_brew_copied.to_string()));
     }
@@ -686,7 +685,7 @@ impl PrefsState {
         });
     }
 
-    /// Clears stale macOS TCC permission records for Captr.
+    /// Clears stale macOS TCC permission records for Apus.
     pub(crate) fn reset_permission_records(&self) {
         let lang = resolve_language(self.bridge.settings.get_untracked().language);
         let t = strings(lang);
@@ -703,7 +702,7 @@ impl PrefsState {
         self.refresh_permission_statuses();
     }
 
-    /// Relaunches Captr after permission changes.
+    /// Relaunches Apus after permission changes.
     pub(crate) fn restart_app(&self) {
         match relaunch_app() {
             Ok(()) => quit(),

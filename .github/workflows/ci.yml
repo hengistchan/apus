@@ -28,27 +28,27 @@ jobs:
           key: ci-core-linux
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy captr-core and captr-platform (non-macOS)
-        run: cargo clippy -p captr-core -p captr-platform --all-targets -- -D warnings
-      - name: Test captr-core and captr-platform (non-macOS)
-        run: cargo test -p captr-core -p captr-platform
-      - name: Check captr-core benchmark targets
-        run: cargo check -p captr-core --benches
+      - name: Clippy apus-core and apus-platform (non-macOS)
+        run: cargo clippy -p apus-core -p apus-platform --all-targets -- -D warnings
+      - name: Test apus-core and apus-platform (non-macOS)
+        run: cargo test -p apus-core -p apus-platform
+      - name: Check apus-core benchmark targets
+        run: cargo check -p apus-core --benches
       - name: Check shell script syntax
         run: bash -n scripts/*.sh
-      - name: Verify captr-core has zero UI framework or OS dependencies
+      - name: Verify apus-core has zero UI framework or OS dependencies
         run: |
-          TREE=$(cargo tree -p captr-core)
+          TREE=$(cargo tree -p apus-core)
           echo "$TREE"
           if echo "$TREE" | grep -E "nsh-|gpui|objc2|core-graphics|raw-window-handle"; then
-            echo "ERROR: captr-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
+            echo "ERROR: apus-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
             exit 1
           fi
-      - name: Verify captr-platform has zero UI framework dependencies
+      - name: Verify apus-platform has zero UI framework dependencies
         run: |
-          TREE=$(cargo tree -p captr-platform)
+          TREE=$(cargo tree -p apus-platform)
           if echo "$TREE" | grep -E "nsh-|gpui"; then
-            echo "ERROR: captr-platform must not depend on NSH or GPUI UI framework crates."
+            echo "ERROR: apus-platform must not depend on NSH or GPUI UI framework crates."
             exit 1
           fi
 
@@ -72,19 +72,19 @@ jobs:
         run: cargo check --workspace --benches
       - name: Check shell script syntax
         run: bash -n scripts/*.sh
-      - name: Verify captr-core has zero UI framework or OS dependencies
+      - name: Verify apus-core has zero UI framework or OS dependencies
         run: |
-          TREE=$(cargo tree -p captr-core)
+          TREE=$(cargo tree -p apus-core)
           echo "$TREE"
           if echo "$TREE" | grep -E "nsh-|gpui|objc2|core-graphics|raw-window-handle"; then
-            echo "ERROR: captr-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
+            echo "ERROR: apus-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
             exit 1
           fi
-      - name: Verify captr-platform has zero UI framework dependencies
+      - name: Verify apus-platform has zero UI framework dependencies
         run: |
-          TREE=$(cargo tree -p captr-platform)
+          TREE=$(cargo tree -p apus-platform)
           if echo "$TREE" | grep -E "nsh-|gpui"; then
-            echo "ERROR: captr-platform must not depend on NSH or GPUI UI framework crates."
+            echo "ERROR: apus-platform must not depend on NSH or GPUI UI framework crates."
             exit 1
           fi
 

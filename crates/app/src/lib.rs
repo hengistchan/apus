@@ -1,14 +1,14 @@
-//! Captr desktop application library powered by NSH v0.10.0 (Pure Rust mode).
+//! Apus desktop application library powered by NSH v0.10.0 (Pure Rust mode).
 //!
 //! ## Architecture
 //! - [`bridge::AppBridge`]: centralized command, state, and reactive signal
-//!   controller wrapping `captr-core` + `captr-platform` (structured cleanly for
+//!   controller wrapping `apus-core` + `apus-platform` (structured cleanly for
 //!   future `#[native_module]` TSX bindings).
 //! - [`theme`]: semantic monochrome surface tokens, concentric radii, and NSH
 //!   appearance helpers.
 //! - [`i18n`]: English & Simplified Chinese string catalog.
 //! - [`diagnostics`]: privacy-respecting Sentry + rolling local log writer.
-//! - Feature window hosts mounted under [`CaptrApp`]:
+//! - Feature window hosts mounted under [`ApusApp`]:
 //!   - [`overlay::overlay_host`] (`WindowKind::Overlay` per display)
 //!   - [`pin::pin_host`] (`WindowKind::Panel` floating Smart Pins)
 //!   - [`scroll::scroll_host`] (Scroll Capture guide + HUD)
@@ -37,14 +37,14 @@ use nsh_engine::Root;
 
 use crate::bridge::AppBridge;
 
-/// Root NSH component for the standalone Captr desktop application.
+/// Root NSH component for the standalone Apus desktop application.
 ///
 /// Runs as a macOS menu-bar Accessory app with explicit quit lifecycle and
 /// mounts all reactive window hosts (overlay, pins, scroll, recording,
 /// preferences) in a single shared reactive graph.
-pub struct CaptrApp;
+pub struct ApusApp;
 
-impl Component for CaptrApp {
+impl Component for ApusApp {
     type Props = ();
     type Event = NoEvent;
 
@@ -64,9 +64,9 @@ impl Component for CaptrApp {
     }
 }
 
-/// Builds the NSH [`Root`] for [`CaptrApp`] with Captr's app id and capabilities.
+/// Builds the NSH [`Root`] for [`ApusApp`] with Apus's app id and capabilities.
 #[must_use]
-pub fn captr_root() -> Root {
+pub fn apus_root() -> Root {
     let mut capabilities = Capabilities::all();
     if let Some(windows) = capabilities.windows.as_mut() {
         windows.overlay = true;
@@ -77,8 +77,8 @@ pub fn captr_root() -> Root {
             WindowLevel::ScreenSaver,
         ];
     }
-    Root::new::<CaptrApp>(|| ())
-        .app_id("com.captr.app")
+    Root::new::<ApusApp>(|| ())
+        .app_id("com.apus.app")
         .capabilities(capabilities)
 }
 
@@ -87,14 +87,14 @@ mod tests {
     use nsh_core::access::Access;
     use nsh_core::desktop::{WindowKind, WindowLevel};
 
-    use super::captr_root;
+    use super::apus_root;
 
     #[test]
-    fn captr_root_grants_overlay_and_desktop_capabilities() {
-        let root = captr_root();
+    fn apus_root_grants_overlay_and_desktop_capabilities() {
+        let root = apus_root();
         let caps = root
             .capabilities_ref()
-            .expect("captr_root must explicitly declare capabilities")
+            .expect("apus_root must explicitly declare capabilities")
             .clone();
         let access = Access {
             declared: caps,

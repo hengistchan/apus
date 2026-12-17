@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use captr_core::settings::{
+use apus_core::settings::{
     LanguagePreference, ResolvedLanguage, SaveLocation, ThemePreference, ToolbarToolId,
 };
 
@@ -13,7 +13,7 @@ static SYSTEM_LOCALE: OnceLock<Option<String>> = OnceLock::new();
 /// language (`NSLocale::preferredLanguages` on macOS, falling back to `LC_ALL` / `LANG`).
 #[must_use]
 pub fn resolve_language(pref: LanguagePreference) -> ResolvedLanguage {
-    let locale = SYSTEM_LOCALE.get_or_init(captr_platform::system_locale);
+    let locale = SYSTEM_LOCALE.get_or_init(apus_platform::system_locale);
     pref.resolve_with_locale(locale.as_deref())
 }
 
@@ -202,7 +202,7 @@ pub struct Strings {
 }
 
 const EN: Strings = Strings {
-    prefs_window_title: "Captr Preferences",
+    prefs_window_title: "Apus Preferences",
     prefs_subtitle: "Fast desktop screenshot & OCR",
     nav_general: "General",
     nav_toolbar: "Toolbar",
@@ -235,7 +235,7 @@ const EN: Strings = Strings {
     save_pictures: "Pictures",
     save_downloads: "Downloads",
     screen_recording: "Screen Recording",
-    screen_recording_desc: "Required for ScreenCaptureKit & window snap (relaunch Captr after granting)",
+    screen_recording_desc: "Required for ScreenCaptureKit & window snap (relaunch Apus after granting)",
     ui_element_snap: "UI-Element Smart Snap",
     ui_element_snap_desc: "Optional AXUIElement control snap (degrades cleanly)",
     badge_granted: "Granted",
@@ -337,26 +337,26 @@ const EN: Strings = Strings {
     rec_trim_reset: "Reset trim",
 
     launch_at_login: "Launch at login",
-    launch_at_login_desc: "Start Captr automatically in the menu bar when you log in",
+    launch_at_login_desc: "Start Apus automatically in the menu bar when you log in",
     updates_label: "Updates",
     btn_check_updates: "Check for updates",
     updates_checking: "Checking…",
     updates_up_to_date: "You're up to date",
     btn_copy_brew: "Copy brew upgrade",
     btn_open_release: "Release page",
-    updates_brew_copied: "Copied `brew upgrade --cask captr`",
+    updates_brew_copied: "Copied `brew upgrade --cask apus`",
     btn_update_now: "Download & install",
     btn_cancel_update: "Cancel",
     updates_downloading: "Downloading",
     updates_verifying: "Verifying…",
     updates_installing: "Installing and restarting…",
     updates_failed_hint: "Update failed. You can install manually from the release page.",
-    perm_stale_hint: "Enabled in System Settings but still not detected? The entry may belong to an older build. Reset it, grant again, then restart Captr.",
+    perm_stale_hint: "Enabled in System Settings but still not detected? The entry may belong to an older build. Reset it, grant again, then restart Apus.",
     btn_reset_permissions: "Reset permissions",
-    btn_restart_app: "Restart Captr",
-    perm_reset_done: "Permissions reset. Grant again, then restart Captr.",
+    btn_restart_app: "Restart Apus",
+    perm_reset_done: "Permissions reset. Grant again, then restart Apus.",
     perm_reset_failed: "Could not reset permissions",
-    restart_unavailable: "Restart is only available from the installed app. Please relaunch Captr manually.",
+    restart_unavailable: "Restart is only available from the installed app. Please relaunch Apus manually.",
     diagnostics_label: "Diagnostics",
     diagnostics_desc: "Send anonymous crash & error reports (never screenshots, OCR text, or paths)",
     btn_export_logs: "Export logs",
@@ -379,7 +379,7 @@ const EN: Strings = Strings {
 };
 
 const ZH_CN: Strings = Strings {
-    prefs_window_title: "Captr 偏好设置",
+    prefs_window_title: "Apus 偏好设置",
     prefs_subtitle: "极速原生截图、OCR 与悬浮贴图",
     nav_general: "通用",
     nav_toolbar: "工具栏",
@@ -412,7 +412,7 @@ const ZH_CN: Strings = Strings {
     save_pictures: "图片",
     save_downloads: "下载",
     screen_recording: "屏幕录制权限",
-    screen_recording_desc: "ScreenCaptureKit 截屏与窗口吸附所需（授权后需重启 Captr 生效）",
+    screen_recording_desc: "ScreenCaptureKit 截屏与窗口吸附所需（授权后需重启 Apus 生效）",
     ui_element_snap: "控件级智能吸附",
     ui_element_snap_desc: "可选 AXUIElement 控件吸附（未授权自动降级）",
     badge_granted: "已授权",
@@ -514,26 +514,26 @@ const ZH_CN: Strings = Strings {
     rec_trim_reset: "重置裁剪",
 
     launch_at_login: "登录时启动",
-    launch_at_login_desc: "开机登录后自动在菜单栏启动 Captr",
+    launch_at_login_desc: "开机登录后自动在菜单栏启动 Apus",
     updates_label: "软件更新",
     btn_check_updates: "检查更新",
     updates_checking: "正在检查…",
     updates_up_to_date: "已是最新版本",
     btn_copy_brew: "复制 brew 升级命令",
     btn_open_release: "打开发布页",
-    updates_brew_copied: "已复制 `brew upgrade --cask captr`",
+    updates_brew_copied: "已复制 `brew upgrade --cask apus`",
     btn_update_now: "下载并安装",
     btn_cancel_update: "取消",
     updates_downloading: "正在下载",
     updates_verifying: "正在校验…",
     updates_installing: "正在安装并重启…",
     updates_failed_hint: "更新失败，可前往发布页手动安装。",
-    perm_stale_hint: "系统设置里已开启却仍提示未授权？可能是旧版本留下的授权记录。请重置后重新授权，再重启 Captr。",
+    perm_stale_hint: "系统设置里已开启却仍提示未授权？可能是旧版本留下的授权记录。请重置后重新授权，再重启 Apus。",
     btn_reset_permissions: "重置授权",
-    btn_restart_app: "重启 Captr",
-    perm_reset_done: "已重置授权。请重新授权，然后重启 Captr。",
+    btn_restart_app: "重启 Apus",
+    perm_reset_done: "已重置授权。请重新授权，然后重启 Apus。",
     perm_reset_failed: "重置授权失败",
-    restart_unavailable: "仅已安装的应用支持自动重启，请手动重新打开 Captr。",
+    restart_unavailable: "仅已安装的应用支持自动重启，请手动重新打开 Apus。",
     diagnostics_label: "诊断与日志",
     diagnostics_desc: "发送匿名崩溃与错误日志（绝不上报截图、OCR 文字或个人路径）",
     btn_export_logs: "导出诊断日志",

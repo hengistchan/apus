@@ -1,16 +1,16 @@
 //! Asynchronous Mosaic / Gaussian Blur live preview and GPU/CPU hybrid compositing.
 //!
 //! Renders real macOS Core Image `CIGaussianBlur` / `CIPixellate` (with CPU
-//! fallback from `captr-core`) into an `ImageSrc::rgba` texture positioned at
+//! fallback from `apus-core`) into an `ImageSrc::rgba` texture positioned at
 //! the tight visible bounding rectangle so live previews match exported PNGs
 //! pixel-for-pixel.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use captr_core::annotation::{AnnotationShape, composite_annotations};
-use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
-use captr_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
+use apus_core::annotation::{AnnotationShape, composite_annotations};
+use apus_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
+use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{Signal, blocking};
 
@@ -57,7 +57,7 @@ pub const fn is_mosaic_or_blur(shape: &AnnotationShape) -> bool {
 }
 
 /// Composites annotations using Core Image GPU acceleration (`CIGaussianBlur` /
-/// `CIPixellate`) for contiguous blur/mosaic runs and `captr-core` CPU for
+/// `CIPixellate`) for contiguous blur/mosaic runs and `apus-core` CPU for
 /// vector/spotlight shapes, preserving exact Z-order and falling back to CPU
 /// automatically on non-GPU platforms.
 pub fn composite_annotations_hybrid(
@@ -84,7 +84,7 @@ pub fn composite_annotations_hybrid(
         }
         let slice = &annotations[start..idx];
         if run_is_filter {
-            if !captr_platform::composite_blur_mosaic_gpu(
+            if !apus_platform::composite_blur_mosaic_gpu(
                 image,
                 format,
                 selection_origin,
@@ -467,7 +467,7 @@ impl OverlayController {
             {
                 let elapsed_ms = started.elapsed().as_millis();
                 if elapsed_ms >= 16 {
-                    tracing::debug!(target: "captr::blur", elapsed_ms, "slow blur preview frame");
+                    tracing::debug!(target: "apus::blur", elapsed_ms, "slow blur preview frame");
                 }
                 preview_sig.set(Some(tex));
             }

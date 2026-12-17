@@ -9,17 +9,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use block2::RcBlock;
-use captr_core::coords::PhysicalSize;
-use captr_core::gif_quant::{
+use apus_core::coords::PhysicalSize;
+use apus_core::gif_quant::{
     GIF_PALETTE_DRIFT_OKLAB_THRESHOLD, GIF_TRANSPARENT_INDEX, GifHistogramAccumulator,
     GifPaletteQuantizer,
 };
-use captr_core::image::resize_bgra_strided_to_rgba;
-use captr_core::recording::{
+use apus_core::image::resize_bgra_strided_to_rgba;
+use apus_core::recording::{
     DEFAULT_GIF_MAX_WIDTH, RecordingFormat, VideoCodec, compute_gif_delta_patch,
     compute_gif_output_size, even_physical_dimensions,
 };
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -118,12 +118,12 @@ define_class!(
     unsafe impl SCRecordingOutputDelegate for RecordingOutputDelegate {
         #[unsafe(method(recordingOutputDidStartRecording:))]
         fn recording_output_did_start(&self, _output: &SCRecordingOutput) {
-            tracing::info!(target: "captr::record", "SCRecordingOutput started recording");
+            tracing::info!(target: "apus::record", "SCRecordingOutput started recording");
         }
 
         #[unsafe(method(recordingOutputDidFinishRecording:))]
         fn recording_output_did_finish(&self, _output: &SCRecordingOutput) {
-            tracing::info!(target: "captr::record", "SCRecordingOutput finished flushing MP4");
+            tracing::info!(target: "apus::record", "SCRecordingOutput finished flushing MP4");
             if let Ok(mut guard) = self.ivars().finished_tx.lock()
                 && let Some(tx) = guard.take()
             {
@@ -134,7 +134,7 @@ define_class!(
         #[unsafe(method(recordingOutput:didFailWithError:))]
         fn recording_output_did_fail(&self, _output: &SCRecordingOutput, error: &NSError) {
             let msg = error.localizedDescription().to_string();
-            tracing::error!(target: "captr::record", error = %msg, "SCRecordingOutput failed");
+            tracing::error!(target: "apus::record", error = %msg, "SCRecordingOutput failed");
             if let Ok(mut guard) = self.ivars().finished_tx.lock()
                 && let Some(tx) = guard.take()
             {
@@ -1142,8 +1142,8 @@ pub(crate) mod tests {
     fn export_mp4_to_gif_rejects_invalid_range_and_respects_cancel() {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let src = dir.join(format!("captr-test-nonexistent-{pid}.mp4"));
-        let dst = dir.join(format!("captr-test-cancel-{pid}.gif"));
+        let src = dir.join(format!("apus-test-nonexistent-{pid}.mp4"));
+        let dst = dir.join(format!("apus-test-cancel-{pid}.gif"));
 
         // 1. Invalid trim range (end <= start) fails immediately.
         let cancel_false = AtomicBool::new(false);
@@ -1346,8 +1346,8 @@ pub(crate) mod tests {
     fn perf_export_mp4_to_gif() {
         let pid = std::process::id();
         let dir = std::env::temp_dir();
-        let src_mp4 = dir.join(format!("captr-perf-src-{pid}.mp4"));
-        let dst_gif = dir.join(format!("captr-perf-dst-{pid}.gif"));
+        let src_mp4 = dir.join(format!("apus-perf-src-{pid}.mp4"));
+        let dst_gif = dir.join(format!("apus-perf-dst-{pid}.gif"));
 
         // 30 frames @ 15fps = 2.0s synthetic 1280x720 MP4.
         write_synthetic_mp4(&src_mp4, 1280, 720, 30, 15);

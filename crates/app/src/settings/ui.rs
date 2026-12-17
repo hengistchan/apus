@@ -1,6 +1,6 @@
 //! Reusable `nsh-base` controls and semantic palette tokens for Preferences.
 
-use captr_core::settings::ThemePreference;
+use apus_core::settings::ThemePreference;
 use nsh_base::{button, link, switch};
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Hsla, IntoElement, ParentElement, SharedString,
@@ -513,7 +513,7 @@ pub(crate) fn external_link(
         .href(Some(SharedString::from(href)))
         .open_with(nsh_base::LinkOpenWith::App)
         .on_open(move |_: &SharedString| {
-            let _ = captr_platform::open_url_in_browser(&href_for_open);
+            let _ = apus_platform::open_url_in_browser(&href_for_open);
         })
         .child(
             text(label)

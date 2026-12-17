@@ -2,7 +2,7 @@
 //! helpers.
 //!
 //! All icons are rasterized from Lucide 24×24 SVG definitions at build time
-//! (`build.rs`) into compact 1-channel alpha masks so `captr-app` does not link
+//! (`build.rs`) into compact 1-channel alpha masks so `apus-app` does not link
 //! `resvg` / `tiny-skia` / `roxmltree` into the shipping binary.
 
 use nsh_core::element::ImageSrc;
@@ -250,5 +250,12 @@ pub const ICON_VOLUME_ON: IconMask = IconMask::icon_48(generated_masks::VOLUME_O
 pub const ICON_VOLUME_OFF: IconMask = IconMask::icon_48(generated_masks::VOLUME_OFF);
 /// Solid circular record dot mask.
 pub const ICON_RECORD_DOT: IconMask = IconMask::icon_48(generated_masks::RECORD_DOT);
-/// 18×18pt macOS menu bar tray viewfinder icon (`@2x` = 36×36px).
+/// 18×18pt macOS menu bar tray swift (`Apus`) pre-rasterized mask (`@2x` = 36×36px).
 pub const ICON_TRAY_VIEWFINDER: IconMask = IconMask::icon_36(generated_masks::TRAY_VIEWFINDER);
+/// True vector SVG markup for the macOS menu bar tray swift (`Apus`) icon.
+///
+/// Loaded through `ImageSrc::svg_markup` with NSH's `svg` feature enabled so
+/// `nsh-platform-macos` marks it as `Natural::Vector` (`NSImage.setTemplate(true)`),
+/// automatically scaling cleanly at `@1x`/`@2x` and adapting to macOS Light/Dark
+/// mode and desktop wallpaper vibrancy.
+pub const TRAY_APUS_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18"><path fill="#000000" d="M16.4 6.6C14.8 5.5 13 5.3 11.4 5.8C9.2 3.2 6.4 1.9 3.8 1.8C6.2 3.8 7.4 6 7.4 8.1C5 8.8 3 9.6 1.6 10.4L4.8 11.3L2.5 13.8C4.6 12.7 6.4 11.8 7.9 11.3C9.2 13.2 9.8 14.8 10.2 16.2C12 13.8 12.8 11 12.6 8.6C14 8.2 15.3 7.5 16.4 6.6Z"/></svg>"##;

@@ -1,19 +1,19 @@
 //! Inline frosted-glass capture toolbar, detached secondary options strip,
 //! OCR action bar, and Screen Recording setup bar.
 //!
-//! Positioned via `captr_core::annotation::compute_toolbar_layout_with_insets`
+//! Positioned via `apus_core::annotation::compute_toolbar_layout_with_insets`
 //! with display safe-area insets and dynamic capsule width estimation so the
 //! secondary options strip always expands away from the selection and never
 //! causes the primary bar to jump.
 
-use captr_core::annotation::{
+use apus_core::annotation::{
     AnnotationShape, AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
     compute_toolbar_layout_with_insets,
 };
-use captr_core::capture::CapturePhase;
-use captr_core::coords::LogicalSize;
-use captr_core::recording::{RecordingFormat, VideoCodec};
-use captr_core::settings::ResolvedLanguage;
+use apus_core::capture::CapturePhase;
+use apus_core::coords::LogicalSize;
+use apus_core::recording::{RecordingFormat, VideoCodec};
+use apus_core::settings::ResolvedLanguage;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{
     AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
@@ -524,7 +524,7 @@ fn estimate_ocr_subbar_width(count_label: &str, all_label: &str, copy_text_label
 
 #[must_use]
 fn estimate_recording_bar_width(
-    opts: captr_core::recording::RecordingOptions,
+    opts: apus_core::recording::RecordingOptions,
     s: &crate::i18n::Strings,
 ) -> f64 {
     let icon = f64::from(metrics::CAPSULE_BTN_SIZE);
@@ -1193,10 +1193,10 @@ fn append_size_presets(
 
 fn render_recording_setup_bar(
     ctrl: &OverlayController,
-    sel_rect: captr_core::coords::LogicalRect,
+    sel_rect: apus_core::coords::LogicalRect,
     display_size: LogicalSize,
-    safe_area: captr_core::coords::SafeAreaInsets,
-    opts: captr_core::recording::RecordingOptions,
+    safe_area: apus_core::coords::SafeAreaInsets,
+    opts: apus_core::recording::RecordingOptions,
     theme: SurfaceTheme,
     s: &crate::i18n::Strings,
 ) -> AnyElement {

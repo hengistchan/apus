@@ -1,6 +1,6 @@
 //! Dependency-injected platform service bundle.
 //!
-//! `captr-app` interacts with the host OS exclusively through [`PlatformServices`]
+//! `apus-app` interacts with the host OS exclusively through [`PlatformServices`]
 //! and top-level capability helpers, keeping UI code free of concrete OS backend
 //! types.
 

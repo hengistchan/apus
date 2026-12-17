@@ -42,7 +42,7 @@ pub fn schedule_memory_relief() {
     }
 
     let spawned = std::thread::Builder::new()
-        .name("captr-mem-relief".to_string())
+        .name("apus-mem-relief".to_string())
         .spawn(|| {
             loop {
                 let target_gen = RELIEF_GENERATION.load(Ordering::SeqCst);

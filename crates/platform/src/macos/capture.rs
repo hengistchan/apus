@@ -14,9 +14,9 @@ use std::ffi::c_void;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use apus_core::coords::{DisplayInfo, LogicalRect, PhysicalRect, PhysicalSize};
+use apus_core::image::{RgbaImageData, swap_red_blue_in_place};
 use block2::RcBlock;
-use captr_core::coords::{DisplayInfo, LogicalRect, PhysicalRect, PhysicalSize};
-use captr_core::image::{RgbaImageData, swap_red_blue_in_place};
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -951,7 +951,7 @@ mod tests {
         assert!(!cold_frames.is_empty());
         assert_eq!(cold_frames.len(), warm_frames.len());
         for frame in &warm_frames {
-            assert_eq!(frame.format, captr_core::image::PixelFormat::Rgba8);
+            assert_eq!(frame.format, apus_core::image::PixelFormat::Rgba8);
             assert_eq!(
                 frame.pixels.len(),
                 (frame.size.width as usize) * (frame.size.height as usize) * 4

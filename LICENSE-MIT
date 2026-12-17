@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 Captr Contributors
+Copyright (c) 2026 Apus Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -24,7 +24,7 @@ SOFTWARE.
 
 Algorithmic Acknowledgments & Open-Source References
 
-Captr's pure-Rust vertical scroll-capture stitcher (`crates/core/src/scroll/`)
+Apus's pure-Rust vertical scroll-capture stitcher (`crates/core/src/scroll/`)
 is a clean-room implementation written from scratch using standard computer
 vision techniques (differential static-region masking, 1D coarse-to-fine row
 projection, and Zero-Mean Normalized Cross-Correlation / ZNCC verification).

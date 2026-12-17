@@ -1,14 +1,14 @@
 import { TRANSLATIONS, detectInitialLang, getNested, formatTemplate } from './i18n.js';
 
-const REPO = 'hengistchan/captr';
+const REPO = 'hengistchan/apus';
 const RELEASES_PAGE_URL = `https://github.com/${REPO}/releases/latest`;
 const ALL_RELEASES_URL = `https://github.com/${REPO}/releases`;
 const RELEASE_API_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
 const REPO_API_URL = `https://api.github.com/repos/${REPO}`;
 const UNGH_REPO_URL = `https://ungh.cc/repos/${REPO}`;
 
-const RELEASE_CACHE_KEY = 'captr-release-cache-v1';
-const REPO_CACHE_KEY = 'captr-repo-cache-v1';
+const RELEASE_CACHE_KEY = 'apus-release-cache-v1';
+const REPO_CACHE_KEY = 'apus-repo-cache-v1';
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 const state = {
@@ -64,7 +64,7 @@ function formatDate(iso) {
 /* ---------------- Theme ---------------- */
 function detectInitialTheme() {
   try {
-    const saved = localStorage.getItem('captr-theme');
+    const saved = localStorage.getItem('apus-theme');
     if (saved === 'dark' || saved === 'light') return saved;
   } catch (_) {
     // Ignore storage errors.
@@ -83,7 +83,7 @@ function applyTheme(theme, persist = false) {
   }
   if (persist) {
     try {
-      localStorage.setItem('captr-theme', theme);
+      localStorage.setItem('apus-theme', theme);
     } catch (_) {
       // Ignore storage errors.
     }
@@ -543,7 +543,7 @@ function applyLanguage(lang, persist = false) {
 
   if (persist) {
     try {
-      localStorage.setItem('captr-lang', state.lang);
+      localStorage.setItem('apus-lang', state.lang);
     } catch (_) {
       // Ignore storage errors.
     }
@@ -707,7 +707,7 @@ async function init() {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const onMqChange = (e) => {
       try {
-        if (!localStorage.getItem('captr-theme')) {
+        if (!localStorage.getItem('apus-theme')) {
           applyTheme(e.matches ? 'dark' : 'light', false);
         }
       } catch (_) {

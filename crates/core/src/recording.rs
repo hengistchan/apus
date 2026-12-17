@@ -164,7 +164,7 @@ pub fn format_recording_duration(total_secs: u64) -> String {
 /// Generates a timestamped default output filename for a screen recording.
 #[must_use]
 pub fn default_recording_filename(format: RecordingFormat, unix_secs: u64) -> String {
-    format!("Captr-Recording-{unix_secs}.{}", format.extension())
+    format!("Apus-Recording-{unix_secs}.{}", format.extension())
 }
 
 /// Default maximum output width (in pixels) for exported animated GIFs.
@@ -433,11 +433,11 @@ mod tests {
         assert_eq!(format_recording_duration(3661), "1:01:01");
         assert_eq!(
             default_recording_filename(RecordingFormat::Mp4, 12345),
-            "Captr-Recording-12345.mp4"
+            "Apus-Recording-12345.mp4"
         );
         assert_eq!(
             default_recording_filename(RecordingFormat::Gif, 12345),
-            "Captr-Recording-12345.gif"
+            "Apus-Recording-12345.gif"
         );
     }
 

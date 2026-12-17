@@ -28,7 +28,7 @@ pub struct UpdateProgress {
 pub struct StagedUpdate {
     /// Release tag the package was published under (e.g. `v0.0.13`).
     pub tag: String,
-    /// Extracted `Captr.app` bundle awaiting installation.
+    /// Extracted `Apus.app` bundle awaiting installation.
     pub app_path: PathBuf,
 }
 
@@ -43,10 +43,10 @@ pub fn verify_update_signature(
     message: &[u8],
     signature_hex: &str,
 ) -> Result<(), PlatformError> {
-    let key_bytes: [u8; 32] = captr_core::update::decode_hex(public_key_hex)
+    let key_bytes: [u8; 32] = apus_core::update::decode_hex(public_key_hex)
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| PlatformError::Backend("invalid update public key".into()))?;
-    let sig_bytes: [u8; 64] = captr_core::update::decode_hex(signature_hex)
+    let sig_bytes: [u8; 64] = apus_core::update::decode_hex(signature_hex)
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| PlatformError::Backend("malformed update signature".into()))?;
     let key = VerifyingKey::from_bytes(&key_bytes)
@@ -69,7 +69,7 @@ mod tests {
     fn accepts_valid_signature_and_rejects_tampering() {
         let signing = SigningKey::from_bytes(&[7_u8; 32]);
         let pk = hex(signing.verifying_key().as_bytes());
-        let msg = b"captr update package";
+        let msg = b"apus update package";
         let sig = hex(&signing.sign(msg).to_bytes());
 
         assert!(verify_update_signature(&pk, msg, &sig).is_ok());
@@ -84,7 +84,7 @@ mod tests {
 
     #[test]
     fn embedded_public_key_is_well_formed() {
-        let bytes = captr_core::update::decode_hex(UPDATE_PUBLIC_KEY_HEX);
+        let bytes = apus_core::update::decode_hex(UPDATE_PUBLIC_KEY_HEX);
         assert_eq!(bytes.map(|b| b.len()), Some(32));
     }
 }

@@ -6,9 +6,9 @@
 
 use std::ffi::c_void;
 
-use captr_core::annotation::AnnotationShape;
-use captr_core::coords::LogicalPoint;
-use captr_core::image::RgbaImageData;
+use apus_core::annotation::AnnotationShape;
+use apus_core::coords::LogicalPoint;
+use apus_core::image::RgbaImageData;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium, NSForegroundColorAttributeName,
@@ -146,8 +146,8 @@ impl TextRasterizer for MacTextRasterizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use captr_core::coords::PhysicalSize;
-    use captr_core::image::RgbaColor;
+    use apus_core::coords::PhysicalSize;
+    use apus_core::image::RgbaColor;
 
     #[test]
     fn rasterizes_unicode_text_onto_rgba_buffer() {
@@ -195,7 +195,7 @@ mod tests {
         // so parallel `cargo test` sibling allocations never inflate process RSS.
         let exe = std::env::current_exe().expect("current_exe should resolve");
         let output = std::process::Command::new(exe)
-            .env("CAPTR_TEXT_RSS_PROBE_CHILD", "1")
+            .env("APUS_TEXT_RSS_PROBE_CHILD", "1")
             .args([
                 "--exact",
                 "macos::text::tests::background_thread_autoreleasepool_rss_probe_child",
@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn background_thread_autoreleasepool_rss_probe_child() {
-        if std::env::var_os("CAPTR_TEXT_RSS_PROBE_CHILD").is_none() {
+        if std::env::var_os("APUS_TEXT_RSS_PROBE_CHILD").is_none() {
             return;
         }
 
@@ -230,7 +230,7 @@ mod tests {
             let shapes = vec![
                 AnnotationShape::Text {
                     position: LogicalPoint::new(24.0, 32.0),
-                    text: "Captr Autoreleasepool Perf Stress 测试 🚀".to_string(),
+                    text: "Apus Autoreleasepool Perf Stress 测试 🚀".to_string(),
                     color: RgbaColor::new(239, 68, 68, 255),
                     font_size: 28.0,
                 },

@@ -1,7 +1,7 @@
 //! Scroll Capture guide border and floating HUD module.
 //!
 //! ## Module Contract
-//! - Entrypoint: [`scroll_host`] mounted once inside [`crate::CaptrApp`].
+//! - Entrypoint: [`scroll_host`] mounted once inside [`crate::ApusApp`].
 //! - Subscribes to [`AppBridge::scroll_session`].
 //! - When active, renders two borderless NSH windows:
 //!   1. Click-through region guide border (`WindowKind::Overlay`,
@@ -10,20 +10,20 @@
 //!      `Workspaces::All`, `.window_drag(true)`) with live stitched preview
 //!      (`ImageSrc::rgba`), metrics/state indicator, capture controls
 //!      (Pause/Resume, Done, Cancel), and post-capture review actions
-//!      (Copy, Save PNG, Pin, Close) wired to `captr_core::scroll` and [`AppBridge`].
+//!      (Copy, Save PNG, Pin, Close) wired to `apus_core::scroll` and [`AppBridge`].
 
 pub mod pipeline;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use captr_core::coords::{
+use apus_core::coords::{
     LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, display_local_to_physical,
 };
-use captr_core::image::RgbaImageData;
-use captr_core::pin::{PinState, fit_scroll_pin_size};
-use captr_core::settings::ResolvedLanguage;
-use captr_platform::save_rgba_as_png;
+use apus_core::image::RgbaImageData;
+use apus_core::pin::{PinState, fit_scroll_pin_size};
+use apus_core::settings::ResolvedLanguage;
+use apus_platform::save_rgba_as_png;
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, window as desktop_window};
@@ -397,7 +397,7 @@ fn build_guide_window(session_id: u64, bounds: LogicalRect, state: ScrollHudStat
     let pulse_sig = state.guide_pulse;
 
     desktop_window()
-        .id(format!("captr-scroll-guide-{session_id}"))
+        .id(format!("apus-scroll-guide-{session_id}"))
         .kind(WindowKind::Overlay)
         .default_position(WindowPosition::At(point(
             px(bounds.x as f32),
@@ -446,7 +446,7 @@ fn build_hud_window(
     let state_content = state;
 
     desktop_window()
-        .id(format!("captr-scroll-hud-{session_id}"))
+        .id(format!("apus-scroll-hud-{session_id}"))
         .kind(WindowKind::Panel)
         .default_position(WindowPosition::At(point(
             px(bounds.x as f32),
@@ -850,7 +850,7 @@ fn build_review_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement
 
 fn hud_icon_btn(
     icon: IconMask,
-    theme_pref_sig: Signal<captr_core::settings::ThemePreference>,
+    theme_pref_sig: Signal<apus_core::settings::ThemePreference>,
     tip: impl Fn() -> &'static str + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
@@ -884,7 +884,7 @@ fn hud_icon_btn(
 }
 
 fn hud_primary_btn(
-    theme_pref_sig: Signal<captr_core::settings::ThemePreference>,
+    theme_pref_sig: Signal<apus_core::settings::ThemePreference>,
     label: impl Fn() -> &'static str + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
@@ -1043,7 +1043,7 @@ const fn waiting_label(lang: ResolvedLanguage) -> &'static str {
 mod tests {
     use super::*;
     use crate::scroll::pipeline::{HUD_HEIGHT, HUD_MARGIN, fitted_logical_size, rects_overlap};
-    use captr_core::settings::{AppSettings, LanguagePreference};
+    use apus_core::settings::{AppSettings, LanguagePreference};
     use nsh_core::prelude::{Component, NoEvent, Scope};
     use nsh_engine::EngineConfig;
 

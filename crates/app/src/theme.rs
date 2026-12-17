@@ -1,5 +1,5 @@
 //! Shared semantic surface tokens, concentric nested radius geometry,
-//! fast-out motion helpers, and NSH theme integration for Captr.
+//! fast-out motion helpers, and NSH theme integration for Apus.
 //!
 //! Follows Apple / Linear / Raycast neutral monochrome restraint:
 //! - Deep neutral graphite surfaces + 1px translucent hairline borders
@@ -8,11 +8,11 @@
 //! - Fast-out 120-150ms animations for floating entrances; 0ms for high-frequency
 //!   keyboard and scroll actions.
 
-use captr_core::settings::ThemePreference;
+use apus_core::settings::ThemePreference;
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::{BoxShadow, Hsla, px, rgba};
 
-/// Resolved monochrome surface palette for Captr's floating macOS chrome,
+/// Resolved monochrome surface palette for Apus's floating macOS chrome,
 /// adapting cleanly between Dark and Light system appearances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceTheme {
@@ -176,13 +176,13 @@ pub fn resolve_is_dark(pref: ThemePreference) -> bool {
             if nsh_core::prelude::try_os().is_some() {
                 nsh_core::prelude::dark()
             } else {
-                captr_platform::services::system_prefers_dark_mode()
+                apus_platform::services::system_prefers_dark_mode()
             }
         }
     }
 }
 
-/// Converts Captr's [`ThemePreference`] to NSH's [`Appearance`].
+/// Converts Apus's [`ThemePreference`] to NSH's [`Appearance`].
 #[must_use]
 pub const fn to_nsh_appearance(pref: ThemePreference) -> Appearance {
     match pref {
@@ -192,7 +192,7 @@ pub const fn to_nsh_appearance(pref: ThemePreference) -> Appearance {
     }
 }
 
-/// Applies Captr's [`ThemePreference`] to the NSH engine color scheme.
+/// Applies Apus's [`ThemePreference`] to the NSH engine color scheme.
 pub fn apply_theme_preference(pref: ThemePreference) {
     nsh_core::prelude::set_color_scheme(to_nsh_appearance(pref));
 }
@@ -318,14 +318,14 @@ pub fn fast_out_ease(t: f32) -> f32 {
 /// Returns `true` when the system "Reduce motion" accessibility preference is enabled.
 #[must_use]
 pub fn reduced_motion_enabled() -> bool {
-    captr_platform::prefers_reduced_motion()
+    apus_platform::prefers_reduced_motion()
 }
 
 /// Returns `true` when the system "Reduce transparency" or "Increase contrast"
 /// accessibility preference is enabled.
 #[must_use]
 pub fn reduced_transparency_enabled() -> bool {
-    captr_platform::prefers_reduced_transparency()
+    apus_platform::prefers_reduced_transparency()
 }
 
 #[cfg(test)]

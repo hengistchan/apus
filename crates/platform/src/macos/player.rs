@@ -17,7 +17,7 @@ use crate::error::PlatformError;
 struct SendAVPlayer(Retained<AVPlayer>);
 
 // SAFETY: Apple guarantees `AVPlayer` is safe for cross-thread access on
-// macOS 13+ (Captr targets macOS 15+), and all calls are serialized by `Mutex`.
+// macOS 13+ (Apus targets macOS 15+), and all calls are serialized by `Mutex`.
 unsafe impl Send for SendAVPlayer {}
 // SAFETY: All accesses to `SendAVPlayer` go through `Mutex` serialization.
 unsafe impl Sync for SendAVPlayer {}
@@ -247,11 +247,11 @@ mod tests {
 
     #[test]
     fn open_rejects_missing_or_empty_file() {
-        let missing = std::env::temp_dir().join("captr-nonexistent-preview-audio.mp4");
+        let missing = std::env::temp_dir().join("apus-nonexistent-preview-audio.mp4");
         assert!(MacPreviewAudioPlayer::open(&missing).is_err());
 
         let empty =
-            std::env::temp_dir().join(format!("captr-empty-audio-{}.mp4", std::process::id()));
+            std::env::temp_dir().join(format!("apus-empty-audio-{}.mp4", std::process::id()));
         std::fs::write(&empty, b"").expect("write empty file");
         let res = MacPreviewAudioPlayer::open(&empty);
         let _ = std::fs::remove_file(&empty);
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn preview_audio_player_controls_and_drop_work_on_real_mp4() {
         let mp4 =
-            std::env::temp_dir().join(format!("captr-player-smoke-{}.mp4", std::process::id()));
+            std::env::temp_dir().join(format!("apus-player-smoke-{}.mp4", std::process::id()));
         crate::macos::recorder::tests::write_synthetic_mp4(&mp4, 160, 120, 15, 15);
 
         let player = crate::PreviewAudioPlayer::open(&mp4).expect("open synthetic MP4");

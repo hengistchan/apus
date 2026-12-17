@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use captr_core::coords::{LogicalPoint, LogicalRect};
+use apus_core::coords::{LogicalPoint, LogicalRect};
 use objc2_core_foundation::{CFRetained, CFString, CGPoint, CGSize};
 
 use crate::error::PlatformError;
@@ -68,8 +68,8 @@ impl UiElementDetector for MacUiElementDetector {
         }
 
         // Query the target application directly rather than `AXUIElementCreateSystemWide()`:
-        // while Captr's full-screen overlay is visible, system-wide hit-testing
-        // always strikes Captr's own overlay window and overrides every snap target.
+        // while Apus's full-screen overlay is visible, system-wide hit-testing
+        // always strikes Apus's own overlay window and overrides every snap target.
         let Some(pid) = target_pid.filter(|&p| p > 0) else {
             return Ok(None);
         };

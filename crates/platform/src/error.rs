@@ -1,4 +1,4 @@
-//! Structured error types for `captr-platform`.
+//! Structured error types for `apus-platform`.
 
 use thiserror::Error;
 

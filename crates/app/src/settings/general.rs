@@ -1,8 +1,8 @@
 //! General Preferences tab: hotkeys, save destination, appearance, language,
 //! Launch at Login, diagnostics, and Signed In-App Updater.
 
-use captr_core::settings::{Hotkey, LanguagePreference, SaveLocation, ThemePreference};
-use captr_platform::UpdateProgress;
+use apus_core::settings::{Hotkey, LanguagePreference, SaveLocation, ThemePreference};
+use apus_platform::UpdateProgress;
 use nsh_base::button;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, IntoElement, ParentElement, Signal, Styled, dynamic, px, text,
@@ -260,7 +260,7 @@ fn render_hotkey_recorder(
 
 fn render_save_location_row(
     state: PrefsState,
-    current: &captr_core::settings::AppSettings,
+    current: &apus_core::settings::AppSettings,
     t: &'static Strings,
 ) -> AnyElement {
     let theme_sig = state.bridge.theme_pref;

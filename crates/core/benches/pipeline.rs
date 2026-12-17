@@ -1,15 +1,15 @@
-//! Domain pipeline benchmarks for Captr (`WindowSnapshot`, `ScrollStitcher`,
+//! Domain pipeline benchmarks for Apus (`WindowSnapshot`, `ScrollStitcher`,
 //! and 2-pass `gif_quant` + delta encoding).
 
 use std::hint::black_box;
 use std::time::Duration;
 
-use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
-use captr_core::gif_quant::GifHistogramAccumulator;
-use captr_core::image::RgbaImageData;
-use captr_core::recording::compute_gif_delta_patch;
-use captr_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
-use captr_core::window::{WindowInfo, WindowSnapshot};
+use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
+use apus_core::gif_quant::GifHistogramAccumulator;
+use apus_core::image::RgbaImageData;
+use apus_core::recording::compute_gif_delta_patch;
+use apus_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
+use apus_core::window::{WindowInfo, WindowSnapshot};
 use criterion::{Criterion, criterion_group, criterion_main};
 
 fn build_80_window_snapshot() -> (WindowSnapshot, DisplayInfo) {

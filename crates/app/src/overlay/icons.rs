@@ -1,7 +1,7 @@
 //! Crisp monochrome icons for the Capture Overlay inline toolbar and secondary
 //! options subbar, backed by build-time pre-rasterized 2x Retina alpha masks.
 
-use captr_core::annotation::{AnnotationTool, ShapeFillMode};
+use apus_core::annotation::{AnnotationTool, ShapeFillMode};
 use nsh_core::element::ImageSrc;
 
 use crate::icons::{

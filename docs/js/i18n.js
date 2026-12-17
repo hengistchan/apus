@@ -1,9 +1,9 @@
-// Captr Website Bilingual Dictionary (Simplified Chinese & English)
+// Apus Website Bilingual Dictionary (Simplified Chinese & English)
 
 export const TRANSLATIONS = {
   'zh-CN': {
     meta: {
-      title: 'Captr — 开源原生 macOS 15+ 截屏与录屏工具',
+      title: 'Apus — 开源原生 macOS 15+ 截屏与录屏工具',
       description:
         '用 Rust 与 GPUI 打造的开源、GPU 加速 macOS 15+ 截屏与录屏工具。14 MB 闲置内存、74 ms 双屏抓取、120fps 智能吸附、硬件加速 MP4/GIF 录屏、离线 OCR 与原生贴图。',
     },
@@ -43,7 +43,7 @@ export const TRANSLATIONS = {
       brewCopyHint: '复制后粘贴到 macOS 终端即可完成安装（含 Homebrew 7+ 信任命令）',
       copyBtn: '复制',
       copiedBtn: '已复制',
-      heroCaption: 'Captr 120fps 选区、圆形像素放大镜、毛玻璃标注栏与桌面贴图',
+      heroCaption: 'Apus 120fps 选区、圆形像素放大镜、毛玻璃标注栏与桌面贴图',
     },
     benchmarks: {
       eyebrow: 'Release 构建实测',
@@ -137,13 +137,13 @@ export const TRANSLATIONS = {
       dmgVerifyLabel: '校验文件完整性：',
       sourceReqTitle: '环境要求：macOS 15+ 与 Rust 工具链（Edition 2024）',
       sourceRunTitle: '克隆并运行菜单栏应用',
-      sourceBundleTitle: '打包独立 Captr.app',
+      sourceBundleTitle: '打包独立 Apus.app',
       permTitle: '渐进式隐私权限，按需开启',
       permBody:
         '首次截屏或录屏时仅请求「屏幕录制」权限；「辅助功能」（控件级智能吸附）与「麦克风」（录屏人声）默认关闭，仅在你主动开启对应功能时才弹窗授权，绝不越权打扰。',
       updateTitle: '应用内检查更新 ↔ 浏览器闭环',
       updateBody:
-        '安装后可随时在 Captr 菜单栏点击「检查更新」（内置 macOS scutil --proxy 系统代理识别），自动检测 GitHub Releases 新版本，并通过浏览器下载 DMG 或终端执行 brew upgrade --cask captr 一键升级。',
+        '安装后可随时在 Apus 菜单栏点击「检查更新」（内置 macOS scutil --proxy 系统代理识别），自动检测 GitHub Releases 新版本，并通过浏览器下载 DMG 或终端执行 brew upgrade --cask apus 一键升级。',
     },
     shortcuts: {
       eyebrow: '键盘优先',
@@ -182,13 +182,13 @@ export const TRANSLATIONS = {
       title: '严格单向分层，为跨平台而生',
       subtitle:
         '采用清晰的 Rust Workspace 分层架构，所有系统能力收敛在统一 Trait 边界之后，核心逻辑 100% 脱离显示服务可单测。欢迎社区一起共建 Windows 与 Linux 后端。',
-      layer1Name: 'captr-app',
+      layer1Name: 'apus-app',
       layer1Role: 'GPUI 视图与编排层',
       layer1Desc: '基于 gpui-kit 构建毛玻璃标注栏、选区交互、录屏预览与双语原生偏好设置。',
-      layer2Name: 'captr-platform',
+      layer2Name: 'apus-platform',
       layer2Role: '跨平台 OS Trait 与系统适配层',
       layer2Desc: '所有系统调用收敛在 traits.rs；当前内置 macOS 15+ 实现（ScreenCaptureKit / SCRecordingOutput / objc2 / Vision），预留 Windows & Linux 扩展位。',
-      layer3Name: 'captr-core',
+      layer3Name: 'apus-core',
       layer3Role: '纯 Rust 领域层（零 OS/UI 依赖）',
       layer3Desc: '坐标换算、智能吸附、矢量标注与打码算法、双向滚动拼接 ScrollStitcher、GIF 差分编码与 OCR/贴图状态机。',
       licenseBadge: 'MIT OR Apache-2.0 双许可开源',
@@ -212,7 +212,7 @@ export const TRANSLATIONS = {
 
   en: {
     meta: {
-      title: 'Captr — Open-Source Native macOS 15+ Screenshot & Screen Recording',
+      title: 'Apus — Open-Source Native macOS 15+ Screenshot & Screen Recording',
       description:
         'An open-source, GPU-accelerated macOS 15+ screenshot and screen recording app built with Rust and GPUI. 14 MB idle RAM, 74 ms dual-display capture, 120fps Smart Snap, hardware MP4/GIF recording, offline OCR, and native pins.',
     },
@@ -246,13 +246,13 @@ export const TRANSLATIONS = {
       allReleasesLink: 'All Releases',
       nonMacNoticeTitle: 'Native builds currently target macOS 15+',
       nonMacNoticeBody:
-        'You appear to be on {os}. All macOS DMG downloads remain available below, and you can explore our cross-platform trait architecture to help bring Captr to Windows and Linux.',
+        'You appear to be on {os}. All macOS DMG downloads remain available below, and you can explore our cross-platform trait architecture to help bring Apus to Windows and Linux.',
       nonMacRoadmapCta: 'Explore Architecture →',
       brewLabel: 'Install via Homebrew',
       brewCopyHint: 'Paste into your macOS Terminal to install (includes Homebrew 7+ tap trust)',
       copyBtn: 'Copy',
       copiedBtn: 'Copied',
-      heroCaption: 'Captr 120fps selection, circular pixel loupe, frosted-glass toolbar, and Smart Pin',
+      heroCaption: 'Apus 120fps selection, circular pixel loupe, frosted-glass toolbar, and Smart Pin',
     },
     benchmarks: {
       eyebrow: 'Verified on Release Builds',
@@ -346,13 +346,13 @@ export const TRANSLATIONS = {
       dmgVerifyLabel: 'Verify download integrity:',
       sourceReqTitle: 'Requirements: macOS 15+ and Rust toolchain (Edition 2024)',
       sourceRunTitle: 'Clone and launch the menu-bar app',
-      sourceBundleTitle: 'Build a standalone Captr.app bundle',
+      sourceBundleTitle: 'Build a standalone Apus.app bundle',
       permTitle: 'Progressive privacy permissions',
       permBody:
-        'Captr only asks for Screen Recording on your first capture. Accessibility (UI-element Smart Snap) and Microphone (voice recording) stay completely opt-in and are never requested until you enable them.',
+        'Apus only asks for Screen Recording on your first capture. Accessibility (UI-element Smart Snap) and Microphone (voice recording) stay completely opt-in and are never requested until you enable them.',
       updateTitle: 'In-app Update Check ↔ Browser loop',
       updateBody:
-        'Use "Check for Updates" from the Captr menu bar anytime (with built-in macOS scutil --proxy awareness) to detect new GitHub Releases, then upgrade via browser DMG download or brew upgrade --cask captr.',
+        'Use "Check for Updates" from the Apus menu bar anytime (with built-in macOS scutil --proxy awareness) to detect new GitHub Releases, then upgrade via browser DMG download or brew upgrade --cask apus.',
     },
     shortcuts: {
       eyebrow: 'Keyboard-First',
@@ -391,13 +391,13 @@ export const TRANSLATIONS = {
       title: 'Strict layered crate DAG, ready for cross-platform',
       subtitle:
         'Clean unidirectional dependencies keep domain logic 100% pure Rust and testable without a display server. Contributors are warmly invited to build Windows and Linux backends.',
-      layer1Name: 'captr-app',
+      layer1Name: 'apus-app',
       layer1Role: 'GPUI Views & Orchestration',
       layer1Desc: 'Frosted-glass inline toolbar, selection interactions, recording preview modal, and bilingual native preferences built with gpui-kit.',
-      layer2Name: 'captr-platform',
+      layer2Name: 'apus-platform',
       layer2Role: 'Cross-Platform OS Traits & Backends',
       layer2Desc: 'Clean trait boundary in traits.rs; ships with macOS 15+ backend (ScreenCaptureKit, SCRecordingOutput, objc2, Vision) and room for Windows & Linux.',
-      layer3Name: 'captr-core',
+      layer3Name: 'apus-core',
       layer3Role: 'Pure Rust Domain (Zero OS/UI Deps)',
       layer3Desc: 'Coordinate math, Smart Snap geometry, vector annotations & redaction, ScrollStitcher, GIF delta compression, and OCR/Pin state machines.',
       licenseBadge: 'Dual-licensed under MIT OR Apache-2.0',
@@ -422,7 +422,7 @@ export const TRANSLATIONS = {
 
 export function detectInitialLang() {
   try {
-    const saved = localStorage.getItem('captr-lang');
+    const saved = localStorage.getItem('apus-lang');
     if (saved === 'zh-CN' || saved === 'en') return saved;
   } catch (_) {
     // Ignore storage access errors in restricted browsing contexts.

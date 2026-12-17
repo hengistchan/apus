@@ -1,7 +1,7 @@
 //! Screen Recording HUD, visual input effects overlay, and post-recording Preview modal.
 //!
 //! ## Module Contract
-//! - Entrypoint: [`recording_host`] mounted once inside [`crate::CaptrApp`].
+//! - Entrypoint: [`recording_host`] mounted once inside [`crate::ApusApp`].
 //! - Subscribes to [`AppBridge::recording_session`].
 //! - When `session.is_recording == true`: starts `services.recorder` off-thread
 //!   and renders up to 3 borderless NSH windows:
@@ -22,9 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use captr_core::coords::{LogicalRect, PhysicalRect, display_local_to_physical};
-use captr_core::recording::{RecordingOptions, format_recording_duration};
-use captr_platform::{ActiveRecording, PermissionStatus, RecordingRequest};
+use apus_core::coords::{LogicalRect, PhysicalRect, display_local_to_physical};
+use apus_core::recording::{RecordingOptions, format_recording_duration};
+use apus_platform::{ActiveRecording, PermissionStatus, RecordingRequest};
 use nsh_base::button;
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::ComponentBuilder;
@@ -174,7 +174,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
                     let output_path = std::env::temp_dir()
-                        .join(format!("captr-recording-{ts}-{}.mp4", session.id));
+                        .join(format!("apus-recording-{ts}-{}.mp4", session.id));
                     let options = session.options;
                     let request = RecordingRequest {
                         display_id: session.display.id,
@@ -436,7 +436,7 @@ fn region_guide_window(session_id: u64, global_region: LogicalRect) -> AnyElemen
     let h = (global_region.height + GUIDE_OUTSET * 2.0).max(4.0) as f32;
 
     desktop_window()
-        .id(format!("captr-recording-guide-{session_id}"))
+        .id(format!("apus-recording-guide-{session_id}"))
         .kind(WindowKind::Overlay)
         .default_position(WindowPosition::At(point(px(x), px(y))))
         .default_size(size(px(w), px(h)))
@@ -472,7 +472,7 @@ fn floating_hud_window(
     let bridge_content = bridge.clone();
 
     desktop_window()
-        .id(format!("captr-recording-hud-{}", session.id))
+        .id(format!("apus-recording-hud-{}", session.id))
         .kind(WindowKind::Panel)
         .default_position(WindowPosition::At(point(
             px(hud_bounds.x as f32),

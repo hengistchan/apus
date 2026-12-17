@@ -1,4 +1,4 @@
-//! Error types for `captr-core`.
+//! Error types for `apus-core`.
 
 use thiserror::Error;
 

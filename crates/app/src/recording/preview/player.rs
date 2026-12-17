@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use captr_core::recording::{RecordingFormat, TrimRange};
-use captr_platform::{PreviewAudioPlayer, load_recording_preview_stream};
+use apus_core::recording::{RecordingFormat, TrimRange};
+use apus_platform::{PreviewAudioPlayer, load_recording_preview_stream};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{
     AnyElement, Interactive, IntoElement, ParentElement, PressEvent, ResizeMode, Signal, Styled,
@@ -372,7 +372,7 @@ pub(super) fn build_video_stage(
     ctrl: &PreviewController,
     frames: Signal<Vec<DecodedPreviewFrame>>,
     frame_timestamps: Signal<Vec<u64>>,
-    settings_sig: Signal<captr_core::settings::AppSettings>,
+    settings_sig: Signal<apus_core::settings::AppSettings>,
 ) -> AnyElement {
     let playhead_ms = ctrl.playhead_ms;
     let decoding = ctrl.decoding;

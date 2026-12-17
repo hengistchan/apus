@@ -1,6 +1,6 @@
 //! Interactive playback controls and timeline trim scrubber for the Preview modal.
 
-use captr_core::recording::{RecordingFormat, TrimRange, format_trim_time_ms};
+use apus_core::recording::{RecordingFormat, TrimRange, format_trim_time_ms};
 use nsh_base::button;
 use nsh_core::prelude::{
     AnyElement, Bounds, ComponentBuilder, Cursor, FontWeight, Interactive, IntoElement,
@@ -32,7 +32,7 @@ pub(crate) fn ratio_to_ms(ratio: f32, total_ms: u64) -> u64 {
 /// trim scrubber track.
 pub(super) fn build_timeline_section(
     ctrl: &PreviewController,
-    settings_sig: Signal<captr_core::settings::AppSettings>,
+    settings_sig: Signal<apus_core::settings::AppSettings>,
     track_width: Signal<f32>,
     drag_target: Signal<Option<TrimDragTarget>>,
     drag_initial_trim: Signal<Option<TrimRange>>,

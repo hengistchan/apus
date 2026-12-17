@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Captr — 开源原生 macOS 15+ 截屏与录屏工具</title>
+  <title>Apus — 开源原生 macOS 15+ 截屏与录屏工具</title>
   <meta name="description" content="用 Rust 与 GPUI 打造的开源、GPU 加速 macOS 15+ 截屏与录屏工具。14 MB 闲置内存、74 ms 双屏抓取、120fps 智能吸附、硬件加速 MP4/GIF 录屏、离线 OCR 与原生贴图。" />
-  <meta property="og:title" content="Captr — Open-Source Native macOS 15+ Screenshot &amp; Screen Recording" />
+  <meta property="og:title" content="Apus — Open-Source Native macOS 15+ Screenshot &amp; Screen Recording" />
   <meta property="og:description" content="Snap, record, annotate, extract text, and pin — in a blink. Built with Rust &amp; GPUI for macOS 15+." />
   <meta property="og:image" content="./assets/hero.jpg" />
   <meta property="og:type" content="website" />
@@ -14,12 +14,12 @@
   <script>
     (function () {
       try {
-        var savedTheme = localStorage.getItem('captr-theme');
+        var savedTheme = localStorage.getItem('apus-theme');
         var theme = savedTheme === 'dark' || savedTheme === 'light'
           ? savedTheme
           : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
         document.documentElement.setAttribute('data-theme', theme);
-        var savedLang = localStorage.getItem('captr-lang');
+        var savedLang = localStorage.getItem('apus-lang');
         var lang = savedLang === 'zh-CN' || savedLang === 'en'
           ? savedLang
           : ((navigator.language || 'en').toLowerCase().indexOf('zh') === 0 ? 'zh-CN' : 'en');
@@ -36,8 +36,8 @@
   <header class="site-header">
     <div class="container nav-inner">
       <a class="brand" href="#top">
-        <img class="brand-icon" src="./assets/icon-64.png" alt="Captr icon" width="28" height="28" />
-        <span>Captr</span>
+        <img class="brand-icon" src="./assets/icon-64.png" alt="Apus icon" width="28" height="28" />
+        <span>Apus</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary navigation">
@@ -49,7 +49,7 @@
       </nav>
 
       <div class="nav-actions">
-        <a class="nav-pill-btn" href="https://github.com/hengistchan/captr" target="_blank" rel="noopener noreferrer" aria-label="GitHub Repository">
+        <a class="nav-pill-btn" href="https://github.com/hengistchan/apus" target="_blank" rel="noopener noreferrer" aria-label="GitHub Repository">
           <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
             <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
           </svg>
@@ -107,22 +107,22 @@
 
         <!-- Smart Download CTAs -->
         <div class="hero-cta-group">
-          <a class="btn btn-primary" id="hero-primary-download" href="https://github.com/hengistchan/captr/releases/latest">
+          <a class="btn btn-primary" id="hero-primary-download" href="https://github.com/hengistchan/apus/releases/latest">
             <span id="hero-primary-label" data-i18n="hero.downloadArm64">下载 Apple Silicon 版</span>
             <span class="btn-badge" id="hero-primary-badge" data-i18n="hero.recommendedTag">推荐本机</span>
           </a>
-          <a class="btn btn-secondary" href="https://github.com/hengistchan/captr" target="_blank" rel="noopener noreferrer">
+          <a class="btn btn-secondary" href="https://github.com/hengistchan/apus" target="_blank" rel="noopener noreferrer">
             <span data-i18n="architecture.ctaRepo">前往 GitHub 仓库</span>
           </a>
         </div>
 
         <div class="hero-meta-row">
           <span id="hero-detected-platform" hidden></span>
-          <a id="hero-alt-download" href="https://github.com/hengistchan/captr/releases/latest" data-i18n="hero.otherArchArm64">Intel Mac (.dmg)</a>
+          <a id="hero-alt-download" href="https://github.com/hengistchan/apus/releases/latest" data-i18n="hero.otherArchArm64">Intel Mac (.dmg)</a>
           <span class="meta-sep">·</span>
-          <a id="hero-checksums-link" href="https://github.com/hengistchan/captr/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="hero.checksumsLink">SHA256 校验</a>
+          <a id="hero-checksums-link" href="https://github.com/hengistchan/apus/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="hero.checksumsLink">SHA256 校验</a>
           <span class="meta-sep">·</span>
-          <a href="https://github.com/hengistchan/captr/releases" target="_blank" rel="noopener noreferrer" data-i18n="hero.allReleasesLink">全部版本</a>
+          <a href="https://github.com/hengistchan/apus/releases" target="_blank" rel="noopener noreferrer" data-i18n="hero.allReleasesLink">全部版本</a>
         </div>
 
         <!-- Homebrew Quick Copy -->
@@ -137,16 +137,16 @@
               <span class="copy-label" data-i18n="hero.copyBtn">复制</span>
             </button>
           </div>
-          <pre class="brew-quickbar-code" id="hero-brew-cmd">brew tap hengistchan/captr https://github.com/hengistchan/captr
-brew trust hengistchan/captr
-brew install --cask captr</pre>
+          <pre class="brew-quickbar-code" id="hero-brew-cmd">brew tap hengistchan/apus https://github.com/hengistchan/apus
+brew trust hengistchan/apus
+brew install --cask apus</pre>
           <p class="brew-quickbar-hint" data-i18n="hero.brewCopyHint">复制后粘贴到 macOS 终端即可完成安装（含 Homebrew 7+ 信任命令）</p>
         </div>
 
         <!-- Hero Visual Showcase -->
         <div class="hero-showcase">
           <button class="media-frame" type="button" data-lightbox-src="./assets/hero.jpg" data-lightbox-caption-i18n="hero.heroCaption">
-            <img src="./assets/hero.jpg" alt="Captr — Snap, Record, Annotate &amp; Pin at 120fps" width="1376" height="768" fetchpriority="high" />
+            <img src="./assets/hero.jpg" alt="Apus — Snap, Record, Annotate &amp; Pin at 120fps" width="1376" height="768" fetchpriority="high" />
             <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
           </button>
         </div>
@@ -260,7 +260,7 @@ brew install --cask captr</pre>
             </div>
             <div class="feature-visual">
               <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/smart-snap-loupe.png" data-lightbox-caption-i18n="features.snapTitle">
-                <img src="./assets/smart-snap-loupe.png" alt="Captr Smart Snap and Circular Pixel Loupe" width="2560" height="1600" loading="lazy" />
+                <img src="./assets/smart-snap-loupe.png" alt="Apus Smart Snap and Circular Pixel Loupe" width="2560" height="1600" loading="lazy" />
                 <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
               </button>
             </div>
@@ -275,7 +275,7 @@ brew install --cask captr</pre>
             </div>
             <div class="feature-visual">
               <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/annotations-toolbar.png" data-lightbox-caption-i18n="features.annoTitle">
-                <img src="./assets/annotations-toolbar.png" alt="Captr Inline Frosted-Glass Toolbar and Annotations" width="2560" height="1600" loading="lazy" />
+                <img src="./assets/annotations-toolbar.png" alt="Apus Inline Frosted-Glass Toolbar and Annotations" width="2560" height="1600" loading="lazy" />
                 <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
               </button>
             </div>
@@ -290,7 +290,7 @@ brew install --cask captr</pre>
             </div>
             <div class="feature-visual">
               <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/in-selection-ocr.png" data-lightbox-caption-i18n="features.ocrTitle">
-                <img src="./assets/in-selection-ocr.png" alt="Captr In-Selection Offline OCR" width="2560" height="1600" loading="lazy" />
+                <img src="./assets/in-selection-ocr.png" alt="Apus In-Selection Offline OCR" width="2560" height="1600" loading="lazy" />
                 <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
               </button>
             </div>
@@ -320,11 +320,11 @@ brew install --cask captr</pre>
             <div class="feature-visual">
               <div class="prefs-visual-grid">
                 <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/preferences-general.png" data-lightbox-caption-i18n="features.prefsTitle">
-                  <img src="./assets/preferences-general.png" alt="Captr General Preferences" width="1120" height="936" loading="lazy" />
+                  <img src="./assets/preferences-general.png" alt="Apus General Preferences" width="1120" height="936" loading="lazy" />
                   <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
                 </button>
                 <button class="media-frame media-frame-subtle" type="button" data-lightbox-src="./assets/preferences-permissions.png" data-lightbox-caption-i18n="features.prefsTitle">
-                  <img src="./assets/preferences-permissions.png" alt="Captr Permissions Preferences" width="1120" height="936" loading="lazy" />
+                  <img src="./assets/preferences-permissions.png" alt="Apus Permissions Preferences" width="1120" height="936" loading="lazy" />
                   <span class="media-zoom-pill" data-i18n="features.zoomHint">点击查看大图</span>
                 </button>
               </div>
@@ -368,9 +368,9 @@ brew install --cask captr</pre>
                 </button>
               </div>
               <p class="code-card-note" data-i18n="install.brewInstallNote">Homebrew 7+ 首次添加第三方 Tap 需执行 brew trust，粘贴以下 3 行到终端即可：</p>
-              <pre class="code-pre" id="install-brew-cmd">brew tap hengistchan/captr https://github.com/hengistchan/captr
-brew trust hengistchan/captr
-brew install --cask captr</pre>
+              <pre class="code-pre" id="install-brew-cmd">brew tap hengistchan/apus https://github.com/hengistchan/apus
+brew trust hengistchan/apus
+brew install --cask apus</pre>
             </div>
 
             <div>
@@ -384,7 +384,7 @@ brew install --cask captr</pre>
                   <span class="copy-label" data-i18n="hero.copyBtn">复制</span>
                 </button>
               </div>
-              <pre class="code-pre" id="install-brew-upgrade">brew upgrade --cask captr</pre>
+              <pre class="code-pre" id="install-brew-upgrade">brew upgrade --cask apus</pre>
             </div>
           </div>
         </div>
@@ -393,7 +393,7 @@ brew install --cask captr</pre>
         <div class="install-panel" role="tabpanel" data-install-panel="dmg" hidden>
           <div class="dmg-status-bar">
             <span id="dmg-release-meta" data-i18n="install.dmgLoading">正在同步 GitHub 最新 Release 信息…</span>
-            <a href="https://github.com/hengistchan/captr/releases" target="_blank" rel="noopener noreferrer" data-i18n="hero.allReleasesLink">全部版本</a>
+            <a href="https://github.com/hengistchan/apus/releases" target="_blank" rel="noopener noreferrer" data-i18n="hero.allReleasesLink">全部版本</a>
           </div>
 
           <div class="dmg-fallback-alert" id="dmg-fallback-alert" hidden data-i18n="install.dmgFallbackNotice"></div>
@@ -409,7 +409,7 @@ brew install --cask captr</pre>
               </div>
               <div class="dmg-card-foot">
                 <span class="dmg-size" id="dmg-size-arm64">arm64 .dmg</span>
-                <a class="btn btn-primary" id="dmg-link-arm64" href="https://github.com/hengistchan/captr/releases/latest" data-i18n="install.dmgDownloadBtn">下载 DMG</a>
+                <a class="btn btn-primary" id="dmg-link-arm64" href="https://github.com/hengistchan/apus/releases/latest" data-i18n="install.dmgDownloadBtn">下载 DMG</a>
               </div>
             </div>
 
@@ -423,14 +423,14 @@ brew install --cask captr</pre>
               </div>
               <div class="dmg-card-foot">
                 <span class="dmg-size" id="dmg-size-x64">x64 .dmg</span>
-                <a class="btn btn-secondary" id="dmg-link-x64" href="https://github.com/hengistchan/captr/releases/latest" data-i18n="install.dmgDownloadBtn">下载 DMG</a>
+                <a class="btn btn-secondary" id="dmg-link-x64" href="https://github.com/hengistchan/apus/releases/latest" data-i18n="install.dmgDownloadBtn">下载 DMG</a>
               </div>
             </div>
           </div>
 
           <div class="dmg-verify-row">
             <span data-i18n="install.dmgVerifyLabel">校验文件完整性：</span>
-            <a id="dmg-checksums-link" href="https://github.com/hengistchan/captr/releases/latest" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+            <a id="dmg-checksums-link" href="https://github.com/hengistchan/apus/releases/latest" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
           </div>
         </div>
 
@@ -449,14 +449,14 @@ brew install --cask captr</pre>
                   <span class="copy-label" data-i18n="hero.copyBtn">复制</span>
                 </button>
               </div>
-              <pre class="code-pre" id="install-source-run">git clone https://github.com/hengistchan/captr.git
-cd captr
-cargo run -p captr-app</pre>
+              <pre class="code-pre" id="install-source-run">git clone https://github.com/hengistchan/apus.git
+cd apus
+cargo run -p apus-app</pre>
             </div>
 
             <div>
               <div class="code-card-head">
-                <span class="code-card-title" data-i18n="install.sourceBundleTitle">打包独立 Captr.app</span>
+                <span class="code-card-title" data-i18n="install.sourceBundleTitle">打包独立 Apus.app</span>
                 <button class="copy-btn" type="button" data-copy-target="install-source-bundle">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
@@ -478,7 +478,7 @@ cargo run -p captr-app</pre>
           </div>
           <div class="callout-card">
             <h3 class="callout-title" data-i18n="install.updateTitle">应用内检查更新 ↔ 浏览器闭环</h3>
-            <p class="callout-body" data-i18n="install.updateBody">安装后可随时在 Captr 菜单栏点击「检查更新」（内置 macOS scutil --proxy 系统代理识别），自动检测 GitHub Releases 新版本，并通过浏览器下载 DMG 或终端执行 brew upgrade --cask captr 一键升级。</p>
+            <p class="callout-body" data-i18n="install.updateBody">安装后可随时在 Apus 菜单栏点击「检查更新」（内置 macOS scutil --proxy 系统代理识别），自动检测 GitHub Releases 新版本，并通过浏览器下载 DMG 或终端执行 brew upgrade --cask apus 一键升级。</p>
           </div>
         </div>
       </div>
@@ -533,26 +533,26 @@ cargo run -p captr-app</pre>
 
         <div class="arch-layers">
           <div class="arch-card">
-            <div class="arch-crate" data-i18n="architecture.layer1Name">captr-app</div>
+            <div class="arch-crate" data-i18n="architecture.layer1Name">apus-app</div>
             <div class="arch-role" data-i18n="architecture.layer1Role">GPUI 视图与编排层</div>
             <p class="arch-desc" data-i18n="architecture.layer1Desc">基于 gpui-kit 构建毛玻璃标注栏、选区交互、录屏预览与双语原生偏好设置。</p>
           </div>
           <div class="arch-card">
-            <div class="arch-crate" data-i18n="architecture.layer2Name">captr-platform</div>
+            <div class="arch-crate" data-i18n="architecture.layer2Name">apus-platform</div>
             <div class="arch-role" data-i18n="architecture.layer2Role">跨平台 OS Trait 与系统适配层</div>
             <p class="arch-desc" data-i18n="architecture.layer2Desc">所有系统调用收敛在 traits.rs；当前内置 macOS 15+ 实现（ScreenCaptureKit / SCRecordingOutput / objc2 / Vision），预留 Windows &amp; Linux 扩展位。</p>
           </div>
           <div class="arch-card">
-            <div class="arch-crate" data-i18n="architecture.layer3Name">captr-core</div>
+            <div class="arch-crate" data-i18n="architecture.layer3Name">apus-core</div>
             <div class="arch-role" data-i18n="architecture.layer3Role">纯 Rust 领域层（零 OS/UI 依赖）</div>
             <p class="arch-desc" data-i18n="architecture.layer3Desc">坐标换算、智能吸附、矢量标注与打码算法、双向滚动拼接 ScrollStitcher、GIF 差分编码与 OCR/贴图状态机。</p>
           </div>
         </div>
 
         <div class="arch-actions">
-          <a class="btn btn-primary" href="https://github.com/hengistchan/captr/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" data-i18n="architecture.ctaContribute">阅读贡献指南</a>
-          <a class="btn btn-secondary" href="https://github.com/hengistchan/captr/blob/main/crates/platform/src/traits.rs" target="_blank" rel="noopener noreferrer" data-i18n="architecture.ctaTraits">查看 Platform Traits</a>
-          <a class="btn btn-secondary" href="https://github.com/hengistchan/captr" target="_blank" rel="noopener noreferrer" data-i18n="architecture.ctaRepo">前往 GitHub 仓库</a>
+          <a class="btn btn-primary" href="https://github.com/hengistchan/apus/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" data-i18n="architecture.ctaContribute">阅读贡献指南</a>
+          <a class="btn btn-secondary" href="https://github.com/hengistchan/apus/blob/main/crates/platform/src/traits.rs" target="_blank" rel="noopener noreferrer" data-i18n="architecture.ctaTraits">查看 Platform Traits</a>
+          <a class="btn btn-secondary" href="https://github.com/hengistchan/apus" target="_blank" rel="noopener noreferrer" data-i18n="architecture.ctaRepo">前往 GitHub 仓库</a>
         </div>
       </div>
     </section>
@@ -563,18 +563,18 @@ cargo run -p captr-app</pre>
     <div class="container footer-inner">
       <div class="footer-left">
         <a class="brand" href="#top">
-          <img class="brand-icon" src="./assets/icon-64.png" alt="Captr icon" width="24" height="24" />
-          <span>Captr</span>
+          <img class="brand-icon" src="./assets/icon-64.png" alt="Apus icon" width="24" height="24" />
+          <span>Apus</span>
         </a>
         <p class="footer-tagline" data-i18n="footer.tagline">开源、原生、GPU 加速的 macOS 15+ 截屏与录屏工具。</p>
         <p class="footer-license" data-i18n="footer.license">采用 MIT OR Apache-2.0 双许可开源</p>
       </div>
       <div class="footer-links">
-        <a href="https://github.com/hengistchan/captr" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksRepo">GitHub 仓库</a>
-        <a href="https://github.com/hengistchan/captr/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksReleases">发行版本</a>
-        <a href="https://github.com/hengistchan/captr/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksIssues">问题反馈</a>
-        <a href="https://github.com/hengistchan/captr/blob/main/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksReadmeEn">English README</a>
-        <a href="https://github.com/hengistchan/captr/blob/main/README.zh-CN.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksReadmeZh">中文 README</a>
+        <a href="https://github.com/hengistchan/apus" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksRepo">GitHub 仓库</a>
+        <a href="https://github.com/hengistchan/apus/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksReleases">发行版本</a>
+        <a href="https://github.com/hengistchan/apus/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksIssues">问题反馈</a>
+        <a href="https://github.com/hengistchan/apus/blob/main/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksReadmeEn">English README</a>
+        <a href="https://github.com/hengistchan/apus/blob/main/README.zh-CN.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.linksReadmeZh">中文 README</a>
       </div>
     </div>
   </footer>

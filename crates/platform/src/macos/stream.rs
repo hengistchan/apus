@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use apus_core::coords::{PhysicalRect, PhysicalSize};
+use apus_core::image::{RgbaImageData, swap_red_blue_in_place};
 use block2::RcBlock;
-use captr_core::coords::{PhysicalRect, PhysicalSize};
-use captr_core::image::{RgbaImageData, swap_red_blue_in_place};
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -187,7 +187,7 @@ impl MacRegionStream {
                 &config,
                 None,
             );
-            let queue = DispatchQueue::new("com.captr.scroll-stream", DispatchQueueAttr::SERIAL);
+            let queue = DispatchQueue::new("com.apus.scroll-stream", DispatchQueueAttr::SERIAL);
             let proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(

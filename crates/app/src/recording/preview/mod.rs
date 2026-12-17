@@ -1,9 +1,9 @@
 //! Post-recording Preview modal window on NSH v0.10.0.
 //!
-//! Decodes preview frames off-thread via `captr_platform::load_recording_preview_stream`
+//! Decodes preview frames off-thread via `apus_platform::load_recording_preview_stream`
 //! into NSH `ImageSrc::rgba` and synchronizes audio playback with
-//! [`captr_platform::PreviewAudioPlayer`] (zero direct `objc2` calls in
-//! `captr-app`). Provides interactive Play/Pause, Mute, Playback Speed,
+//! [`apus_platform::PreviewAudioPlayer`] (zero direct `objc2` calls in
+//! `apus-app`). Provides interactive Play/Pause, Mute, Playback Speed,
 //! scrubbing, and `TrimRange` timeline handles, supports live MP4 / GIF
 //! switching with FPS & quality presets, runs background 2-pass MP4-to-GIF export
 //! with live progress, and offers Save, Save As, Copy, Open, Reveal, and Discard
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use captr_core::recording::{
+use apus_core::recording::{
     DEFAULT_GIF_MAX_WIDTH, RecordingFormat, TrimRange, format_recording_duration,
 };
 use nsh_base::{button, progress};
@@ -132,7 +132,7 @@ pub fn recording_preview_window(
     attrs.resizable = Some(true);
 
     desktop_window()
-        .id(format!("captr-recording-preview-{session_id}"))
+        .id(format!("apus-recording-preview-{session_id}"))
         .kind(WindowKind::Normal)
         .title(move || {
             let lang = resolve_language(settings_sig.get().language);
@@ -564,7 +564,7 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
 
     let b_root = bridge.clone();
     view()
-        .test_id("captr-preview-root")
+        .test_id("apus-preview-root")
         .size_full()
         .flex()
         .flex_col()
@@ -591,7 +591,7 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
 
 fn build_header(
     ctrl: &PreviewController,
-    settings_sig: Signal<captr_core::settings::AppSettings>,
+    settings_sig: Signal<apus_core::settings::AppSettings>,
 ) -> AnyElement {
     let theme_pref = ctrl.bridge.theme_pref;
     let format = ctrl.format;
@@ -817,7 +817,7 @@ fn build_header(
 
 fn build_gif_options_bar(
     ctrl: &PreviewController,
-    settings_sig: Signal<captr_core::settings::AppSettings>,
+    settings_sig: Signal<apus_core::settings::AppSettings>,
 ) -> AnyElement {
     let theme_pref = ctrl.bridge.theme_pref;
     let gif_fps = ctrl.gif_fps;
@@ -936,7 +936,7 @@ fn build_gif_options_bar(
 
 fn build_footer(
     ctrl: &PreviewController,
-    settings_sig: Signal<captr_core::settings::AppSettings>,
+    settings_sig: Signal<apus_core::settings::AppSettings>,
 ) -> AnyElement {
     let exporting = ctrl.exporting;
     let status_note = ctrl.status_note;
@@ -1082,7 +1082,7 @@ fn build_footer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use captr_core::settings::ResolvedLanguage;
+    use apus_core::settings::ResolvedLanguage;
 
     #[test]
     fn gif_quality_presets_have_ordered_widths_and_localized_labels() {

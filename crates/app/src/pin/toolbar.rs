@@ -1,6 +1,6 @@
 //! Hover floating micro-toolbar and transient status toast for Smart Pin panels.
 //!
-//! Styled with Captr's neutral monochrome [`SurfaceTheme`] tokens and concentric
+//! Styled with Apus's neutral monochrome [`SurfaceTheme`] tokens and concentric
 //! nested radii (`metrics::PIN_BAR_OUTER_RADIUS = PIN_BAR_INNER_RADIUS + PIN_BAR_PAD`).
 
 use nsh_core::prelude::{

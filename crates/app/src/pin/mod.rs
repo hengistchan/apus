@@ -1,7 +1,7 @@
 //! Floating Smart Pin windows (`WindowKind::Panel`).
 //!
 //! ## Module Contract
-//! - Entrypoint: [`pin_host`] mounted once inside [`crate::CaptrApp`].
+//! - Entrypoint: [`pin_host`] mounted once inside [`crate::ApusApp`].
 //! - Subscribes to [`AppBridge::pins`] and renders one borderless floating
 //!   `WindowKind::Panel` (`WindowLevel::Floating`, `Workspaces::All`,
 //!   `frame: WindowFrameStyle::None`, `transparent: true`, `resizable: true`,
@@ -18,10 +18,10 @@ mod toolbar;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use captr_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
-use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
-use captr_core::pin::{MIN_PIN_DIMENSION, PinState};
-use captr_core::settings::ResolvedLanguage;
+use apus_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
+use apus_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use apus_core::pin::{MIN_PIN_DIMENSION, PinState};
+use apus_core::settings::ResolvedLanguage;
 use nsh_core::ImageRendering;
 use nsh_core::desktop::{WindowFrame, WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
@@ -105,7 +105,7 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
 
                 let bridge_close = bridge.clone();
                 desktop_window()
-                    .id(format!("captr-pin-{pin_id}"))
+                    .id(format!("apus-pin-{pin_id}"))
                     .kind(WindowKind::Panel)
                     .default_position(WindowPosition::At(point(
                         px(entry.origin.x as f32),
@@ -311,7 +311,7 @@ impl PinController {
                 move || {
                     if seq_sig.get_untracked() == next_seq {
                         tracing::info!(
-                            target: "captr::pin",
+                            target: "apus::pin",
                             pin_id,
                             scale_pct,
                             "pin_zoom_settled"
@@ -340,7 +340,7 @@ impl PinController {
                     move || {
                         if seq_sig.get_untracked() == next_seq {
                             tracing::info!(
-                                target: "captr::pin",
+                                target: "apus::pin",
                                 pin_id,
                                 x = new_origin.x,
                                 y = new_origin.y,
@@ -380,7 +380,7 @@ impl PinController {
         let ctrl = self.clone();
         self.spawn_in_window(async move {
             let down = blocking(move || {
-                captr_core::image::downsample_rgba_lanczos3(&rgba_bg, src_size, dst)
+                apus_core::image::downsample_rgba_lanczos3(&rgba_bg, src_size, dst)
             })
             .await
             .ok()
@@ -600,18 +600,18 @@ impl PinController {
     pub(crate) fn save_png_action(&self) {
         let path =
             self.bridge
-                .save_rgba_auto_png("Captr-Pin", self.pixel_size, Arc::clone(&self.rgba));
+                .save_rgba_auto_png("Apus-Pin", self.pixel_size, Arc::clone(&self.rgba));
         let display_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| timestamp_filename("Captr-Pin", "png"));
+            .unwrap_or_else(|| timestamp_filename("Apus-Pin", "png"));
         self.show_toast(display_name);
     }
 
     /// Prompts for a PNG destination via NSH's native Save Dialog (`Shift+Cmd+S`)
     /// and writes the pinned RGBA buffer off-thread.
     pub(crate) fn save_png_as_action(&self) {
-        let default_name = timestamp_filename("Captr-Pin", "png");
+        let default_name = timestamp_filename("Apus-Pin", "png");
         let rgba = Arc::clone(&self.rgba);
         let phys_size = self.pixel_size;
         let ctrl = self.clone();
@@ -637,7 +637,7 @@ impl PinController {
                 .unwrap_or(default_name);
 
             let write_res =
-                blocking(move || captr_platform::save_rgba_as_png(&rgba, phys_size, &target_path))
+                blocking(move || apus_platform::save_rgba_as_png(&rgba, phys_size, &target_path))
                     .await;
 
             match write_res {
@@ -885,7 +885,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         }
     });
 
-    let pin_test_id = format!("captr-smart-pin-{}", entry.id);
+    let pin_test_id = format!("apus-smart-pin-{}", entry.id);
     view()
         .test_id(&pin_test_id)
         .relative()
@@ -1091,7 +1091,7 @@ fn build_gpu_pin_src(
         ((f64::from(pixel_size.width) * scale).round() as u32).clamp(1, MAX_PIN_GPU_DIM),
         ((f64::from(pixel_size.height) * scale).round() as u32).clamp(1, MAX_PIN_GPU_DIM),
     );
-    let down = captr_core::image::downsample_rgba_lanczos3(rgba, pixel_size, dst)?;
+    let down = apus_core::image::downsample_rgba_lanczos3(rgba, pixel_size, dst)?;
     Some(
         ImageSrc::rgba(
             down.size.width,
@@ -1108,7 +1108,7 @@ fn build_gpu_pin_src(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use captr_core::settings::{AppSettings, LanguagePreference};
+    use apus_core::settings::{AppSettings, LanguagePreference};
     use nsh_core::prelude::{Component, NoEvent, Scope};
     use nsh_engine::EngineConfig;
 
@@ -1148,8 +1148,8 @@ mod tests {
             nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
                 HeadlessPinFixture,
             >()))?;
-        app.wait_for("id:captr-smart-pin-42")?;
-        assert!(app.screen().matches("id:captr-smart-pin-42")?);
+        app.wait_for("id:apus-smart-pin-42")?;
+        assert!(app.screen().matches("id:apus-smart-pin-42")?);
         Ok(())
     }
 
@@ -1178,7 +1178,7 @@ mod tests {
             nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
                 EmptyPinFixture,
             >()))?;
-        app.wait_for("id:captr-smart-pin-99")?;
+        app.wait_for("id:apus-smart-pin-99")?;
         Ok(())
     }
 
@@ -1214,9 +1214,9 @@ mod tests {
         cfg.viewport = size(px(240.0), px(160.0));
         cfg.environment.window = size(px(240.0), px(160.0));
         let mut app = nsh_testing::Headless::start(cfg)?;
-        app.wait_for("id:captr-smart-pin-42")?;
+        app.wait_for("id:apus-smart-pin-42")?;
         // Open the micro-toolbar via right-click (context menu).
-        app.right_click("id:captr-smart-pin-42")?;
+        app.right_click("id:apus-smart-pin-42")?;
         app.wait_for("id:pin-micro-toolbar")?;
         assert!(!app.screen().matches("id:pin-opacity-indicator")?);
 
@@ -1259,8 +1259,8 @@ mod tests {
         cfg.viewport = size(px(72.0), px(720.0));
         cfg.environment.window = size(px(72.0), px(720.0));
         let mut app = nsh_testing::Headless::start(cfg)?;
-        app.wait_for("id:captr-smart-pin-77")?;
-        app.right_click("id:captr-smart-pin-77")?;
+        app.wait_for("id:apus-smart-pin-77")?;
+        app.right_click("id:apus-smart-pin-77")?;
         app.wait_for("id:pin-micro-toolbar")?;
 
         for id in [

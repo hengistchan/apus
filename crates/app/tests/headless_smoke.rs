@@ -1,6 +1,6 @@
-//! Headless NSH UI tests for `captr-app` Preferences using `nsh-testing`.
+//! Headless NSH UI tests for `apus-app` Preferences using `nsh-testing`.
 //!
-//! Verifies that Captr's Preferences window, tab navigation, theme/language
+//! Verifies that Apus's Preferences window, tab navigation, theme/language
 //! reactivity, save directory selection, toolbar customization, permissions
 //! toggles, and hotkey recorder mount and interact cleanly under
 //! `cargo test --workspace` with zero GPU or display server required.
@@ -8,17 +8,17 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use captr_core::recording::{RecordingAudioConfig, RecordingFormat, RecordingOptions};
-use captr_core::settings::{
+use apus_core::recording::{RecordingAudioConfig, RecordingFormat, RecordingOptions};
+use apus_core::settings::{
     AppSettings, LanguagePreference, SaveLocation, ThemePreference, ToolbarToolId,
 };
 use nsh_core::prelude::{Component, IntoElement, NoEvent, Prop, Props, Scope, effect};
 use nsh_engine::EngineConfig;
 
-use captr_app::bridge::{AppBridge, SharedSettings};
-use captr_app::recording::preview::{CompletedRecording, recording_preview_content};
-use captr_app::recording::recording_hud_content;
-use captr_app::settings::preferences_content;
+use apus_app::bridge::{AppBridge, SharedSettings};
+use apus_app::recording::preview::{CompletedRecording, recording_preview_content};
+use apus_app::recording::recording_hud_content;
+use apus_app::settings::preferences_content;
 
 static FIXTURE_SLOTS: OnceLock<Mutex<Vec<SharedSettings>>> = OnceLock::new();
 
@@ -89,7 +89,7 @@ fn headless_preferences_renders_localized_title_and_general_controls()
         ..AppSettings::default()
     })?;
 
-    app.wait_for("Captr Preferences")?;
+    app.wait_for("Apus Preferences")?;
     assert!(app.shows("General"));
     assert!(app.shows("Toolbar"));
     assert!(app.shows("Permissions"));
@@ -110,7 +110,7 @@ fn headless_preferences_switches_tabs_cleanly() -> Result<(), Box<dyn std::error
         ..AppSettings::default()
     })?;
 
-    app.wait_for("Captr Preferences")?;
+    app.wait_for("Apus Preferences")?;
 
     // Switch to Toolbar tab
     app.press("id:tab-toolbar")?;
@@ -144,11 +144,11 @@ fn headless_preferences_language_and_theme_react_immediately()
         ..AppSettings::default()
     })?;
 
-    app.wait_for("Captr Preferences")?;
+    app.wait_for("Apus Preferences")?;
 
     // Switch language to Simplified Chinese
     app.press("id:lang-pref-zh-cn")?;
-    app.wait_for("Captr 偏好设置")?;
+    app.wait_for("Apus 偏好设置")?;
     assert!(app.shows("通用"));
     assert!(app.shows("工具栏"));
     assert!(app.shows("权限与吸附"));
@@ -166,7 +166,7 @@ fn headless_preferences_language_and_theme_react_immediately()
 
     // Switch language back to English
     app.press("id:lang-pref-en")?;
-    app.wait_for("Captr Preferences")?;
+    app.wait_for("Apus Preferences")?;
     assert_eq!(shared.get().language, LanguagePreference::English);
     Ok(())
 }
@@ -189,12 +189,12 @@ fn headless_preferences_updates_save_location_and_custom_folder()
     assert_eq!(shared.get().custom_save_dir, None);
 
     // Pick a custom folder via mocked NSH pick_paths dialog
-    app.on_pick_paths(vec![PathBuf::from("/tmp/captr-custom-shots")])?;
+    app.on_pick_paths(vec![PathBuf::from("/tmp/apus-custom-shots")])?;
     app.press("id:choose-save-dir-btn")?;
-    app.wait_for("/tmp/captr-custom-shots")?;
+    app.wait_for("/tmp/apus-custom-shots")?;
     assert_eq!(
         shared.get().custom_save_dir.as_deref(),
-        Some("/tmp/captr-custom-shots")
+        Some("/tmp/apus-custom-shots")
     );
 
     // Reset back to preset
@@ -214,7 +214,7 @@ fn headless_preferences_updates_diagnostics_toolbar_and_permissions()
         ..AppSettings::default()
     })?;
 
-    app.wait_for("Captr Preferences")?;
+    app.wait_for("Apus Preferences")?;
 
     // Toggle diagnostics off
     app.press("id:diagnostics-switch")?;
@@ -280,7 +280,7 @@ fn headless_preferences_arrow_navigation_hotkey_enter_space_and_copied_dir()
         ..AppSettings::default()
     })?;
 
-    app.wait_for("Captr Preferences")?;
+    app.wait_for("Apus Preferences")?;
     let initial_counts = app.work_counts()?;
     assert!(initial_counts.layouts > 0);
     assert!(initial_counts.layouts < 2_500);
@@ -312,11 +312,11 @@ fn headless_preferences_arrow_navigation_hotkey_enter_space_and_copied_dir()
 
     // Switch to Simplified Chinese and verify localized copy status note.
     app.press("id:lang-pref-zh-cn")?;
-    app.wait_for("Captr 偏好设置")?;
+    app.wait_for("Apus 偏好设置")?;
     app.press("id:copy-log-dir-btn")?;
     app.wait_for("text:/^已复制 /")?;
     app.press("id:lang-pref-en")?;
-    app.wait_for("Captr Preferences")?;
+    app.wait_for("Apus Preferences")?;
 
     // Tab to `capture-hotkey-recorder`, then activate it with Enter and cancel with Escape;
     // repeat with Space.
@@ -422,7 +422,7 @@ impl Component for RecordingPreviewFixture {
         });
         let rec = CompletedRecording {
             session_id: 42,
-            temp_path: PathBuf::from("/tmp/captr-headless-nonexistent.mp4"),
+            temp_path: PathBuf::from("/tmp/apus-headless-nonexistent.mp4"),
             format: RecordingFormat::Mp4,
             duration_secs: 4,
             scale_factor: 2.0,

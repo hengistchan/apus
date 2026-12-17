@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use captr_core::coords::LogicalRect;
-use captr_core::pin::rect_intersects;
-use captr_core::window::{WindowInfo, WindowSnapshot};
+use apus_core::coords::LogicalRect;
+use apus_core::pin::rect_intersects;
+use apus_core::window::{WindowInfo, WindowSnapshot};
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CGRect,
@@ -343,7 +343,7 @@ fn is_gesture_blocking_overlay_hit(
 /// app windows). Never invoked automatically.
 pub fn recover_unresponsive_pins() -> Result<(), PlatformError> {
     tracing::info!(
-        target: "captr::pin",
+        target: "apus::pin",
         "user triggered Fix Unresponsive Pins; restarting WindowManager"
     );
     let status = std::process::Command::new("/usr/bin/killall")
@@ -354,12 +354,12 @@ pub fn recover_unresponsive_pins() -> Result<(), PlatformError> {
         })?;
     if status.success() {
         tracing::info!(
-            target: "captr::pin",
+            target: "apus::pin",
             "WindowManager restarted cleanly for pin recovery"
         );
     } else {
         tracing::warn!(
-            target: "captr::pin",
+            target: "apus::pin",
             exit_code = ?status.code(),
             "killall WindowManager exited with non-zero status"
         );

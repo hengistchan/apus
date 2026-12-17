@@ -2,7 +2,7 @@
 //!
 //! Renders animated mouse-click highlight ripples via NSH [`canvas`] (`Painter`)
 //! and a floating frosted-glass Keystroke HUD pill at the bottom of the
-//! recording region, driven by `captr_platform::InputActivityMonitor`.
+//! recording region, driven by `apus_platform::InputActivityMonitor`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use captr_core::coords::{LogicalPoint, LogicalRect};
-use captr_platform::{InputActivityEvent, InputMonitorGuard};
+use apus_core::coords::{LogicalPoint, LogicalRect};
+use apus_platform::{InputActivityEvent, InputMonitorGuard};
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::desktop::window as desktop_window;
 use nsh_core::prelude::{
@@ -144,8 +144,8 @@ pub fn recording_effects_window(
     let region_h = global_region.height.max(1.0) as f32;
 
     desktop_window()
-        .id(format!("captr-recording-effects-{session_id}"))
-        .title(captr_platform::RECORDING_EFFECTS_WINDOW_TITLE)
+        .id(format!("apus-recording-effects-{session_id}"))
+        .title(apus_platform::RECORDING_EFFECTS_WINDOW_TITLE)
         .kind(WindowKind::Overlay)
         .default_position(WindowPosition::At(point(
             px(global_region.x as f32),

@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use captr_core::coords::PhysicalSize;
-use captr_core::ocr::vision_normalized_to_top_left;
+use apus_core::coords::PhysicalSize;
+use apus_core::ocr::vision_normalized_to_top_left;
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
@@ -131,10 +131,10 @@ impl WorkerHandle {
 /// Enables routing [`MacVisionOcrEngine`] calls through the isolated
 /// `--vision-worker` subprocess.
 ///
-/// Called once at startup by `captr-app` (not in unit-test harnesses whose
+/// Called once at startup by `apus-app` (not in unit-test harnesses whose
 /// test binaries do not handle `--vision-worker`).
 pub fn enable_vision_worker_subprocess() {
-    if std::env::var_os("CAPTR_OCR_IN_PROCESS").is_some() {
+    if std::env::var_os("APUS_OCR_IN_PROCESS").is_some() {
         return;
     }
     WORKER_ENABLED.store(true, Ordering::Release);

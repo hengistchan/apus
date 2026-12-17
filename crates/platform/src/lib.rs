@@ -1,4 +1,4 @@
-//! Cross-platform OS trait abstractions and native backends for Captr.
+//! Cross-platform OS trait abstractions and native backends for Apus.
 //!
 //! This crate owns all operating-system integrations behind platform-agnostic
 //! traits and the [`PlatformServices`] dependency-injection container. It
@@ -6,7 +6,7 @@
 //!
 //! - macOS 15+ implementation lives under [`macos`] (`#[cfg(target_os = "macos")]`).
 //! - Future Windows and Linux backends can implement the exact same traits under
-//!   `src/windows/` and `src/linux/` without modifying `captr-core` or `captr-app`.
+//!   `src/windows/` and `src/linux/` without modifying `apus-core` or `apus-app`.
 
 pub mod error;
 pub mod export;
@@ -72,8 +72,8 @@ pub fn run_vision_worker() -> std::process::ExitCode {
 
 /// Window title applied to the Screen Recording presentation effects overlay
 /// (click highlight ripples + Keystroke HUD) so `ScreenCaptureKit` includes it
-/// in recorded video while still excluding all other Captr windows.
-pub const RECORDING_EFFECTS_WINDOW_TITLE: &str = "CaptrRecordingEffects";
+/// in recorded video while still excluding all other Apus windows.
+pub const RECORDING_EFFECTS_WINDOW_TITLE: &str = "ApusRecordingEffects";
 
 /// Returns `true` when the user enabled the system "Reduce motion" preference.
 ///
@@ -109,7 +109,7 @@ pub fn prefers_reduced_transparency() -> bool {
 /// Inspects on-screen OS windows for a stuck `WindowManager`
 /// `"Gesture Blocking Overlay"` intersecting any live Smart Pin bounds.
 #[must_use]
-pub fn probe_stuck_pin_overlay(pin_bounds: &[captr_core::coords::LogicalRect]) -> bool {
+pub fn probe_stuck_pin_overlay(pin_bounds: &[apus_core::coords::LogicalRect]) -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::probe_stuck_pin_overlay(pin_bounds)
@@ -267,7 +267,7 @@ impl Default for GifExportOptions {
             start_ms: 0,
             end_ms: 0,
             fps: 15,
-            max_width: captr_core::recording::DEFAULT_GIF_MAX_WIDTH,
+            max_width: apus_core::recording::DEFAULT_GIF_MAX_WIDTH,
             scale_factor: 2.0,
         }
     }
@@ -301,7 +301,7 @@ pub fn export_mp4_to_gif(
 pub fn trim_recording(
     src_path: &std::path::Path,
     dst_path: &std::path::Path,
-    format: captr_core::recording::RecordingFormat,
+    format: apus_core::recording::RecordingFormat,
     start_ms: u64,
     end_ms: u64,
 ) -> Result<(), PlatformError> {
@@ -321,14 +321,14 @@ pub fn trim_recording(
 /// (macOS Core Image `CIGaussianBlur` / `CIPixellate` on Metal).
 ///
 /// Returns `true` if the GPU backend rendered the filters, or `false` if the
-/// caller should fall back to `captr_core::annotation::composite_annotations`.
+/// caller should fall back to `apus_core::annotation::composite_annotations`.
 #[must_use]
 pub fn composite_blur_mosaic_gpu(
-    image: &mut captr_core::image::RgbaImageData,
-    format: captr_core::image::PixelFormat,
-    selection_origin: captr_core::coords::LogicalPoint,
+    image: &mut apus_core::image::RgbaImageData,
+    format: apus_core::image::PixelFormat,
+    selection_origin: apus_core::coords::LogicalPoint,
     scale_factor: f64,
-    annotations: &[captr_core::annotation::AnnotationShape],
+    annotations: &[apus_core::annotation::AnnotationShape],
 ) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -352,7 +352,7 @@ pub struct ReleaseUpdateInfo {
     pub html_url: String,
 }
 
-/// Queries the latest release for `repo` (e.g. `"hengistchan/captr"`) by following
+/// Queries the latest release for `repo` (e.g. `"hengistchan/apus"`) by following
 /// the `/releases/latest` redirect, falling back to GitHub's REST API and then
 /// the `ungh.cc` edge cache, returning `Ok(Some(info))` when a strictly newer version than
 /// `current_version` is available, or `Ok(None)` when already up to date.
@@ -367,7 +367,7 @@ pub fn check_for_update(
         let proxy = detect_macos_system_proxy();
         let (tag_name, html_url) = fetch_latest_release_meta(repo, proxy.as_deref())?;
 
-        if captr_core::update::is_newer_version(current_version, &tag_name) {
+        if apus_core::update::is_newer_version(current_version, &tag_name) {
             Ok(Some(ReleaseUpdateInfo { tag_name, html_url }))
         } else {
             Ok(None)
@@ -390,7 +390,7 @@ fn curl_get_text(url: &str, accept: &str, proxy: Option<&str>) -> Result<String,
         "-H",
         &format!("Accept: {accept}"),
         "-H",
-        "User-Agent: Captr",
+        "User-Agent: Apus",
     ]);
     if let Some(proxy_url) = proxy {
         cmd.args(["--proxy", proxy_url]);
@@ -448,7 +448,7 @@ fn fetch_latest_release_meta(
 fn tag_from_release_url(url: &str) -> Option<String> {
     let tag = url.trim().rsplit_once("/releases/tag/")?.1;
     let tag = tag.split(['?', '#', '/']).next()?;
-    captr_core::update::SemVer::parse(tag)?;
+    apus_core::update::SemVer::parse(tag)?;
     Some(tag.to_string())
 }
 
@@ -467,7 +467,7 @@ fn resolve_latest_tag_via_redirect(
         "-w",
         "%{url_effective}",
         "-A",
-        "Captr",
+        "Apus",
     ]);
     if let Some(proxy_url) = proxy {
         cmd.args(["--proxy", proxy_url]);
@@ -770,7 +770,7 @@ mod update_tests {
             "body": "Fixes \"tag_name\": \"v9.9.9\" parsing in nested text",
             "author": { "tag_name": "v8.8.8", "html_url": "https://evil.example" },
             "tag_name": "v0.0.5",
-            "html_url": "https://github.com/hengistchan/captr/releases/tag/v0.0.5"
+            "html_url": "https://github.com/hengistchan/apus/releases/tag/v0.0.5"
         }"#;
         assert_eq!(
             extract_top_level_json_string(sample, "tag_name").as_deref(),
@@ -778,7 +778,7 @@ mod update_tests {
         );
         assert_eq!(
             extract_top_level_json_string(sample, "html_url").as_deref(),
-            Some("https://github.com/hengistchan/captr/releases/tag/v0.0.5")
+            Some("https://github.com/hengistchan/apus/releases/tag/v0.0.5")
         );
     }
 
@@ -791,12 +791,12 @@ mod update_tests {
     #[test]
     fn release_redirect_url_yields_tag() {
         assert_eq!(
-            tag_from_release_url("https://github.com/hengistchan/captr/releases/tag/v0.0.13\n")
+            tag_from_release_url("https://github.com/hengistchan/apus/releases/tag/v0.0.13\n")
                 .as_deref(),
             Some("v0.0.13")
         );
         assert_eq!(
-            tag_from_release_url("https://github.com/hengistchan/captr/releases"),
+            tag_from_release_url("https://github.com/hengistchan/apus/releases"),
             None
         );
         assert_eq!(

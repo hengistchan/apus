@@ -3,7 +3,7 @@
 //! recording region setup).
 //!
 //! ## Module Contract
-//! - Entrypoint: [`overlay_host`] mounted once inside [`crate::CaptrApp`].
+//! - Entrypoint: [`overlay_host`] mounted once inside [`crate::ApusApp`].
 //! - Subscribes to [`AppBridge::overlay_session`] and spawns one borderless
 //!   `WindowKind::Overlay` window per captured display (`WindowLevel::AboveDock`,
 //!   `Workspaces::All`, `transparent: true`, `shadow: false`, `activate: false`,
@@ -19,7 +19,7 @@ pub mod text_edit;
 pub mod toast;
 pub mod toolbar;
 
-use captr_core::coords::LogicalPoint;
+use apus_core::coords::LogicalPoint;
 use nsh_core::desktop::{WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, window as desktop_window};
@@ -104,7 +104,7 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
                 let bridge_close = bridge.clone();
 
                 desktop_window()
-                    .id(format!("captr-overlay-{session_id}-{}", frame.display.id))
+                    .id(format!("apus-overlay-{session_id}-{}", frame.display.id))
                     .kind(WindowKind::Overlay)
                     .default_position(WindowPosition::At(point(
                         px(bounds.x as f32),
@@ -339,13 +339,13 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
 mod tests {
     use std::sync::Arc;
 
-    use captr_core::annotation::{AnnotationShape, AnnotationTool};
-    use captr_core::capture::CapturePhase;
-    use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
-    use captr_core::image::RgbaColor;
-    use captr_core::settings::{AppSettings, LanguagePreference};
-    use captr_core::window::{WindowInfo, WindowSnapshot};
-    use captr_platform::CapturedFrame;
+    use apus_core::annotation::{AnnotationShape, AnnotationTool};
+    use apus_core::capture::CapturePhase;
+    use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
+    use apus_core::image::RgbaColor;
+    use apus_core::settings::{AppSettings, LanguagePreference};
+    use apus_core::window::{WindowInfo, WindowSnapshot};
+    use apus_platform::CapturedFrame;
     use nsh_core::prelude::Component;
     use nsh_engine::EngineConfig;
     use nsh_testing::Headless;
@@ -376,7 +376,7 @@ mod tests {
             id: 7,
             owner_pid: 999,
             owner_name: "Safari".to_string(),
-            title: "Captr".to_string(),
+            title: "Apus".to_string(),
             bounds: LogicalRect::new(50.0, 40.0, 200.0, 150.0),
             layer: 0,
             is_on_screen: true,
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn overlay_ocr_enter_deselect_all_and_auto_deselect() -> Result<(), Box<dyn std::error::Error>>
     {
-        use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
+        use apus_core::ocr::{NormalizedTextBlock, OcrLayerState};
         use nsh_core::prelude::{Scope, text};
 
         struct OcrFlowHarness;
@@ -912,12 +912,12 @@ mod tests {
         use std::sync::Mutex;
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-        use captr_core::annotation::{MosaicDrawMode, MosaicStyle, ShapeFillMode};
+        use apus_core::annotation::{MosaicDrawMode, MosaicStyle, ShapeFillMode};
         use nsh_core::prelude::{Scope, text};
 
         static SHARED_SAVE_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
         let tmp = std::env::temp_dir().join(format!(
-            "captr-overlay-autosave-{}",
+            "apus-overlay-autosave-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())

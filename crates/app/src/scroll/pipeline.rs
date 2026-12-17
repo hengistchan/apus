@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
-use captr_core::image::RgbaImageData;
-use captr_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
-use captr_platform::PlatformServices;
+use apus_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
+use apus_core::image::RgbaImageData;
+use apus_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
+use apus_platform::PlatformServices;
 
 use crate::bridge::SharedSettings;
 use crate::theme::metrics;
@@ -148,7 +148,7 @@ impl ScrollPipeline {
         let latest_bg = Arc::clone(&latest_progress);
 
         let spawn_res = std::thread::Builder::new()
-            .name("captr-scroll-worker".to_string())
+            .name("apus-scroll-worker".to_string())
             .spawn(move || {
                 run_scroll_worker(
                     services,
@@ -241,12 +241,12 @@ fn run_scroll_worker(
     let capturer = Arc::clone(&services.capturer);
     let own_pid = i32::try_from(std::process::id()).ok();
 
-    // Prefer push-based SCStream (excludes Captr's own guide & HUD windows).
+    // Prefer push-based SCStream (excludes Apus's own guide & HUD windows).
     // Fall back to periodic region capture if streaming is unavailable.
     let stream = match capturer.start_region_stream(display_id, phys_rect, own_pid) {
         Ok(stream) => {
             tracing::info!(
-                target: "captr::scroll",
+                target: "apus::scroll",
                 display_id,
                 w = phys_rect.width,
                 h = phys_rect.height,
@@ -256,7 +256,7 @@ fn run_scroll_worker(
         }
         Err(err) => {
             tracing::warn!(
-                target: "captr::scroll",
+                target: "apus::scroll",
                 error = %err,
                 "SCStream unavailable, falling back to region polling"
             );
@@ -572,7 +572,7 @@ fn unique_scroll_save_path(dir: &Path, now: SystemTime) -> PathBuf {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let (year, month, day, hour, min, sec) = utc_ymdhms(secs);
-    let stem = format!("Captr-Scroll-{year:04}-{month:02}-{day:02}-{hour:02}{min:02}{sec:02}");
+    let stem = format!("Apus-Scroll-{year:04}-{month:02}-{day:02}-{hour:02}{min:02}{sec:02}");
     let first = dir.join(format!("{stem}.png"));
     if !first.exists() {
         return first;

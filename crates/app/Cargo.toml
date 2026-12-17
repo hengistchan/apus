@@ -1,6 +1,6 @@
 [package]
-name = "captr-app"
-description = "Captr desktop screenshot application built with NSH"
+name = "apus-app"
+description = "Apus desktop screenshot application built with NSH"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,8 +9,8 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-captr-core.workspace = true
-captr-platform.workspace = true
+apus-core.workspace = true
+apus-platform.workspace = true
 nsh-base.workspace = true
 nsh-core.workspace = true
 nsh-engine.workspace = true

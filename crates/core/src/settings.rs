@@ -555,7 +555,7 @@ impl Hotkey {
     }
 }
 
-/// Appearance theme preference for Captr's outer chrome (Preferences window).
+/// Appearance theme preference for Apus's outer chrome (Preferences window).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreference {
     /// Follow the operating system appearance.
@@ -731,7 +731,7 @@ impl LanguagePreference {
     }
 }
 
-/// Persisted Captr user preferences.
+/// Persisted Apus user preferences.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
     /// Global shortcut used to trigger capture.
@@ -965,7 +965,7 @@ impl AppSettings {
     #[must_use]
     pub fn to_config_string(&self) -> String {
         let mut out = format!(
-            "# Captr user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\ndiagnostics_enabled={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\n",
+            "# Apus user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\ndiagnostics_enabled={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\n",
             self.capture_hotkey.id(),
             self.record_hotkey.id(),
             self.save_location.id(),

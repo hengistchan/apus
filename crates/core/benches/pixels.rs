@@ -1,16 +1,16 @@
-//! Micro-benchmarks for Captr's pixel and rasterization hot paths
-//! (run with `cargo bench -p captr-core`).
+//! Micro-benchmarks for Apus's pixel and rasterization hot paths
+//! (run with `cargo bench -p apus-core`).
 
 use std::hint::black_box;
 use std::time::Duration;
 
-use captr_core::annotation::{AnnotationShape, ShapeFillMode, composite_annotations};
-use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalPoint, PhysicalRect, PhysicalSize};
-use captr_core::image::{
+use apus_core::annotation::{AnnotationShape, ShapeFillMode, composite_annotations};
+use apus_core::coords::{LogicalPoint, LogicalRect, PhysicalPoint, PhysicalRect, PhysicalSize};
+use apus_core::image::{
     PixelFormat, RgbaColor, RgbaImageData, bgra_to_rgba_vec, crop_to_rgba,
     downsample_rgba_lanczos3, extract_loupe_grid_with_format, rgba_to_bgra,
 };
-use captr_core::scroll::ScrollStitcher;
+use apus_core::scroll::ScrollStitcher;
 use criterion::{Criterion, criterion_group, criterion_main};
 
 /// Deterministic pseudo-random pixel buffer (no `rand` dependency).

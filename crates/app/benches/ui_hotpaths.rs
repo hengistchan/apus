@@ -1,20 +1,20 @@
-//! Micro-benchmarks for `captr-app` UI & hybrid compositing hot paths
-//! (run with `cargo bench -p captr-app`).
+//! Micro-benchmarks for `apus-app` UI & hybrid compositing hot paths
+//! (run with `cargo bench -p apus-app`).
 
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use captr_app::bridge::AppBridge;
-use captr_app::overlay::blur_preview::composite_annotations_hybrid;
-use captr_app::recording::preview::{CompletedRecording, recording_preview_content};
-use captr_app::settings::preferences_content;
-use captr_app::theme::SurfaceTheme;
-use captr_core::annotation::AnnotationShape;
-use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalSize};
-use captr_core::image::{PixelFormat, RgbaImageData};
-use captr_core::recording::RecordingFormat;
-use captr_core::settings::{AppSettings, LanguagePreference, ThemePreference};
+use apus_app::bridge::AppBridge;
+use apus_app::overlay::blur_preview::composite_annotations_hybrid;
+use apus_app::recording::preview::{CompletedRecording, recording_preview_content};
+use apus_app::settings::preferences_content;
+use apus_app::theme::SurfaceTheme;
+use apus_core::annotation::AnnotationShape;
+use apus_core::coords::{LogicalPoint, LogicalRect, PhysicalSize};
+use apus_core::image::{PixelFormat, RgbaImageData};
+use apus_core::recording::RecordingFormat;
+use apus_core::settings::{AppSettings, LanguagePreference, ThemePreference};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use nsh_core::prelude::{Component, IntoElement, NoEvent, Scope};
 use nsh_engine::EngineConfig;
@@ -47,7 +47,7 @@ impl Component for BenchPreviewFixture {
         });
         let rec = CompletedRecording {
             session_id: 1,
-            temp_path: PathBuf::from("/tmp/captr-bench-nonexistent.mp4"),
+            temp_path: PathBuf::from("/tmp/apus-bench-nonexistent.mp4"),
             format: RecordingFormat::Mp4,
             duration_secs: 5,
             scale_factor: 2.0,

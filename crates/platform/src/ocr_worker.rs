@@ -5,12 +5,12 @@
 
 use std::io::{self, Read, Write};
 
-use captr_core::coords::{LogicalRect, PhysicalSize};
+use apus_core::coords::{LogicalRect, PhysicalSize};
 
 use crate::error::PlatformError;
 use crate::traits::OcrBlock;
 
-/// Command-line flag that launches `captr-app` in isolated Vision OCR worker mode.
+/// Command-line flag that launches `apus-app` in isolated Vision OCR worker mode.
 pub const VISION_WORKER_FLAG: &str = "--vision-worker";
 
 const REQ_MAGIC: [u8; 4] = *b"CVOW";
@@ -279,7 +279,7 @@ mod tests {
 
         let blocks = vec![
             OcrBlock {
-                text: "你好 Captr 🚀".to_string(),
+                text: "你好 Apus 🚀".to_string(),
                 normalized_bounds: LogicalRect::new(0.1, 0.2, 0.3, 0.4),
                 confidence: 0.97,
             },

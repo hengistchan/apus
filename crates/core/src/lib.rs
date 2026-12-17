@@ -1,4 +1,4 @@
-//! Pure Rust domain logic for Captr.
+//! Pure Rust domain logic for Apus.
 //!
 //! This crate intentionally has **zero** dependencies on GPUI or OS-specific
 //! frameworks so that all coordinate conversions, selection state machines,

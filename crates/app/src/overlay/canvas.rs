@@ -6,16 +6,16 @@
 //! - In-selection OCR text-box highlights & drag marquee
 //! - 11×11 magnified pixel loupe with crosshair & HEX/RGB/HSL readout
 
-use captr_core::annotation::{
+use apus_core::annotation::{
     AnnotationShape, AnnotationTool, ShapeFillMode, arrow_head_wings,
     compute_loupe_layout_with_insets, contrasting_ink,
 };
-use captr_core::capture::CapturePhase;
-use captr_core::coords::{
+use apus_core::capture::CapturePhase;
+use apus_core::coords::{
     LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalSize, SafeAreaInsets,
 };
-use captr_core::image::{PixelFormat, RgbaColor, extract_loupe_grid_with_format};
-use captr_core::ocr::OcrLayerState;
+use apus_core::image::{PixelFormat, RgbaColor, extract_loupe_grid_with_format};
+use apus_core::ocr::OcrLayerState;
 use nsh_core::canvas::{CanvasTextAlign, CanvasTextBaseline, FillRule, LineCap, LineJoin};
 use nsh_core::prelude::{Bounds, Hsla, Painter, Radians, point, px, rgba, size};
 
@@ -543,7 +543,7 @@ fn paint_annotation(mut p: Painter, shape: &AnnotationShape) -> Painter {
         | AnnotationShape::BlurBrush { .. }
         | AnnotationShape::Spotlight { .. } => {
             // Pixelate and Gaussian blur are rendered via `blur_preview` (Core Image
-            // GPU / `captr-core` compositor) so live previews match export pixel-for-pixel;
+            // GPU / `apus-core` compositor) so live previews match export pixel-for-pixel;
             // Spotlights are rendered collectively in `paint_spotlights`.
             p
         }

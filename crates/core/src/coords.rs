@@ -1,6 +1,6 @@
 //! Coordinate spaces, multi-monitor axis conversion, and Retina/DPI scaling.
 //!
-//! Captr standardizes all internal geometry on a **top-left origin** coordinate
+//! Apus standardizes all internal geometry on a **top-left origin** coordinate
 //! system (Y increases downward, measured in logical points), matching
 //! CoreGraphics (`CGDisplayBounds`, `CGWindowListCopyWindowInfo`) and GPUI.
 //!

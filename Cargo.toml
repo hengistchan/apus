@@ -10,13 +10,13 @@ members = [
 version = "0.0.13"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/hengistchan/captr"
-authors = ["Captr Contributors"]
+repository = "https://github.com/hengistchan/apus"
+authors = ["Apus Contributors"]
 rust-version = "1.100"
 
 [workspace.dependencies]
-captr-core = { path = "crates/core" }
-captr-platform = { path = "crates/platform" }
+apus-core = { path = "crates/core" }
+apus-platform = { path = "crates/platform" }
 
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 thiserror = "2.0"
@@ -25,7 +25,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # NSH UI framework (v0.10.0 — Pure Rust native AppKit backend)
-nsh-core = { version = "0.10.0", default-features = false }
+nsh-core = { version = "0.10.0", default-features = false, features = ["svg"] }
 nsh-base = { version = "0.10.0", default-features = false }
 nsh-engine = { version = "0.10.0", default-features = false }
 nsh-macros = "0.10.0"
@@ -156,7 +156,7 @@ panic = "abort"
 
 # Keep hot pixel, quantizer, and PNG compression crates at opt-level = 3 while
 # shrinking UI and control-plane code with opt-level = "z" + fat LTO.
-[profile.release.package.captr-core]
+[profile.release.package.apus-core]
 opt-level = 3
 
 [profile.release.package.png]
@@ -177,7 +177,7 @@ opt-level = 3
 [profile.release.package.crc32fast]
 opt-level = 3
 
-# Keep Captr workspace crates fast to compile in dev mode while optimizing
+# Keep Apus workspace crates fast to compile in dev mode while optimizing
 # pixel/PNG codecs so `cargo run` feels near-release fast on Retina displays.
 [profile.dev.package.png]
 opt-level = 3
@@ -197,8 +197,8 @@ opt-level = 3
 [profile.dev.package.crc32fast]
 opt-level = 3
 
-[profile.dev.package.captr-core]
+[profile.dev.package.apus-core]
 opt-level = 2
 
-[profile.dev.package.captr-platform]
+[profile.dev.package.apus-platform]
 opt-level = 2

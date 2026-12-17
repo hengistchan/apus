@@ -1,6 +1,6 @@
 [package]
-name = "captr-platform"
-description = "Cross-platform OS trait abstractions and macOS 15+ backend for Captr"
+name = "apus-platform"
+description = "Cross-platform OS trait abstractions and macOS 15+ backend for Apus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-captr-core.workspace = true
+apus-core.workspace = true
 ed25519-dalek.workspace = true
 png.workspace = true
 thiserror.workspace = true

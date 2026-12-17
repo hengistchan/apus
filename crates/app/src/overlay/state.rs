@@ -7,21 +7,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use captr_core::annotation::{
+use apus_core::annotation::{
     AnnotationHandle, AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool,
     MosaicDrawMode, MosaicStyle, ShapeFillMode, simplify_polyline,
 };
-use captr_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
-use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize, SafeAreaInsets};
-use captr_core::image::{
+use apus_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
+use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize, SafeAreaInsets};
+use apus_core::image::{
     PixelFormat, RgbaColor, RgbaImageData, bgra_to_rgba_vec, crop_to_rgba, sample_pixel_with_format,
 };
-use captr_core::ocr::{NormalizedTextBlock, OcrLayerState};
-use captr_core::pin::PinState;
-use captr_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
-use captr_core::selection::{ResizeHandle, SelectionHit};
-use captr_core::window::WindowSnapshot;
-use captr_platform::{CapturedFrame, PermissionStatus, save_rgba_as_png};
+use apus_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use apus_core::pin::PinState;
+use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
+use apus_core::selection::{ResizeHandle, SelectionHit};
+use apus_core::window::WindowSnapshot;
+use apus_platform::{CapturedFrame, PermissionStatus, save_rgba_as_png};
 use nsh_core::prelude::{
     Cursor, KeyEvent, Owner, Signal, SignalEquals, blocking, signal, signal_with, spawn, timer,
 };
@@ -30,7 +30,7 @@ use super::blur_preview::{BlurPreviewState, BlurPreviewTexture, composite_annota
 use crate::bridge::{AppBridge, OverlayMode, timestamp_filename};
 use crate::i18n::{fmt_copied_hex, fmt_copied_text, resolve_language, strings};
 
-/// Preset annotation color palette matching Captr's monochrome + high-signal accents.
+/// Preset annotation color palette matching Apus's monochrome + high-signal accents.
 pub const COLOR_PALETTE: &[RgbaColor] = &[
     RgbaColor::new(239, 68, 68, 255),   // Red (#EF4444)
     RgbaColor::new(245, 158, 11, 255),  // Amber (#F59E0B)
@@ -122,7 +122,7 @@ pub fn format_hsl(color: RgbaColor) -> String {
 /// suitable for `nsh_core::element::ImageSrc::rgba`.
 ///
 /// Reuses `PixelFormat::Rgba8` bytes directly without a swizzle pass, and
-/// delegates `PixelFormat::Bgra8` conversion to `captr_core`'s parallel
+/// delegates `PixelFormat::Bgra8` conversion to `apus_core`'s parallel
 /// swizzle helper.
 #[must_use]
 pub fn frame_to_rgba_arc(frame: &CapturedFrame) -> Arc<[u8]> {
@@ -1369,7 +1369,7 @@ impl OverlayController {
         };
         let _ = self
             .bridge
-            .save_rgba_auto_png("Captr", img.size, Arc::from(img.rgba));
+            .save_rgba_auto_png("Apus", img.size, Arc::from(img.rgba));
         self.bridge.close_overlay();
     }
 
@@ -1384,7 +1384,7 @@ impl OverlayController {
         };
         let bridge = self.bridge.clone();
         let bridge_task = bridge.clone();
-        let default_name = timestamp_filename("Captr", "png");
+        let default_name = timestamp_filename("Apus", "png");
         bridge.close_overlay();
         bridge.spawn_detached(async move {
             let chosen: Option<PathBuf> = match bridge_task
@@ -1424,7 +1424,7 @@ impl OverlayController {
             self.display.bounds.x + sel.rect().x,
             self.display.bounds.y + sel.rect().y,
         );
-        let pin_state = PinState::new(captr_core::coords::LogicalSize::new(
+        let pin_state = PinState::new(apus_core::coords::LogicalSize::new(
             sel.rect().width,
             sel.rect().height,
         ));
@@ -1900,7 +1900,7 @@ pub fn normalize_signed_rect(rect: LogicalRect) -> LogicalRect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use captr_core::coords::LogicalRect;
+    use apus_core::coords::LogicalRect;
 
     #[test]
     fn bgra_swizzle_produces_exact_rgba_bytes() {
@@ -1954,8 +1954,8 @@ mod tests {
     #[test]
     fn new_overlay_defaults_mosaic_draw_mode_to_area_and_copy_clears_select_all()
     -> Result<(), Box<dyn std::error::Error>> {
-        use captr_core::settings::AppSettings;
-        use captr_core::window::WindowSnapshot;
+        use apus_core::settings::AppSettings;
+        use apus_core::window::WindowSnapshot;
         use nsh_core::prelude::{
             Component, Interactive, IntoElement, NoEvent, ParentElement, Scope, Styled, px, text,
             view,
@@ -2061,8 +2061,8 @@ mod tests {
     #[test]
     fn multi_display_lock_and_size_presets_work_headless() -> Result<(), Box<dyn std::error::Error>>
     {
-        use captr_core::settings::AppSettings;
-        use captr_core::window::WindowInfo;
+        use apus_core::settings::AppSettings;
+        use apus_core::window::WindowInfo;
         use nsh_core::prelude::{
             Component, Interactive, IntoElement, NoEvent, ParentElement, Scope, Styled, px, text,
             view,

@@ -1,6 +1,6 @@
 //! Visual keycap reference tab for Capture Overlay and Smart Pin shortcuts.
 
-use captr_core::settings::ThemePreference;
+use apus_core::settings::ThemePreference;
 use nsh_core::prelude::{
     AnyElement, IntoElement, ParentElement, Signal, Styled, dynamic, px, text, view,
 };

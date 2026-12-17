@@ -1,27 +1,27 @@
-//! Captr desktop application entry point (NSH v0.10.0 Pure Rust mode).
+//! Apus desktop application entry point (NSH v0.10.0 Pure Rust mode).
 //!
-//! Launches Captr as a macOS menu-bar Accessory app (`ActivationPolicy::Accessory`)
+//! Launches Apus as a macOS menu-bar Accessory app (`ActivationPolicy::Accessory`)
 //! using `nsh-platform-macos` (AppKit + Core Animation + CoreText), initializes
 //! privacy-respecting diagnostics, reaps stale recording temp files off-thread,
-//! and hands control to [`captr_app::captr_root`].
+//! and hands control to [`apus_app::apus_root`].
 
 use std::process::ExitCode;
 use std::time::Duration;
 
-use captr_app::bridge::SharedSettings;
-use captr_app::diagnostics;
+use apus_app::bridge::SharedSettings;
+use apus_app::diagnostics;
 #[cfg(target_os = "macos")]
-use captr_app::theme::to_nsh_appearance;
+use apus_app::theme::to_nsh_appearance;
 
 fn main() -> ExitCode {
     if std::env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == captr_platform::VISION_WORKER_FLAG)
+        .is_some_and(|arg| arg == apus_platform::VISION_WORKER_FLAG)
     {
-        return captr_platform::run_vision_worker();
+        return apus_platform::run_vision_worker();
     }
 
-    captr_platform::enable_vision_worker_subprocess();
+    apus_platform::enable_vision_worker_subprocess();
 
     let initial_settings = SharedSettings::load_default().get();
     let _diagnostics_guard = diagnostics::init(initial_settings.diagnostics_enabled);
@@ -35,8 +35,8 @@ fn main() -> ExitCode {
         use nsh_platform_macos::{ActivationPolicy, AppOptions, AppSource, Limits, run_app};
 
         let options = AppOptions {
-            app_id: "com.captr.app".to_string(),
-            title: "Captr".to_string(),
+            app_id: "com.apus.app".to_string(),
+            title: "Apus".to_string(),
             activation_policy: ActivationPolicy::Accessory,
             keep_alive_on_close: true,
             appearance: to_nsh_appearance(initial_settings.theme),
@@ -46,19 +46,19 @@ fn main() -> ExitCode {
             ..AppOptions::default()
         };
 
-        let exit = run_app(AppSource::Rust(captr_app::captr_root()), options);
-        captr_platform::shutdown_vision_worker();
+        let exit = run_app(AppSource::Rust(apus_app::apus_root()), options);
+        apus_platform::shutdown_vision_worker();
         exit
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        tracing::error!("Captr NSH desktop runner currently supports macOS only");
+        tracing::error!("Apus NSH desktop runner currently supports macOS only");
         ExitCode::FAILURE
     }
 }
 
-/// Removes stale `captr-recording-*`, `captr-trimmed-*`, and `captr-prebaked-*`
+/// Removes stale `apus-recording-*`, `apus-trimmed-*`, and `apus-prebaked-*`
 /// temp files older than 24 hours from the OS temp directory.
 fn cleanup_stale_recording_temp_files() {
     let max_age = Duration::from_secs(24 * 60 * 60);
@@ -71,9 +71,9 @@ fn cleanup_stale_recording_temp_files() {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("captr-recording-")
-            && !name_str.starts_with("captr-trimmed-")
-            && !name_str.starts_with("captr-prebaked-")
+        if !name_str.starts_with("apus-recording-")
+            && !name_str.starts_with("apus-trimmed-")
+            && !name_str.starts_with("apus-prebaked-")
         {
             continue;
         }

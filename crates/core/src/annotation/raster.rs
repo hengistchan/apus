@@ -212,7 +212,7 @@ pub fn composite_annotations(
                 draw_vector_number(image, cx, cy, phys_r, *number, contrasting_ink(*color));
             }
             AnnotationShape::Text { .. } => {
-                // Rasterized via `captr-platform::TextRasterizer` for native OS
+                // Rasterized via `apus-platform::TextRasterizer` for native OS
                 // typography (full Unicode, CJK, and Emoji support).
             }
         }

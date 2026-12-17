@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use captr_core::recording::{RecordingFormat, TrimRange, default_recording_filename};
-use captr_platform::{
+use apus_core::recording::{RecordingFormat, TrimRange, default_recording_filename};
+use apus_platform::{
     GifExportOptions, export_mp4_to_gif, open_file_in_default_app, trim_recording,
 };
 use nsh_core::prelude::{blocking, open_path, reveal_path, timer};
@@ -204,7 +204,7 @@ impl PreviewController {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let pid = std::process::id();
-        let dst = std::env::temp_dir().join(format!("captr-prebaked-{pid}-{ts}-{seq}.gif"));
+        let dst = std::env::temp_dir().join(format!("apus-prebaked-{pid}-{ts}-{seq}.gif"));
 
         self.prebaked_gif.set(PrebakedGifState::Running {
             seq,
@@ -635,7 +635,7 @@ impl PreviewController {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let trimmed_path = std::env::temp_dir().join(format!("captr-trimmed-{ts}.mp4"));
+        let trimmed_path = std::env::temp_dir().join(format!("apus-trimmed-{ts}.mp4"));
         let ctrl = self.clone();
         self.spawn_in_window(async move {
             let trimmed_bg = trimmed_path.clone();
@@ -725,7 +725,7 @@ mod tests {
 
     #[test]
     fn temp_file_registry_retains_trimmed_copy_and_cleans_original() {
-        let dir = std::env::temp_dir().join(format!("captr-test-reg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("apus-test-reg-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let original = dir.join("orig.mp4");
         let trimmed = dir.join("trimmed.mp4");

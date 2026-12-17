@@ -1,6 +1,6 @@
 [package]
-name = "captr-core"
-description = "Pure Rust domain logic for Captr (coordinates, DPI scaling, selection, Smart Snap hit-testing)"
+name = "apus-core"
+description = "Pure Rust domain logic for Apus (coordinates, DPI scaling, selection, Smart Snap hit-testing)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

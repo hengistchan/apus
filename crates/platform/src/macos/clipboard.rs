@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use captr_core::coords::PhysicalSize;
+use apus_core::coords::PhysicalSize;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,

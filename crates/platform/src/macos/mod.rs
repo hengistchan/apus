@@ -1,4 +1,4 @@
-//! macOS 15+ native backend for `captr-platform`.
+//! macOS 15+ native backend for `apus-platform`.
 //!
 //! Implements:
 //! - `ScreenCaptureKit` parallel multi-display capture & hardware-encoded recording

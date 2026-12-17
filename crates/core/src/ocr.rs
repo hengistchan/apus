@@ -29,7 +29,7 @@ pub struct OcrTextBox {
 }
 
 /// Converts a bottom-left normalized `[0.0, 1.0]` bounding box (such as Apple
-/// Vision's `VNRecognizedTextObservation.boundingBox`) into Captr's top-left
+/// Vision's `VNRecognizedTextObservation.boundingBox`) into Apus's top-left
 /// normalized `[0.0, 1.0]` coordinate space.
 #[must_use]
 pub fn vision_normalized_to_top_left(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {

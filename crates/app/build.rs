@@ -1,7 +1,7 @@
-//! Build-time SVG-to-alpha-mask rasterizer for Captr's monochrome UI icons.
+//! Build-time SVG-to-alpha-mask rasterizer for Apus's monochrome UI icons.
 //!
 //! Rasterizing the small catalog of static Lucide icons at build time lets
-//! `captr-app` disable NSH's runtime `svg` (`resvg`, `tiny-skia`, `roxmltree`,
+//! `apus-app` disable NSH's runtime `svg` (`resvg`, `tiny-skia`, `roxmltree`,
 //! `simplecss`) feature completely while preserving identical 2x Retina
 //! antialiased vector strokes and dynamic runtime tinting.
 
@@ -266,14 +266,14 @@ fn run() -> Result<(), String> {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#FFFFFF"/></svg>"##,
     )?;
 
-    // 18x18pt macOS menu bar tray icon rasterized at 2x Retina (36x36px).
+    // 18x18pt macOS menu bar tray swift icon rasterized at 2x Retina (36x36px).
     write_mask(
         &masks_dir,
         &mut code,
         "TRAY_VIEWFINDER",
         36,
         36,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6"/><path d="M12 2.5h2.5a1 1 0 0 1 1 1V6"/><path d="M15.5 12v2.5a1 1 0 0 1-1 1H12"/><path d="M6 15.5H3.5a1 1 0 0 1-1-1V12"/><path d="M9 7v4"/><path d="M7 9h4"/></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18"><path fill="#FFFFFF" d="M16.4 6.6C14.8 5.5 13 5.3 11.4 5.8C9.2 3.2 6.4 1.9 3.8 1.8C6.2 3.8 7.4 6 7.4 8.1C5 8.8 3 9.6 1.6 10.4L4.8 11.3L2.5 13.8C4.6 12.7 6.4 11.8 7.9 11.3C9.2 13.2 9.8 14.8 10.2 16.2C12 13.8 12.8 11 12.6 8.6C14 8.2 15.3 7.5 16.4 6.6Z"/></svg>"##,
     )?;
 
     let out_rs = out_dir.join("icon_masks.rs");
@@ -286,6 +286,6 @@ fn run() -> Result<(), String> {
 
 fn main() {
     if let Err(err) = run() {
-        panic!("captr-app build.rs failed: {err}");
+        panic!("apus-app build.rs failed: {err}");
     }
 }

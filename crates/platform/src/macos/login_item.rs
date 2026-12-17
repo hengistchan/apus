@@ -63,7 +63,7 @@ impl LaunchAtLoginProvider for MacLaunchAtLoginProvider {
             "unknown SMAppService error".to_string()
         };
         Err(PlatformError::Backend(format!(
-            "Launch at Login update failed (requires installed Captr.app bundle): {message}"
+            "Launch at Login update failed (requires installed Apus.app bundle): {message}"
         )))
     }
 }

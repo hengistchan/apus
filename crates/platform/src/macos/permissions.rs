@@ -21,7 +21,7 @@ unsafe extern "C" {
 
 /// macOS implementation of [`PermissionChecker`].
 ///
-/// Follows Captr's progressive authorization policy:
+/// Follows Apus's progressive authorization policy:
 /// - Screen Recording is checked via `CGPreflightScreenCaptureAccess()` and
 ///   requested only when capture is triggered.
 /// - Accessibility (`AXUIElement`) is checked silently (`prompt = false`) and

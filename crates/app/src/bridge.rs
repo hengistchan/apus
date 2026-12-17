@@ -3,13 +3,13 @@
 //! Centralizes all command dispatch, reactive state (`Signal`), settings
 //! persistence (`SharedSettings`), NSH desktop integrations (Tray, Global
 //! Shortcuts, Clipboard, Save/Open Dialogs, Launch-at-Login), and
-//! `captr-platform` background orchestration.
+//! `apus-platform` background orchestration.
 //!
 //! ## Future TSX Extension Point
 //!
 //! All domain commands and reactive accessors live on [`AppBridge`] rather
 //! than inside individual views. When TSX views or community plugins are added
-//! in the future, a thin `#[native_module("captr/native")]` wrapper can bind
+//! in the future, a thin `#[native_module("apus/native")]` wrapper can bind
 //! directly to [`AppBridge`]'s methods and signals without rewriting any
 //! capture, annotation, OCR, pin, scroll, recording, or settings logic.
 
@@ -18,15 +18,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
-use captr_core::image::RgbaImageData;
-use captr_core::pin::{
+use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
+use apus_core::image::RgbaImageData;
+use apus_core::pin::{
     PinState, StuckOverlayTracker, clamp_pin_origin_to_displays, classify_pin_display_placement,
 };
-use captr_core::recording::RecordingOptions;
-use captr_core::settings::{AppSettings, Hotkey, HotkeyKey, ResolvedLanguage, ThemePreference};
-use captr_core::window::WindowSnapshot;
-use captr_platform::{
+use apus_core::recording::RecordingOptions;
+use apus_core::settings::{AppSettings, Hotkey, HotkeyKey, ResolvedLanguage, ThemePreference};
+use apus_core::window::WindowSnapshot;
+use apus_platform::{
     CapturedFrame, PermissionStatus, PlatformError, PlatformServices, default_services,
 };
 use nsh_core::element::Answer;
@@ -36,7 +36,7 @@ use nsh_core::element::desktop::{
 };
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::{
-    Owner, Signal, SignalEquals, blocking, effect, pick_paths, pick_save_path, set_clipboard_text,
+    Owner, Signal, SignalEquals, blocking, pick_paths, pick_save_path, set_clipboard_text,
     set_interval, signal, signal_with, spawn, try_os, untracked,
 };
 
@@ -57,14 +57,14 @@ fn tray_labels(
             format!("Record Screen ({})", record_hotkey.display_label()),
             "Preferences…",
             "Check for Updates…",
-            "Quit Captr",
+            "Quit Apus",
         ),
         ResolvedLanguage::ZhCn => (
             format!("截取区域 ({})", capture_hotkey.display_label()),
             format!("录制屏幕 ({})", record_hotkey.display_label()),
             "偏好设置…",
             "检查更新…",
-            "退出 Captr",
+            "退出 Apus",
         ),
     }
 }
@@ -180,7 +180,7 @@ impl SharedSettings {
                         tracing::warn!(
                             error = %err,
                             path = %path.display(),
-                            "failed to persist Captr settings"
+                            "failed to persist Apus settings"
                         );
                     }
                     if latest.load(Ordering::SeqCst) == target_rev {
@@ -227,7 +227,7 @@ fn default_config_path() -> Option<PathBuf> {
             PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
-                .join("Captr")
+                .join("Apus")
                 .join("settings.conf"),
         )
     }
@@ -236,7 +236,7 @@ fn default_config_path() -> Option<PathBuf> {
         Some(
             PathBuf::from(home)
                 .join(".config")
-                .join("captr")
+                .join("apus")
                 .join("settings.conf"),
         )
     }
@@ -540,14 +540,6 @@ impl AppBridge {
         apply_theme_preference(self.theme_pref.get_untracked());
         self.sync_global_shortcuts();
         self.sync_tray();
-        let bridge_appearance = self.clone();
-        Owner::detached().run(move || {
-            effect(move || {
-                let _ =
-                    crate::theme::resolve_is_dark(captr_core::settings::ThemePreference::System);
-                bridge_appearance.sync_tray();
-            });
-        });
         self.start_pin_watchdog();
 
         // Prewarm ScreenCaptureKit display metadata (when permitted) and Apple
@@ -703,17 +695,10 @@ impl AppBridge {
         Owner::detached().run(|| {
             set_tray(
                 tray()
-                    .icon(crate::icons::tint_mask(
-                        crate::icons::ICON_TRAY_VIEWFINDER,
-                        if crate::theme::resolve_is_dark(
-                            captr_core::settings::ThemePreference::System,
-                        ) {
-                            0xFFFF_FFFF
-                        } else {
-                            0x0000_00FF
-                        },
+                    .icon(nsh_core::element::ImageSrc::svg_markup(
+                        crate::icons::TRAY_APUS_SVG,
                     ))
-                    .tooltip("Captr")
+                    .tooltip("Apus")
                     .menu(menu),
             );
         });
@@ -804,7 +789,7 @@ impl AppBridge {
     pub fn close_overlay(&self) {
         self.locked_display.set(None);
         self.overlay_session.set(None);
-        captr_platform::schedule_memory_relief();
+        apus_platform::schedule_memory_relief();
     }
 
     /// Registers a live Smart Pin [`WindowRef`] for watchdog bounds probing.
@@ -918,7 +903,7 @@ impl AppBridge {
                     && transition.should_report
                 {
                     tracing::warn!(
-                        target: "captr::pin",
+                        target: "apus::pin",
                         os_version = %probe.os_version,
                         window_manager_present = probe.window_manager_present,
                         consecutive_hits = transition.consecutive_hits,
@@ -937,13 +922,13 @@ impl AppBridge {
     /// Invokes user-triggered Smart Pin recovery (tray `"Fix Unresponsive Pins"`).
     pub fn recover_unresponsive_pins(&self) {
         tracing::info!(
-            target: "captr::pin",
+            target: "apus::pin",
             "user triggered Fix Unresponsive Pins"
         );
         std::thread::spawn(move || {
             if let Err(err) = recover_unresponsive_pins_hook() {
                 tracing::warn!(
-                    target: "captr::pin",
+                    target: "apus::pin",
                     error = %err,
                     "failed to recover unresponsive Smart Pins"
                 );
@@ -986,7 +971,7 @@ impl AppBridge {
         };
         self.pins.update(|list| list.push(entry));
         tracing::info!(
-            target: "captr::pin",
+            target: "apus::pin",
             pin_id = id,
             x = clamped_origin.x,
             y = clamped_origin.y,
@@ -1021,7 +1006,7 @@ impl AppBridge {
         self.unregister_pin_window(pin_id);
         if removed {
             tracing::info!(
-                target: "captr::pin",
+                target: "apus::pin",
                 pin_id,
                 reason,
                 "pin_closed"
@@ -1029,7 +1014,7 @@ impl AppBridge {
             if now_empty && try_os().is_some() {
                 self.sync_tray();
             }
-            captr_platform::schedule_memory_relief();
+            apus_platform::schedule_memory_relief();
         }
     }
 
@@ -1061,7 +1046,7 @@ impl AppBridge {
     /// Dismisses the active Scroll Capture session.
     pub fn close_scroll(&self) {
         self.scroll_session.set(None);
-        captr_platform::schedule_memory_relief();
+        apus_platform::schedule_memory_relief();
     }
 
     /// Handles the global Record Screen shortcut: stops an active recording
@@ -1114,7 +1099,7 @@ impl AppBridge {
     /// Closes the active recording HUD or preview window.
     pub fn close_recording(&self) {
         self.recording_session.set(None);
-        captr_platform::schedule_memory_relief();
+        apus_platform::schedule_memory_relief();
     }
 
     /// Registers or clears the active Preferences [`WindowRef`] so re-opening
@@ -1153,7 +1138,7 @@ impl AppBridge {
     pub fn close_preferences(&self) {
         self.preferences_open.set(false);
         self.preferences_check_updates.set(false);
-        captr_platform::schedule_memory_relief();
+        apus_platform::schedule_memory_relief();
     }
 
     /// Copies plain UTF-8 text to the system clipboard via NSH's built-in clipboard API.
@@ -1162,7 +1147,7 @@ impl AppBridge {
     }
 
     /// Copies a raw straight RGBA8 image directly to the system clipboard via
-    /// `captr-platform` (`NSPasteboard`, avoiding temp-file PNG round-trips).
+    /// `apus-platform` (`NSPasteboard`, avoiding temp-file PNG round-trips).
     pub fn copy_rgba_image(&self, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
         let Some(services) = &self.services else {
             return Err("platform services unavailable".to_string());
@@ -1204,7 +1189,7 @@ impl AppBridge {
         let path = unique_timestamped_path(&dir, prefix, "png");
         let path_bg = path.clone();
         std::thread::spawn(move || {
-            if let Err(err) = captr_platform::save_rgba_as_png(&rgba, size, &path_bg) {
+            if let Err(err) = apus_platform::save_rgba_as_png(&rgba, size, &path_bg) {
                 tracing::error!(
                     error = %err,
                     path = %path_bg.display(),
@@ -1257,13 +1242,13 @@ fn probe_stuck_pin_overlay_hook(
     pin_frames: &[(u64, LogicalRect)],
 ) -> Option<PinStuckOverlayReport> {
     let all_rects: Vec<LogicalRect> = pin_frames.iter().map(|&(_, rect)| rect).collect();
-    if !captr_platform::probe_stuck_pin_overlay(&all_rects) {
+    if !apus_platform::probe_stuck_pin_overlay(&all_rects) {
         return None;
     }
 
     let mut affected_pin_ids: Vec<u64> = pin_frames
         .iter()
-        .filter(|&&(_, rect)| captr_platform::probe_stuck_pin_overlay(&[rect]))
+        .filter(|&&(_, rect)| apus_platform::probe_stuck_pin_overlay(&[rect]))
         .map(|&(id, _)| id)
         .collect();
     if affected_pin_ids.is_empty() {
@@ -1282,7 +1267,7 @@ fn probe_stuck_pin_overlay_hook(
 
 /// Hook for user-triggered recovery of unresponsive Smart Pins.
 fn recover_unresponsive_pins_hook() -> Result<(), String> {
-    captr_platform::recover_unresponsive_pins().map_err(|err| err.to_string())
+    apus_platform::recover_unresponsive_pins().map_err(|err| err.to_string())
 }
 
 impl Default for AppBridge {
@@ -1385,7 +1370,7 @@ pub fn hotkey_to_nsh_keystroke(hotkey: Hotkey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use captr_core::settings::HotkeyModifiers;
+    use apus_core::settings::HotkeyModifiers;
 
     #[test]
     fn hotkey_conversion_matches_nsh_shortcut_syntax() {
@@ -1419,7 +1404,7 @@ mod tests {
         assert!(en_rec.starts_with("Record Screen"));
         assert_eq!(en_prefs, "Preferences…");
         assert_eq!(en_upd, "Check for Updates…");
-        assert_eq!(en_quit, "Quit Captr");
+        assert_eq!(en_quit, "Quit Apus");
 
         let (zh_cap, zh_rec, zh_prefs, zh_upd, zh_quit) =
             tray_labels(ResolvedLanguage::ZhCn, cap, rec);
@@ -1427,13 +1412,13 @@ mod tests {
         assert!(zh_rec.starts_with("录制屏幕"));
         assert_eq!(zh_prefs, "偏好设置…");
         assert_eq!(zh_upd, "检查更新…");
-        assert_eq!(zh_quit, "退出 Captr");
+        assert_eq!(zh_quit, "退出 Apus");
     }
 
     #[test]
     fn start_recording_with_options_preserves_recording_options()
     -> Result<(), Box<dyn std::error::Error>> {
-        use captr_core::recording::{RecordingFormat, VideoCodec};
+        use apus_core::recording::{RecordingFormat, VideoCodec};
         use nsh_core::prelude::{
             Component, Interactive, IntoElement, NoEvent, Scope, Styled, view,
         };
@@ -1493,8 +1478,8 @@ mod tests {
         };
         use nsh_engine::EngineConfig;
 
-        let name = timestamp_filename("Captr-Pin", "png");
-        assert!(name.starts_with("Captr-Pin-"));
+        let name = timestamp_filename("Apus-Pin", "png");
+        assert!(name.starts_with("Apus-Pin-"));
         assert!(name.ends_with(".png"));
 
         struct AutoSaveFixture;
@@ -1504,7 +1489,7 @@ mod tests {
 
             fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
                 let tmp = std::env::temp_dir().join(format!(
-                    "captr-bridge-autosave-{}",
+                    "apus-bridge-autosave-{}",
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_nanos())
@@ -1516,7 +1501,7 @@ mod tests {
                 };
                 let bridge = AppBridge::headless(settings);
                 let rgba: Arc<[u8]> = vec![255_u8; 2 * 2 * 4].into();
-                let path = bridge.save_rgba_auto_png("Captr-Pin", PhysicalSize::new(2, 2), rgba);
+                let path = bridge.save_rgba_auto_png("Apus-Pin", PhysicalSize::new(2, 2), rgba);
                 assert!(path.starts_with(&tmp));
 
                 // Wait briefly for the background writer thread to flush the PNG.
@@ -1592,5 +1577,31 @@ mod tests {
             >()))
             .expect("headless start");
         app.wait_for("id:bridge-parity-verified").expect("verified");
+    }
+
+    #[test]
+    fn tray_apus_svg_is_valid_vector_and_rasterizes_cleanly() {
+        let raster_1x = nsh_core::svg::rasterize(crate::icons::TRAY_APUS_SVG.as_bytes(), 18)
+            .expect("tray SVG should rasterize at 1x");
+        assert_eq!(raster_1x.width, 18);
+        assert_eq!(raster_1x.height, 18);
+        assert!(
+            raster_1x
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0),
+            "1x vector tray icon should have visible alpha pixels"
+        );
+
+        let raster_2x = nsh_core::svg::rasterize(crate::icons::TRAY_APUS_SVG.as_bytes(), 36)
+            .expect("tray SVG should rasterize at 2x Retina");
+        assert_eq!(raster_2x.width, 36);
+        assert_eq!(raster_2x.height, 36);
+        assert!(
+            !nsh_core::element::ImageSrc::svg_markup(crate::icons::TRAY_APUS_SVG).is_empty(),
+            "svg_markup ImageSrc must be non-empty"
+        );
     }
 }

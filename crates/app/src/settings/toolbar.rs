@@ -1,6 +1,6 @@
 //! Toolbar customization tab: toggle visibility and reorder inline annotation tools.
 
-use captr_core::settings::ToolbarToolId;
+use apus_core::settings::ToolbarToolId;
 use nsh_core::prelude::{
     AnyElement, Interactive, IntoElement, ParentElement, Styled, dynamic, px, text, view,
 };

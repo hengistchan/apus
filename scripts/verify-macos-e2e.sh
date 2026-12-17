@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end macOS verification script for Captr release bundles:
-# 1. Builds the release Captr.app bundle via scripts/bundle-macos.sh and packs a zip.
+# End-to-end macOS verification script for Apus release bundles:
+# 1. Builds the release Apus.app bundle via scripts/bundle-macos.sh and packs a zip.
 # 2. Reports exact binary, icon, .app, and .zip sizes.
 # 3. Verifies ServiceManagement.framework is linked (prevents Launch-at-Login regression).
-# 4. Exercises `Captr --vision-worker` end-to-end with a real "HELLO" bitmap, measures
+# 4. Exercises `Apus --vision-worker` end-to-end with a real "HELLO" bitmap, measures
 #    worker memory (`footprint` / `ps`), and verifies the 25s idle auto-exit.
-# 5. Launches the main `Captr` binary briefly, samples startup/idle memory footprint,
+# 5. Launches the main `Apus` binary briefly, samples startup/idle memory footprint,
 #    and verifies zero zombie child processes.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "=== [1/4] Building Release Captr.app Bundle ==="
+echo "=== [1/4] Building Release Apus.app Bundle ==="
 ./scripts/bundle-macos.sh
 
-APP_DIR="$ROOT_DIR/target/bundle/Captr.app"
-BIN="$APP_DIR/Contents/MacOS/Captr"
+APP_DIR="$ROOT_DIR/target/bundle/Apus.app"
+BIN="$APP_DIR/Contents/MacOS/Apus"
 ICON="$APP_DIR/Contents/Resources/AppIcon.icns"
-ZIP_OUT="$ROOT_DIR/target/bundle/Captr-verify.zip"
+ZIP_OUT="$ROOT_DIR/target/bundle/Apus-verify.zip"
 
 rm -f "$ZIP_OUT"
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_OUT"
@@ -30,7 +30,7 @@ ZIP_BYTES="$(stat -f%z "$ZIP_OUT")"
 APP_KB="$(du -sk "$APP_DIR" | awk '{print $1}')"
 
 echo "=== Bundle Size Summary ($(uname -m)) ==="
-echo "  Binary (Captr):   $(du -sh "$BIN" | awk '{print $1}') (${BIN_BYTES} bytes)"
+echo "  Binary (Apus):   $(du -sh "$BIN" | awk '{print $1}') (${BIN_BYTES} bytes)"
 echo "  Icon (.icns):     $(du -sh "$ICON" | awk '{print $1}') (${ICON_BYTES} bytes)"
 echo "  App Bundle:       $(du -sh "$APP_DIR" | awk '{print $1}') (${APP_KB} KiB)"
 echo "  Release ZIP:      $(du -sh "$ZIP_OUT" | awk '{print $1}') (${ZIP_BYTES} bytes)"
@@ -136,14 +136,14 @@ if rc != 0:
 PYEOF
 
 echo "=== [4/4] Main Process Startup & Post-Prewarm Memory Footprint ==="
-"$BIN" >/tmp/captr-e2e-main.log 2>&1 &
+"$BIN" >/tmp/apus-e2e-main.log 2>&1 &
 MAIN_PID=$!
 
 sample_main() {
     local label="$1"
     if ! kill -0 "$MAIN_PID" 2>/dev/null; then
         echo "  [${label}] main process exited early"
-        cat /tmp/captr-e2e-main.log || true
+        cat /tmp/apus-e2e-main.log || true
         return 0
     fi
     local ps_line

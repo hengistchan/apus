@@ -1,6 +1,6 @@
 <div align="center">
 
-# Captr
+# Apus
 
 **Snap, record, annotate, extract text, and pin — in a blink.**
 
@@ -15,17 +15,17 @@ Crafted for macOS 15+ today, architected cleanly for Windows, Linux, and future 
 
 <br/>
 
-<img src="./docs/assets/hero.jpg" alt="Captr — Snap, Record, Annotate & Pin at 120fps" width="860" />
+<img src="./docs/assets/hero.jpg" alt="Apus — Snap, Record, Annotate & Pin at 120fps" width="860" />
 
 </div>
 
 ---
 
-## Why Captr?
+## Why Apus?
 
 Most capture tools either feel sluggish (Electron wrappers, heavy standalone editor windows) or lock everyday essentials like screen recording, scrolling capture, offline OCR, and floating pins behind paywalls.
 
-**Captr** lives quietly in your menu bar with zero Dock clutter. Hit one hotkey to freeze every monitor at native Retina sharpness or start a hardware-accelerated MP4 / GIF screen recording. Snap to any window at 120fps, annotate with vector shapes or smooth Gaussian blur, stitch long scrolling pages, extract text with offline Apple Vision OCR, or pin a capture right on top of your workspace — all without ever leaving the screen you're working on.
+**Apus** lives quietly in your menu bar with zero Dock clutter. Hit one hotkey to freeze every monitor at native Retina sharpness or start a hardware-accelerated MP4 / GIF screen recording. Snap to any window at 120fps, annotate with vector shapes or smooth Gaussian blur, stitch long scrolling pages, extract text with offline Apple Vision OCR, or pin a capture right on top of your workspace — all without ever leaving the screen you're working on.
 
 ---
 
@@ -41,31 +41,31 @@ Press `⌘⇧R` (or pick **Record Screen** from the menu bar) to select any wind
 
 ### 🎯 Instant Multi-Monitor Capture & Smart Snap
 - **Per-Display Retina Freeze**: Captures all connected displays in parallel via `ScreenCaptureKit` at each screen's native `backingScaleFactor` — no blurry scaling on mixed 1x/2x setups, no stale cursor baked in.
-- **120fps Window & UI-Element Snap**: Window geometry is snapshotted once at trigger time for zero-latency hovering. Enable optional Accessibility (`AXUIElement`) snap in Preferences for button-level precision — Captr degrades gracefully when it's off.
+- **120fps Window & UI-Element Snap**: Window geometry is snapshotted once at trigger time for zero-latency hovering. Enable optional Accessibility (`AXUIElement`) snap in Preferences for button-level precision — Apus degrades gracefully when it's off.
 - **GPU-Rendered Circular Pixel Loupe**: Anti-aliased circular magnifier with a high-contrast outer-black / inner-white reticle, monospace `#HEX (x, y)` readout, automatic 4-quadrant edge flipping, and one-key color copying (`C`).
 
 <div align="center">
-  <img src="./docs/assets/smart-snap-loupe.png" alt="Captr Smart Snap and Circular Pixel Loupe" width="820" />
+  <img src="./docs/assets/smart-snap-loupe.png" alt="Apus Smart Snap and Circular Pixel Loupe" width="820" />
 </div>
 
 ### ✏️ Lightweight Inline Toolbar & Full Annotation Suite
 No heavy standalone editor window. Everything sits in a compact frosted-glass capsule right beneath your selection — automatically flipping above or docking inside near screen edges, with customizable tool order in Preferences.
 
 <div align="center">
-  <img src="./docs/assets/annotations-toolbar.png" alt="Captr Inline Frosted-Glass Toolbar and Annotations" width="820" />
+  <img src="./docs/assets/annotations-toolbar.png" alt="Apus Inline Frosted-Glass Toolbar and Annotations" width="820" />
 </div>
 
 - **Rich Vector & Text Annotations**: Arrow, Rectangle, Ellipse, Line, Freehand Pen, Highlighter, Numbered Step markers, IME-aware Text, and Spotlight cutouts — with preset colors, stroke widths (`S / M / L`), secondary drag/resize editing on committed shapes, and full Undo / Redo (`⌘Z` / `⌘⇧Z`).
 - **4-Way Redaction (Pixelate × Gaussian Blur, Area × Brush)**: Switch effortlessly between classic pixelated mosaic and smooth WeChat/Feishu-style Gaussian blur — either by dragging a region or painting freehand with a brush.
 
 ### 📜 Bidirectional Scrolling Screenshot
-Capture long web pages, chats, or code files seamlessly: `SCStream` streams live frames off the main thread while Captr's background `ScrollStitcher` aligns upward and downward scrolling automatically, then lets you save, copy, or pin the stitched result.
+Capture long web pages, chats, or code files seamlessly: `SCStream` streams live frames off the main thread while Apus's background `ScrollStitcher` aligns upward and downward scrolling automatically, then lets you save, copy, or pin the stitched result.
 
 ### 🔍 In-Selection Offline OCR
 Press `O` (or click **OCR**) to run Apple Vision (`VNRecognizeTextRequest`) completely offline in ~150ms. Text blocks light up directly on top of your frozen selection — click or drag-select across English, Simplified/Traditional Chinese, or code, and hit `⌘C` to copy.
 
 <div align="center">
-  <img src="./docs/assets/in-selection-ocr.png" alt="Captr In-Selection Offline OCR" width="820" />
+  <img src="./docs/assets/in-selection-ocr.png" alt="Apus In-Selection Offline OCR" width="820" />
 </div>
 
 ### 📌 Smart Pin-to-Screen
@@ -79,9 +79,9 @@ Press `P` to float any capture as a borderless, always-on-top reference window:
 A clean, bilingual (English / 简体中文, auto-following macOS locale) Preferences window with dark & light modes, live global hotkey switching, toolbar customization, custom save directory picker, **Launch at Login (`SMAppService`)**, **in-app Update Check**, and progressive privacy permission controls.
 
 <div align="center">
-  <img src="./docs/assets/preferences-general.png" alt="Captr General Preferences" width="405" />
+  <img src="./docs/assets/preferences-general.png" alt="Apus General Preferences" width="405" />
   &nbsp;
-  <img src="./docs/assets/preferences-permissions.png" alt="Captr Permissions Preferences" width="405" />
+  <img src="./docs/assets/preferences-permissions.png" alt="Apus Permissions Preferences" width="405" />
 </div>
 
 ---
@@ -114,13 +114,13 @@ A clean, bilingual (English / 简体中文, auto-following macOS locale) Prefere
 
 ### Install via Homebrew (Recommended · macOS 15+)
 ```bash
-brew tap hengistchan/captr https://github.com/hengistchan/captr
-brew trust hengistchan/captr   # required on Homebrew 7+
-brew install --cask captr
+brew tap hengistchan/apus https://github.com/hengistchan/apus
+brew trust hengistchan/apus   # required on Homebrew 7+
+brew install --cask apus
 ```
 To upgrade later:
 ```bash
-brew upgrade --cask captr
+brew upgrade --cask apus
 ```
 
 ### Build from Source
@@ -128,26 +128,26 @@ brew upgrade --cask captr
 - **Rust** toolchain (edition 2024)
 
 ```bash
-git clone https://github.com/hengistchan/captr.git
-cd captr
+git clone https://github.com/hengistchan/apus.git
+cd apus
 
 # Launch the menu-bar app
-cargo run -p captr-app
+cargo run -p apus-app
 ```
 
 ### Build a Standalone `.app` Bundle
 ```bash
-# Produces target/bundle/Captr.app (LSUIElement menu-bar app + ad-hoc signing)
+# Produces target/bundle/Apus.app (LSUIElement menu-bar app + ad-hoc signing)
 ./scripts/bundle-macos.sh
 ```
 
-> **Tip on Permissions**: Captr only asks for **Screen Recording** on first capture. **Accessibility** (for UI-element Smart Snap) and **Microphone** (for voice recording) are completely opt-in and only requested when you turn them on.
+> **Tip on Permissions**: Apus only asks for **Screen Recording** on first capture. **Accessibility** (for UI-element Smart Snap) and **Microphone** (for voice recording) are completely opt-in and only requested when you turn them on.
 
 ---
 
 ## Architecture
 
-Captr enforces a strict, clean crate DAG so platform backends stay isolated and domain logic stays 100% testable without a display server:
+Apus enforces a strict, clean crate DAG so platform backends stay isolated and domain logic stays 100% testable without a display server:
 
 ```text
 nsh.json        # NSH v0.10.0 app manifest (overlay & screenSaver window level policy, accessory mode, TSX extension hook)
@@ -170,12 +170,12 @@ cargo check --workspace --benches
 bash -n scripts/*.sh
 
 # Run Criterion benchmarks & release macOS hardware perf tests
-cargo bench -p captr-core
-cargo bench -p captr-app
-cargo test -p captr-platform --release -- --ignored --nocapture
+cargo bench -p apus-core
+cargo bench -p apus-app
+cargo test -p apus-platform --release -- --ignored --nocapture
 ```
 
-`captr-app` runs in Pure Rust mode on **Native Shell (NSH) 0.10.0** via `nsh-platform-macos` (AppKit + Core Animation + CoreText), with `captr_root()` (`crates/app/src/lib.rs`), `AppBridge` (`crates/app/src/bridge.rs`), and `nsh.json` structured so future TSX views or community extensions can bind cleanly via `#[native_module("captr/native")]` without rewriting core or platform code.
+`apus-app` runs in Pure Rust mode on **Native Shell (NSH) 0.10.0** via `nsh-platform-macos` (AppKit + Core Animation + CoreText), with `apus_root()` (`crates/app/src/lib.rs`), `AppBridge` (`crates/app/src/bridge.rs`), and `nsh.json` structured so future TSX views or community extensions can bind cleanly via `#[native_module("apus/native")]` without rewriting core or platform code.
 
 Want to contribute a **Windows** or **Linux** backend? All OS integrations sit behind clean traits in `crates/platform/src/traits.rs` — see [CONTRIBUTING.md](./CONTRIBUTING.md) and [AGENTS.md](./AGENTS.md).
 

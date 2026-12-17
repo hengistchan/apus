@@ -10,9 +10,9 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
-use captr_core::annotation::AnnotationShape;
-use captr_core::coords::LogicalPoint;
-use captr_core::image::{PixelFormat, RgbaImageData};
+use apus_core::annotation::AnnotationShape;
+use apus_core::coords::LogicalPoint;
+use apus_core::image::{PixelFormat, RgbaImageData};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -243,7 +243,7 @@ impl ImageFilterBackend for MacImageFilterBackend {
 
 /// Converts a top-left logical rectangle into a clamped Core Image bottom-left `CGRect`.
 fn top_left_rect_to_ci_rect(
-    rect: captr_core::coords::LogicalRect,
+    rect: apus_core::coords::LogicalRect,
     selection_origin: LogicalPoint,
     scale_factor: f64,
     w: u32,
@@ -452,8 +452,8 @@ fn build_brush_alpha_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use captr_core::annotation::composite_annotations;
-    use captr_core::coords::{LogicalRect, PhysicalSize};
+    use apus_core::annotation::composite_annotations;
+    use apus_core::coords::{LogicalRect, PhysicalSize};
 
     fn checkerboard_image(w: u32, h: u32) -> RgbaImageData {
         let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -659,7 +659,7 @@ mod tests {
         // process so parallel `cargo test` allocations never skew process RSS.
         let exe = std::env::current_exe().expect("current_exe should resolve");
         let output = std::process::Command::new(exe)
-            .env("CAPTR_RSS_PROBE_CHILD", "1")
+            .env("APUS_RSS_PROBE_CHILD", "1")
             .args([
                 "--exact",
                 "macos::filter::tests::gpu_coreimage_rss_probe_child",
@@ -685,7 +685,7 @@ mod tests {
 
     #[test]
     fn gpu_coreimage_rss_probe_child() {
-        if std::env::var_os("CAPTR_RSS_PROBE_CHILD").is_none() {
+        if std::env::var_os("APUS_RSS_PROBE_CHILD").is_none() {
             return;
         }
 
