@@ -37,7 +37,7 @@ use self::state::{PrefsState, UpdateCheckState};
 use self::toolbar::render_toolbar_tab;
 use self::ui::{
     ICON_CIRCLE_CHECK, ICON_KEYBOARD, ICON_PAINTBRUSH, ICON_SHIELD_CHECK, ICON_SLIDERS_HORIZONTAL,
-    PrefsPalette, svg_icon,
+    IconMask, PrefsPalette, svg_icon,
 };
 
 /// Active top-toolbar tab in the Preferences window.
