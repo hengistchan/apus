@@ -19,9 +19,9 @@ const PROTOCOL_VERSION: u8 = 1;
 const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
 
-/// Maximum RGBA payload accepted in a single OCR request (64 MiB — plenty for a
-/// 4K/5K crop while preventing corrupt length prefixes from triggering OOM).
-pub const MAX_OCR_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum RGBA payload accepted in a single OCR request (128 MiB — covers up
+/// to 6K full-screen captures while preventing corrupt length prefixes from OOM).
+pub const MAX_OCR_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum error message or text block length accepted in a single response.
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -352,9 +352,9 @@ mod tests {
         let mut huge_header = [0u8; 17];
         huge_header[0..4].copy_from_slice(&REQ_MAGIC);
         huge_header[4] = PROTOCOL_VERSION;
-        huge_header[5..9].copy_from_slice(&8192u32.to_le_bytes());
-        huge_header[9..13].copy_from_slice(&8192u32.to_le_bytes());
-        huge_header[13..17].copy_from_slice(&(8192u32 * 8192 * 4).to_le_bytes());
+        huge_header[5..9].copy_from_slice(&10_000u32.to_le_bytes());
+        huge_header[9..13].copy_from_slice(&10_000u32.to_le_bytes());
+        huge_header[13..17].copy_from_slice(&(10_000u32 * 10_000 * 4).to_le_bytes());
         assert!(read_request(&mut Cursor::new(huge_header)).is_err());
     }
 }

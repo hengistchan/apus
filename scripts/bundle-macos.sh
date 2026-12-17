@@ -24,7 +24,7 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 echo "==> Building ${APP_NAME} v${VERSION} (release)..."
-BUNDLE_LINK_FLAGS="-C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs -C link-arg=-Wl,-no_function_starts -C link-arg=-Wl,-objc_stubs_small"
+BUNDLE_LINK_FLAGS="-C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-objc_stubs_small"
 export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${BUNDLE_LINK_FLAGS}"
 if [ -n "$TARGET_TRIPLE" ]; then
     cargo build --release -p captr-app --target "$TARGET_TRIPLE" --manifest-path "$ROOT_DIR/Cargo.toml"

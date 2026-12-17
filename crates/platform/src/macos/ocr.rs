@@ -117,7 +117,14 @@ impl WorkerHandle {
 
     fn shutdown(mut self) {
         drop(self.stdin);
-        let _ = self.child.try_wait();
+        for _ in 0..10 {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -251,6 +258,13 @@ fn recognize_via_worker(
         if let Some(handle) = guard.as_mut() {
             match handle.request(rgba, size) {
                 Ok(result) => return Some(result),
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                    tracing::debug!(
+                        error = %err,
+                        "--vision-worker skipped oversized/invalid payload; falling back without recycling worker"
+                    );
+                    return None;
+                }
                 Err(err) => {
                     tracing::debug!(
                         attempt,

@@ -87,3 +87,6 @@ jobs:
             echo "ERROR: captr-platform must not depend on NSH or GPUI UI framework crates."
             exit 1
           fi
+
+      - name: End-to-end release bundle, link, OCR worker, and memory verification
+        run: ./scripts/verify-macos-e2e.sh
