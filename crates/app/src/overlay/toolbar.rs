@@ -18,7 +18,7 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{
     AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ParentElement, PressEvent, Styled, computed,
-    dynamic, px, rgba, svg, text, view,
+    dynamic, image, px, rgba, text, view,
 };
 
 use super::icons::{
@@ -184,7 +184,7 @@ fn icon_button(
         .border_1()
         .border_color(rgba(border))
         .tooltip(tooltip_pill(tooltip, theme))
-        .child(svg(icon_src).w(px(icon_size)).h(px(icon_size)));
+        .child(image(icon_src).w(px(icon_size)).h(px(icon_size)));
 
     if !disabled {
         let hover_bg = if active {
@@ -249,7 +249,7 @@ fn icon_label_button(
         .active(move |s| s.bg(rgba(press_bg)))
         .tooltip(tooltip_pill(tooltip, theme))
         .on_press(move |_: &PressEvent| on_press())
-        .child(svg(icon_src).w(px(14.0)).h(px(14.0)))
+        .child(image(icon_src).w(px(14.0)).h(px(14.0)))
         .child(
             text(label.to_string())
                 .text_size(px(12.0))
@@ -403,7 +403,7 @@ fn cta_button(
         .on_press(move |_: &PressEvent| on_press());
 
     if let Some(src) = icon_src {
-        btn = btn.child(svg(src).w(px(13.0)).h(px(13.0)));
+        btn = btn.child(image(src).w(px(13.0)).h(px(13.0)));
     }
 
     btn.child(

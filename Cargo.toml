@@ -20,16 +20,16 @@ captr-platform = { path = "crates/platform" }
 
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 thiserror = "2.0"
-sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "ureq", "native-tls", "tracing"] }
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "tracing"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # NSH UI framework (v0.10.0 — Pure Rust native AppKit backend)
-nsh-core = { version = "0.10.0", default-features = false, features = ["svg"] }
+nsh-core = { version = "0.10.0", default-features = false }
 nsh-base = { version = "0.10.0", default-features = false }
 nsh-engine = { version = "0.10.0", default-features = false }
 nsh-macros = "0.10.0"
-nsh-platform-macos = { version = "0.10.0", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "0.10.0", default-features = false }
 nsh-testing = "0.10.0"
 
 # Platform integration crates
@@ -152,6 +152,7 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
 
 # Keep hot pixel, quantizer, and PNG compression crates at opt-level = 3 while
 # shrinking UI and control-plane code with opt-level = "z" + fat LTO.

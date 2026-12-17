@@ -30,12 +30,14 @@ use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::prelude::{
     AnyElement, Cursor, Interactive, IntoElement, KeyEvent, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ParentElement, Signal, Styled, batch, blocking,
-    cleanup, each, image, point, px, set_interval, signal, size, spawn, svg, text, view, when,
+    cleanup, each, image, point, px, set_interval, signal, size, spawn, text, view, when,
 };
 
 use crate::bridge::{AppBridge, ScrollSession};
 use crate::i18n::{resolve_language, strings};
-use crate::icons::{ICON_CLOSE, ICON_DOWNLOAD, ICON_PAUSE, ICON_PIN, ICON_PLAY, stroke_icon};
+use crate::icons::{
+    ICON_CLOSE, ICON_DOWNLOAD, ICON_PAUSE, ICON_PIN, ICON_PLAY, IconMask, stroke_icon,
+};
 use crate::scroll::pipeline::{
     CARD_GAP, CONTROLS_H, HUD_CHROME_PAD, HUD_OUTER_RADIUS, HUD_WIDTH, PREVIEW_WELL_H, ScrollPhase,
     ScrollPipeline, ScrollProgress, compute_scroll_guide_bounds, compute_scroll_hud_bounds,
@@ -706,7 +708,7 @@ fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElem
                     state_pause.toggle_pause();
                 })
                 .child(
-                    svg(move || {
+                    image(move || {
                         let theme = SurfaceTheme::resolve(theme_pref_sig.get());
                         if phase_sig.get() == ScrollPhase::Paused {
                             stroke_icon(ICON_PLAY, theme.ink_primary, 14)
@@ -801,7 +803,7 @@ fn build_review_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement
 }
 
 fn hud_icon_btn(
-    svg_body: &'static str,
+    icon: IconMask,
     theme_pref_sig: Signal<captr_core::settings::ThemePreference>,
     tip: impl Fn() -> &'static str + 'static,
     on_press: impl Fn() + 'static,
@@ -824,9 +826,9 @@ fn hud_icon_btn(
         .tooltip(text(tip))
         .on_press(on_press)
         .child(
-            svg(move || {
+            image(move || {
                 let theme = SurfaceTheme::resolve(theme_pref_sig.get());
-                stroke_icon(svg_body, theme.ink_primary, 14)
+                stroke_icon(icon, theme.ink_primary, 14)
             })
             .w(px(14.0))
             .h(px(14.0)),

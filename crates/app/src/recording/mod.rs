@@ -27,32 +27,23 @@ use captr_core::recording::{RecordingOptions, format_recording_duration};
 use captr_platform::{ActiveRecording, PermissionStatus, RecordingRequest};
 use nsh_base::button;
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
+use nsh_core::element::ComponentBuilder;
 use nsh_core::element::desktop::window as desktop_window;
-use nsh_core::element::{ComponentBuilder, ImageSrc};
 use nsh_core::prelude::{
     AnyElement, FontWeight, Interactive, IntoElement, ParentElement, Signal, Styled, blocking,
-    cleanup, effect, on_key, point, px, rgba, set_interval, signal, size, svg, text, timer, view,
-    when,
+    cleanup, effect, on_key, point, px, rgba, set_interval, signal, size, text, timer, view, when,
 };
 
 use self::effects::recording_effects_window;
 use self::preview::{CompletedRecording, recording_preview_window};
 use crate::bridge::{AppBridge, RecordingSession};
 use crate::i18n::{resolve_language, strings};
+use crate::icons::{ICON_CLICK, ICON_CLOSE, ICON_KEYBOARD, reactive_icon};
 use crate::theme::{SurfaceTheme, floating_capsule_shadow_for, metrics, reduced_motion_enabled};
 
 const HUD_WIDTH: f64 = 460.0;
 const HUD_HEIGHT: f64 = 44.0;
 const GUIDE_OUTSET: f64 = 2.0;
-
-/// Cancel recording icon (`x`).
-const ICON_CLOSE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##;
-
-/// Click highlight toggle icon (`mouse-pointer-click`).
-const ICON_CLICK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4.1 12 6"/><path d="m5.1 8-2.9-.8"/><path d="m6 12-1.9 2"/><path d="M7.2 2.2 8 5.1"/><path d="M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/></svg>"##;
-
-/// Keystroke HUD toggle icon (`keyboard`).
-const ICON_KEYBOARD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></svg>"##;
 
 /// Computes the global top-left rectangle for the floating Recording HUD
 /// positioned cleanly beneath (or above) the recorded selection.
@@ -636,19 +627,14 @@ fn hud_capsule_content(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .child(
-            svg(ImageSrc::svg_markup(ICON_CLICK))
-                .w(px(12.0))
-                .h(px(12.0))
-                .text_color(move || {
-                    let t = SurfaceTheme::resolve(theme_pref.get());
-                    if show_click_highlight.get() {
-                        SurfaceTheme::hsla(t.ink_strong)
-                    } else {
-                        SurfaceTheme::hsla(t.ink_muted)
-                    }
-                }),
-        )
+        .child(reactive_icon(ICON_CLICK, 12.0, move || {
+            let t = SurfaceTheme::resolve(theme_pref.get());
+            if show_click_highlight.get() {
+                SurfaceTheme::hsla(t.ink_strong)
+            } else {
+                SurfaceTheme::hsla(t.ink_muted)
+            }
+        }))
         .child(
             text(move || {
                 let lang = resolve_language(settings_sig.get().language);
@@ -687,19 +673,14 @@ fn hud_capsule_content(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .child(
-            svg(ImageSrc::svg_markup(ICON_KEYBOARD))
-                .w(px(12.0))
-                .h(px(12.0))
-                .text_color(move || {
-                    let t = SurfaceTheme::resolve(theme_pref.get());
-                    if show_keystrokes.get() {
-                        SurfaceTheme::hsla(t.ink_strong)
-                    } else {
-                        SurfaceTheme::hsla(t.ink_muted)
-                    }
-                }),
-        )
+        .child(reactive_icon(ICON_KEYBOARD, 12.0, move || {
+            let t = SurfaceTheme::resolve(theme_pref.get());
+            if show_keystrokes.get() {
+                SurfaceTheme::hsla(t.ink_strong)
+            } else {
+                SurfaceTheme::hsla(t.ink_muted)
+            }
+        }))
         .child(
             text(move || {
                 let lang = resolve_language(settings_sig.get().language);
@@ -726,14 +707,9 @@ fn hud_capsule_content(
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            svg(ImageSrc::svg_markup(ICON_CLOSE))
-                .w(px(14.0))
-                .h(px(14.0))
-                .text_color(move || {
-                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
-                }),
-        );
+        .child(reactive_icon(ICON_CLOSE, 14.0, move || {
+            SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
+        }));
 
     let stop_btn = button()
         .on_press(move || b_stop.stop_recording())

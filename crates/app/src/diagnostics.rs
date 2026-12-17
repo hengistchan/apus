@@ -14,9 +14,10 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -89,6 +90,7 @@ pub fn init(initial_enabled: bool) -> DiagnosticsGuard {
         let mut opts = sentry::ClientOptions::default();
         opts.release = Some(format!("captr@{}", env!("CARGO_PKG_VERSION")).into());
         opts.send_default_pii = false;
+        opts.transport = Some(Arc::new(CurlTransportFactory));
         opts.before_send = Some(Arc::new(|mut event| {
             if !DIAGNOSTICS_ENABLED.load(Ordering::Acquire) {
                 return None;
@@ -346,6 +348,105 @@ impl<'a> MakeWriter<'a> for RotatingFileMakeWriter {
             .ok();
         RotatingFileWriter { file }
     }
+}
+
+const SENTRY_QUEUE_CAPACITY: usize = 30;
+
+enum TransportCommand {
+    Send(Vec<u8>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Lightweight [`sentry::TransportFactory`] backed by the system `/usr/bin/curl`
+/// binary so `captr-app` does not statically link `ureq`, `reqwest`, `rustls`,
+/// or `webpki-root-certs` solely for rare crash/error uploads.
+struct CurlTransportFactory;
+
+impl sentry::TransportFactory for CurlTransportFactory {
+    fn create_transport_with_options(
+        &self,
+        options: sentry::TransportOptions,
+    ) -> Arc<dyn sentry::Transport> {
+        let url = options.dsn.envelope_api_url().to_string();
+        let auth_header = options.dsn.to_auth(Some(&options.user_agent)).to_string();
+        let user_agent = options.user_agent.to_string();
+        Arc::new(CurlTransport::new(url, auth_header, user_agent))
+    }
+}
+
+struct CurlTransport {
+    tx: mpsc::SyncSender<TransportCommand>,
+}
+
+impl CurlTransport {
+    fn new(url: String, auth_header: String, user_agent: String) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<TransportCommand>(SENTRY_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("captr-sentry-transport".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        TransportCommand::Send(payload) => {
+                            send_envelope_via_curl(&url, &auth_header, &user_agent, &payload);
+                        }
+                        TransportCommand::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        Self { tx }
+    }
+}
+
+impl sentry::Transport for CurlTransport {
+    fn send_envelope(&self, envelope: sentry::Envelope) {
+        let mut buf = Vec::new();
+        if envelope.to_writer(&mut buf).is_ok() {
+            let _ = self.tx.try_send(TransportCommand::Send(buf));
+        }
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        if self.tx.send(TransportCommand::Flush(ack_tx)).is_err() {
+            return true;
+        }
+        ack_rx.recv_timeout(timeout).is_ok()
+    }
+}
+
+fn send_envelope_via_curl(url: &str, auth_header: &str, user_agent: &str, payload: &[u8]) {
+    let Ok(mut child) = Command::new("/usr/bin/curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "10",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/x-sentry-envelope",
+            "-H",
+            &format!("X-Sentry-Auth: {auth_header}"),
+            "-A",
+            user_agent,
+            "--data-binary",
+            "@-",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload);
+    }
+    let _ = child.wait();
 }
 
 #[cfg(test)]

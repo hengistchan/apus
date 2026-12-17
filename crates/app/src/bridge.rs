@@ -29,26 +29,21 @@ use captr_core::window::WindowSnapshot;
 use captr_platform::{
     CapturedFrame, PermissionStatus, PlatformError, PlatformServices, default_services,
 };
+use nsh_core::element::Answer;
 use nsh_core::element::desktop::{
     MenuItem, WindowRef, displays as desktop_displays, quit, register_global_shortcut, set_tray,
     tray, unregister_all_global_shortcuts,
 };
-use nsh_core::element::{Answer, ImageSrc};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::platform::Appearance;
 use nsh_core::prelude::{
-    Owner, Signal, SignalEquals, blocking, pick_paths, pick_save_path, set_clipboard_text,
+    Owner, Signal, SignalEquals, blocking, effect, pick_paths, pick_save_path, set_clipboard_text,
     set_interval, signal, signal_with, spawn, try_os, untracked,
 };
 
 use crate::diagnostics::{self, PinStuckOverlayReport};
 use crate::i18n::{resolve_language, strings};
 use crate::theme::{SurfaceTheme, apply_theme_preference};
-
-/// Monochrome viewfinder template SVG rendered in the macOS menu bar (18×18pt).
-///
-/// NSH marks SVG tray icons as macOS template images so AppKit automatically
-/// adapts the stroke ink to light and dark menu bars.
-const TRAY_VIEWFINDER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="#000000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6"/><path d="M12 2.5h2.5a1 1 0 0 1 1 1V6"/><path d="M15.5 12v2.5a1 1 0 0 1-1 1H12"/><path d="M6 15.5H3.5a1 1 0 0 1-1-1V12"/><path d="M9 7v4"/><path d="M7 9h4"/></svg>"##;
 
 /// Localized menu bar tray item labels matching the active UI language.
 #[must_use]
@@ -546,6 +541,14 @@ impl AppBridge {
         apply_theme_preference(self.theme_pref.get_untracked());
         self.sync_global_shortcuts();
         self.sync_tray();
+        let bridge_appearance = self.clone();
+        Owner::detached().run(move || {
+            let appearance = nsh_core::platform::appearance();
+            effect(move || {
+                let _ = appearance.get();
+                bridge_appearance.sync_tray();
+            });
+        });
         self.start_pin_watchdog();
 
         // Prewarm ScreenCaptureKit display metadata (when permitted) and Apple
@@ -701,7 +704,13 @@ impl AppBridge {
         Owner::detached().run(|| {
             set_tray(
                 tray()
-                    .icon(ImageSrc::svg_markup(TRAY_VIEWFINDER_SVG))
+                    .icon(crate::icons::tint_mask(
+                        crate::icons::ICON_TRAY_VIEWFINDER,
+                        match nsh_core::platform::appearance().get_untracked() {
+                            Appearance::Dark => 0xFFFF_FFFF,
+                            Appearance::Light => 0x0000_00FF,
+                        },
+                    ))
                     .tooltip("Captr")
                     .menu(menu),
             );

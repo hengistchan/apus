@@ -22,6 +22,9 @@ tracing-subscriber.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos.workspace = true
 
+[build-dependencies]
+resvg = { version = "0.48", default-features = false }
+
 [dev-dependencies]
 nsh-testing.workspace = true
 
