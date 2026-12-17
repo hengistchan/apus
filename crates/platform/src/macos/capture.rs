@@ -27,8 +27,8 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent,
-    SCStreamConfiguration, SCWindow,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCRunningApplication, SCScreenshotManager,
+    SCShareableContent, SCStreamConfiguration, SCWindow,
 };
 
 use crate::error::PlatformError;
@@ -356,8 +356,13 @@ impl MacScreenCapturer {
                     .ok_or_else(|| {
                         PlatformError::Backend(format!("SCDisplay {display_id} not found"))
                     })?;
-                let excluding = excluding_windows_for_pid(content, Some(std::process::id() as i32));
-                let rx = dispatch_region_capture(&sc_display, &excluding, source_rect, region_size);
+                let filter = build_display_content_filter(
+                    &sc_display,
+                    content,
+                    Some(std::process::id() as i32),
+                    false,
+                );
+                let rx = dispatch_region_capture(&filter, source_rect, region_size);
                 rx.recv_timeout(CAPTURE_TIMEOUT)
                     .map_err(|_| PlatformError::Backend("region capture timed out".to_string()))?
             };
@@ -407,13 +412,80 @@ impl MacScreenCapturer {
             .find(|d| unsafe { d.displayID() } == display_id)
             .ok_or_else(|| PlatformError::Backend(format!("SCDisplay {display_id} not found")))?;
 
-        let excluding = excluding_windows_for_pid(&shareable, exclude_pid);
-        let stream = MacRegionStream::start(&sc_display, &excluding, phys_rect, info.scale_factor)?;
+        let filter = build_display_content_filter(&sc_display, &shareable, exclude_pid, false);
+        let stream = MacRegionStream::start(&filter, phys_rect, info.scale_factor)?;
         Ok(Box::new(stream))
     }
 }
 
-pub(crate) fn excluding_windows_for_pid(
+/// Builds a display `SCContentFilter` excluding all windows owned by
+/// `exclude_pid` at the application level (so windows mounted *after* the
+/// stream starts, such as the Scroll Capture guide border and HUD, are also
+/// excluded by ScreenCaptureKit).
+pub(crate) fn build_display_content_filter(
+    display: &SCDisplay,
+    shareable: &SCShareableContent,
+    exclude_pid: Option<i32>,
+    keep_recording_effects: bool,
+) -> Retained<SCContentFilter> {
+    // SAFETY: `SCShareableContent` getters and `SCContentFilter` initializers
+    // operate on retained Objective-C objects from the shareable snapshot.
+    unsafe {
+        let Some(pid) = exclude_pid else {
+            let empty: Retained<NSArray<SCWindow>> = NSArray::new();
+            return SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                display,
+                &empty,
+            );
+        };
+
+        let apps = shareable.applications();
+        let mut excluded_apps: Vec<Retained<SCRunningApplication>> = Vec::new();
+        for app in apps.iter() {
+            if app.processID() == pid {
+                excluded_apps.push(app);
+            }
+        }
+
+        if !excluded_apps.is_empty() {
+            let mut excepting: Vec<Retained<SCWindow>> = Vec::new();
+            if keep_recording_effects {
+                let windows = shareable.windows();
+                for win in windows.iter() {
+                    if let Some(app) = win.owningApplication()
+                        && app.processID() == pid
+                        && win
+                            .title()
+                            .is_some_and(|t| t.to_string() == crate::RECORDING_EFFECTS_WINDOW_TITLE)
+                    {
+                        excepting.push(win);
+                    }
+                }
+            }
+            let app_refs: Vec<&SCRunningApplication> =
+                excluded_apps.iter().map(Retained::as_ref).collect();
+            let exc_refs: Vec<&SCWindow> = excepting.iter().map(Retained::as_ref).collect();
+            let ns_apps = NSArray::from_slice(&app_refs);
+            let ns_exc = NSArray::from_slice(&exc_refs);
+            return SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                SCContentFilter::alloc(),
+                display,
+                &ns_apps,
+                &ns_exc,
+            );
+        }
+
+        let excluding = excluding_windows_for_pid(shareable, Some(pid));
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &excluding,
+        )
+    }
+}
+
+fn excluding_windows_for_pid(
     shareable: &SCShareableContent,
     exclude_pid: Option<i32>,
 ) -> Retained<NSArray<SCWindow>> {
@@ -453,19 +525,12 @@ fn classify_sck_error(err: &NSError) -> PlatformError {
 }
 
 fn dispatch_region_capture(
-    display: &SCDisplay,
-    excluding_windows: &NSArray<SCWindow>,
+    filter: &SCContentFilter,
     source_rect: CGRect,
     physical: PhysicalSize,
 ) -> mpsc::Receiver<Result<CFRetained<CGImage>, PlatformError>> {
-    // SAFETY: `SCContentFilter` and `SCStreamConfiguration` are initialized with
-    // valid Objective-C objects and positive pixel dimensions.
-    let (filter, config) = unsafe {
-        let filter = SCContentFilter::initWithDisplay_excludingWindows(
-            SCContentFilter::alloc(),
-            display,
-            excluding_windows,
-        );
+    // SAFETY: `SCStreamConfiguration` is initialized with positive pixel dimensions.
+    let config = unsafe {
         let config = SCStreamConfiguration::new();
         config.setSourceRect(source_rect);
         config.setWidth(physical.width as usize);
@@ -474,7 +539,7 @@ fn dispatch_region_capture(
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(false);
         config.setColorSpaceName(kCGColorSpaceSRGB);
-        (filter, config)
+        config
     };
 
     let (tx, rx) = mpsc::channel::<Result<CFRetained<CGImage>, PlatformError>>();
@@ -503,7 +568,7 @@ fn dispatch_region_capture(
     // SAFETY: `filter`, `config`, and `block` are valid for the async call.
     unsafe {
         SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-            &filter,
+            filter,
             &config,
             Some(&block),
         );

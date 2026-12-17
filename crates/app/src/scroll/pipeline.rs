@@ -25,7 +25,7 @@ const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
 const MAX_PREVIEW_EDGE_PX: u32 = 1600;
 
 /// Logical width of the floating Scroll HUD panel.
-pub const HUD_WIDTH: f64 = 388.0;
+pub const HUD_WIDTH: f64 = 440.0;
 /// Minimum margin from display edges when placing the Scroll HUD.
 pub const HUD_MARGIN: f64 = 8.0;
 /// Gap between the capture region and the floating Scroll HUD.

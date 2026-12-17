@@ -23,10 +23,10 @@ use objc2_core_video::{
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
     CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
 };
-use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_foundation::{NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCStream, SCStreamConfiguration,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCCaptureResolutionType, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutput,
+    SCStreamOutputType,
 };
 
 use crate::error::PlatformError;
@@ -107,14 +107,12 @@ impl MacRegionStream {
     /// Starts a live `SCStream` scoped to `phys_rect` on `display` at native
     /// resolution (30fps, cursor hidden — ideal for Scroll Capture).
     pub(crate) fn start(
-        display: &SCDisplay,
-        excluding_windows: &NSArray<SCWindow>,
+        filter: &SCContentFilter,
         phys_rect: PhysicalRect,
         scale_factor: f64,
     ) -> Result<Self, PlatformError> {
         Self::start_configured(
-            display,
-            excluding_windows,
+            filter,
             phys_rect,
             scale_factor,
             PhysicalSize::new(phys_rect.width, phys_rect.height),
@@ -129,8 +127,7 @@ impl MacRegionStream {
     /// Offloads Retina-to-GIF downscaling directly to Apple Silicon's GPU /
     /// IOSurface compositor instead of running software scaling on the CPU.
     pub(crate) fn start_configured(
-        display: &SCDisplay,
-        excluding_windows: &NSArray<SCWindow>,
+        filter: &SCContentFilter,
         phys_rect: PhysicalRect,
         scale_factor: f64,
         output_size: PhysicalSize,
@@ -167,11 +164,6 @@ impl MacRegionStream {
         // SAFETY: `SCContentFilter`, `SCStreamConfiguration`, and `SCStream` are
         // initialized with valid Objective-C objects and positive dimensions.
         let stream = unsafe {
-            let filter = SCContentFilter::initWithDisplay_excludingWindows(
-                SCContentFilter::alloc(),
-                display,
-                excluding_windows,
-            );
             let config = SCStreamConfiguration::new();
             config.setSourceRect(source_rect);
             config.setWidth(output_size.width as usize);
@@ -191,7 +183,7 @@ impl MacRegionStream {
 
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
-                &filter,
+                filter,
                 &config,
                 None,
             );

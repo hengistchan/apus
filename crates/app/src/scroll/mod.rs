@@ -580,29 +580,38 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                 // Left: status dot + metrics / state label
                 .child(
                     view()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
                         .overflow_hidden()
-                        .child(view().w(px(7.0)).h(px(7.0)).rounded_full().bg(move || {
-                            let dot_color = if error_sig.get().is_some() {
-                                0xF87171FF
-                            } else {
-                                match phase_sig.get() {
-                                    ScrollPhase::Capturing => {
-                                        if mismatch_sig.get() {
-                                            0xF59E0BFF
-                                        } else {
-                                            0xEF4444FF
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .bg(move || {
+                                    let dot_color = if error_sig.get().is_some() {
+                                        0xF87171FF
+                                    } else {
+                                        match phase_sig.get() {
+                                            ScrollPhase::Capturing => {
+                                                if mismatch_sig.get() {
+                                                    0xF59E0BFF
+                                                } else {
+                                                    0xEF4444FF
+                                                }
+                                            }
+                                            ScrollPhase::Paused => 0xF59E0BFF,
+                                            ScrollPhase::Completed => 0x34C759FF,
                                         }
-                                    }
-                                    ScrollPhase::Paused => 0xF59E0BFF,
-                                    ScrollPhase::Completed => 0x34C759FF,
-                                }
-                            };
-                            SurfaceTheme::hsla(dot_color)
-                        }))
+                                    };
+                                    SurfaceTheme::hsla(dot_color)
+                                }),
+                        )
                         .child(
                             text(move || {
                                 let lang = resolve_language(settings_sig.get().language);
@@ -643,6 +652,7 @@ fn build_controls_cluster(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
     let state_rev = state;
 
     view()
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
@@ -678,6 +688,7 @@ fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElem
         // Pause / Resume icon button
         .child(
             view()
+                .flex_shrink_0()
                 .window_drag(false)
                 .cursor(Cursor::Pointer)
                 .w(px(metrics::CAPSULE_BTN_SIZE))
@@ -809,6 +820,7 @@ fn hud_icon_btn(
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     view()
+        .flex_shrink_0()
         .window_drag(false)
         .cursor(Cursor::Pointer)
         .w(px(metrics::CAPSULE_BTN_SIZE))
@@ -842,6 +854,7 @@ fn hud_primary_btn(
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     view()
+        .flex_shrink_0()
         .window_drag(false)
         .cursor(Cursor::Pointer)
         .h(px(metrics::CAPSULE_BTN_SIZE))
@@ -862,9 +875,14 @@ fn hud_primary_btn(
         .items_center()
         .justify_center()
         .on_press(on_press)
-        .child(text(label).text_xs().text_color(move || {
-            SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_ink)
-        }))
+        .child(
+            text(label)
+                .text_xs()
+                .whitespace_nowrap()
+                .text_color(move || {
+                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_ink)
+                }),
+        )
         .into_element()
 }
 

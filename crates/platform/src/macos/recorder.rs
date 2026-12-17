@@ -47,7 +47,7 @@ use objc2_screen_capture_kit::{
 use crate::GifExportOptions;
 use crate::error::PlatformError;
 use crate::macos::capture::{
-    MacScreenCapturer, cg_image_to_rgba, compute_display_signature, excluding_windows_for_pid,
+    MacScreenCapturer, build_display_content_filter, cg_image_to_rgba, compute_display_signature,
 };
 use crate::traits::{
     ActiveRecording, PreviewFrame, RecordingRequest, ScreenCapturer, ScreenRecorder,
@@ -218,13 +218,14 @@ impl MacScreenRecorder {
                 PlatformError::Backend(format!("SCDisplay {} not found", request.display_id))
             })?;
 
-        let excluding = excluding_windows_for_pid(&shareable, request.exclude_pid);
+        let filter =
+            build_display_content_filter(&sc_display, &shareable, request.exclude_pid, true);
 
         // Unified hardware MP4 capture for both MP4 and GIF modes:
         // GIF mode disables audio and caps capture FPS at 30 so the temporary
         // MP4 stays lightweight, previews natively at 60fps in `AVPlayerLayer`,
         // and exports via offline 2-Pass Oklab/Wu `AVAssetReader` transcoding.
-        let rec = start_mp4_recording(&sc_display, &excluding, &request, info.scale_factor)?;
+        let rec = start_mp4_recording(&filter, &request, info.scale_factor)?;
         Ok(Box::new(rec))
     }
 }
@@ -243,8 +244,7 @@ struct MacMp4Recording {
 unsafe impl Send for MacMp4Recording {}
 
 fn start_mp4_recording(
-    display: &objc2_screen_capture_kit::SCDisplay,
-    excluding: &objc2_foundation::NSArray<objc2_screen_capture_kit::SCWindow>,
+    filter: &SCContentFilter,
     request: &RecordingRequest,
     scale_factor: f64,
 ) -> Result<MacMp4Recording, PlatformError> {
@@ -284,11 +284,6 @@ fn start_mp4_recording(
     // `SCRecordingOutputConfiguration`, `SCRecordingOutput`, and `SCStream`
     // with valid Objective-C objects and positive even pixel dimensions.
     let (stream, recording_output) = unsafe {
-        let filter = SCContentFilter::initWithDisplay_excludingWindows(
-            SCContentFilter::alloc(),
-            display,
-            excluding,
-        );
         let config = SCStreamConfiguration::new();
         config.setSourceRect(source_rect);
         config.setWidth(even_size.width as usize);
@@ -328,7 +323,7 @@ fn start_mp4_recording(
 
         let stream = SCStream::initWithFilter_configuration_delegate(
             SCStream::alloc(),
-            &filter,
+            filter,
             &config,
             None,
         );
