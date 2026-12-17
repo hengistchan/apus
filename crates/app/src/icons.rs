@@ -63,7 +63,11 @@ pub fn tint_mask(mask: IconMask, color_rgba: u32) -> ImageSrc {
     let a_scale = (color_rgba & 0xFF) as u16;
 
     let mut pixels = vec![0u8; mask.alpha.len() * 4];
-    for (&cov, dst) in mask.alpha.iter().zip(pixels.chunks_exact_mut(4)) {
+    for (&cov, dst) in mask
+        .alpha
+        .iter()
+        .zip(pixels.as_chunks_mut::<4>().0.iter_mut())
+    {
         if cov != 0 {
             let a = ((u16::from(cov) * a_scale + 127) / 255) as u8;
             if a != 0 {
@@ -102,7 +106,7 @@ pub fn tint_dual_mask(
         .alpha
         .iter()
         .zip(faint_mask.alpha.iter())
-        .zip(pixels.chunks_exact_mut(4))
+        .zip(pixels.as_chunks_mut::<4>().0.iter_mut())
     {
         let sa = (f32::from(ink_cov) / 255.0) * sa_scale;
         let da = (f32::from(faint_cov) / 255.0) * da_scale;

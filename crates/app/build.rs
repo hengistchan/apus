@@ -1,14 +1,14 @@
 //! Build-time SVG-to-alpha-mask rasterizer for Captr's monochrome UI icons.
 //!
 //! Rasterizing the small catalog of static Lucide icons at build time lets
-//! `captr-app` disable NSH's runtime `svg` (`resvg` + `tiny-skia` + `roxmltree`
-//! + `simplecss`) feature completely while preserving identical 2x Retina
+//! `captr-app` disable NSH's runtime `svg` (`resvg`, `tiny-skia`, `roxmltree`,
+//! `simplecss`) feature completely while preserving identical 2x Retina
 //! antialiased vector strokes and dynamic runtime tinting.
 
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use resvg::{tiny_skia, usvg};
 
@@ -131,11 +131,17 @@ fn rasterize_alpha(svg_markup: &str, width: u32, height: u32) -> Result<Vec<u8>,
         tiny_skia::Transform::from_scale(scale_x, scale_y),
         &mut pixmap.as_mut(),
     );
-    Ok(pixmap.data().chunks_exact(4).map(|px| px[3]).collect())
+    Ok(pixmap
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[3])
+        .collect())
 }
 
 fn write_mask(
-    masks_dir: &PathBuf,
+    masks_dir: &Path,
     code: &mut String,
     name: &str,
     width: u32,
