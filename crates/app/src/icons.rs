@@ -244,6 +244,10 @@ pub const ICON_FILL_INTERIOR: IconMask = IconMask::icon_48(generated_masks::FILL
 pub const ICON_DROPLET: IconMask = IconMask::icon_48(generated_masks::DROPLET);
 /// Dashed area selection stroke mask (`square-dashed`).
 pub const ICON_SQUARE_DASHED: IconMask = IconMask::icon_48(generated_masks::SQUARE_DASHED);
+/// Unmuted speaker icon (`volume-2`).
+pub const ICON_VOLUME_ON: IconMask = IconMask::icon_48(generated_masks::VOLUME_ON);
+/// Muted speaker icon (`volume-x`).
+pub const ICON_VOLUME_OFF: IconMask = IconMask::icon_48(generated_masks::VOLUME_OFF);
 /// Solid circular record dot mask.
 pub const ICON_RECORD_DOT: IconMask = IconMask::icon_48(generated_masks::RECORD_DOT);
 /// 18×18pt macOS menu bar tray viewfinder icon (`@2x` = 36×36px).

@@ -4,21 +4,15 @@ use captr_core::recording::{RecordingFormat, TrimRange, format_trim_time_ms};
 use nsh_base::button;
 use nsh_core::prelude::{
     AnyElement, Bounds, ComponentBuilder, Cursor, FontWeight, Interactive, IntoElement,
-    ParentElement, PointerEvents, Points, ResponderEvent, Signal, Styled, TouchClaim, px, relative,
-    rgba, svg, text, view, when,
+    ParentElement, PointerEvents, Points, ResponderEvent, Signal, Styled, TouchClaim, image, px,
+    relative, rgba, text, view, when,
 };
 
 use super::player::format_playback_rate;
 use super::{PREBAKE_DEBOUNCE, PreviewController};
 use crate::i18n::{resolve_language, strings};
-use crate::icons::{ICON_PAUSE, ICON_PLAY, stroke_icon};
+use crate::icons::{ICON_PAUSE, ICON_PLAY, ICON_VOLUME_OFF, ICON_VOLUME_ON, stroke_icon};
 use crate::theme::SurfaceTheme;
-
-/// Lucide `volume-2` path body for unmuted preview audio.
-const ICON_VOLUME_ON: &str = "<polygon points=\"11 5 6 9 2 9 2 15 6 15 11 19 11 5\"/><path d=\"M15.54 8.46a5 5 0 0 1 0 7.07\"/><path d=\"M19.07 4.93a10 10 0 0 1 0 14.14\"/>";
-
-/// Lucide `volume-x` path body for muted preview audio (or silent GIF mode).
-const ICON_VOLUME_OFF: &str = "<polygon points=\"11 5 6 9 2 9 2 15 6 15 11 19 11 5\"/><line x1=\"22\" x2=\"16\" y1=\"9\" y2=\"15\"/><line x1=\"16\" x2=\"22\" y1=\"9\" y2=\"15\"/>";
 
 /// Which part of the timeline scrubber the user is dragging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,10 +249,10 @@ pub(super) fn build_timeline_section(
         .items_center()
         .gap(px(5.0))
         .child(
-            svg(move || {
+            image(move || {
                 let ink = SurfaceTheme::resolve(theme_pref.get()).ink_primary;
-                let body = if playing.get() { ICON_PAUSE } else { ICON_PLAY };
-                stroke_icon(body, ink, 12)
+                let mask = if playing.get() { ICON_PAUSE } else { ICON_PLAY };
+                stroke_icon(mask, ink, 12)
             })
             .w(px(12.0))
             .h(px(12.0)),
@@ -295,16 +289,16 @@ pub(super) fn build_timeline_section(
         .items_center()
         .justify_center()
         .child(
-            svg(move || {
+            image(move || {
                 let t = SurfaceTheme::resolve(theme_pref.get());
                 let is_muted = audio_muted.get() || format.get() == RecordingFormat::Gif;
                 let ink = if is_muted { t.ink_muted } else { t.ink_primary };
-                let body = if is_muted {
+                let mask = if is_muted {
                     ICON_VOLUME_OFF
                 } else {
                     ICON_VOLUME_ON
                 };
-                stroke_icon(body, ink, 13)
+                stroke_icon(mask, ink, 13)
             })
             .w(px(13.0))
             .h(px(13.0)),

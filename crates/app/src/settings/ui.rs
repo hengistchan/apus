@@ -10,8 +10,8 @@ use nsh_core::prelude::{
 use crate::theme::{SurfaceTheme, reduced_transparency_enabled};
 
 pub(crate) use crate::icons::{
-    ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CIRCLE_CHECK, ICON_FOLDER, ICON_KEYBOARD,
-    ICON_PAINTBRUSH, ICON_SHIELD_CHECK, ICON_SLIDERS_HORIZONTAL, IconMask,
+    ICON_CIRCLE_CHECK, ICON_KEYBOARD, ICON_PAINTBRUSH, ICON_SHIELD_CHECK, ICON_SLIDERS_HORIZONTAL,
+    IconMask,
 };
 
 /// Renders a crisp pre-rasterized icon at `size_px` with a reactive color closure.
