@@ -9,7 +9,9 @@ use nsh_core::prelude::{
 };
 
 use crate::i18n::{resolve_language, strings};
-use crate::icons::{ICON_CLOSE, ICON_COPY, ICON_ELLIPSIS, ICON_OCR, ICON_SAVE, stroke_icon_sized};
+use crate::icons::{
+    ICON_CLOSE, ICON_COPY, ICON_ELLIPSIS, ICON_OCR, ICON_SAVE, IconMask, stroke_icon_sized,
+};
 use crate::pin::PinController;
 use crate::theme::{SurfaceTheme, floating_capsule_shadow_for, metrics};
 
@@ -178,7 +180,7 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
 /// Renders a single square icon button inside the Smart Pin micro-toolbar.
 fn pin_toolbar_button(
     test_id: &'static str,
-    icon_body: &'static str,
+    icon_body: IconMask,
     tooltip_text: &'static str,
     active: bool,
     disabled: bool,

@@ -35,7 +35,6 @@ use nsh_core::element::desktop::{
     tray, unregister_all_global_shortcuts,
 };
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
-use nsh_core::platform::Appearance;
 use nsh_core::prelude::{
     Owner, Signal, SignalEquals, blocking, effect, pick_paths, pick_save_path, set_clipboard_text,
     set_interval, signal, signal_with, spawn, try_os, untracked,
@@ -543,9 +542,9 @@ impl AppBridge {
         self.sync_tray();
         let bridge_appearance = self.clone();
         Owner::detached().run(move || {
-            let appearance = nsh_core::platform::appearance();
             effect(move || {
-                let _ = appearance.get();
+                let _ =
+                    crate::theme::resolve_is_dark(captr_core::settings::ThemePreference::System);
                 bridge_appearance.sync_tray();
             });
         });
@@ -706,9 +705,12 @@ impl AppBridge {
                 tray()
                     .icon(crate::icons::tint_mask(
                         crate::icons::ICON_TRAY_VIEWFINDER,
-                        match nsh_core::platform::appearance().get_untracked() {
-                            Appearance::Dark => 0xFFFF_FFFF,
-                            Appearance::Light => 0x0000_00FF,
+                        if crate::theme::resolve_is_dark(
+                            captr_core::settings::ThemePreference::System,
+                        ) {
+                            0xFFFF_FFFF
+                        } else {
+                            0x0000_00FF
                         },
                     ))
                     .tooltip("Captr")

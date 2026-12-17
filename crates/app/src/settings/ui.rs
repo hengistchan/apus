@@ -196,7 +196,7 @@ pub(crate) fn outline_button(
 /// Secondary outline button with a leading monochrome SVG icon.
 pub(crate) fn outline_icon_button(
     id: &str,
-    icon_markup: &'static str,
+    icon_markup: IconMask,
     label: impl Into<SharedString>,
     disabled: bool,
     theme_sig: Signal<ThemePreference>,
@@ -235,7 +235,7 @@ pub(crate) fn outline_icon_button(
 /// Compact square icon-only outline button built on `nsh_base::button`.
 pub(crate) fn icon_button(
     id: &str,
-    icon_markup: &'static str,
+    icon_markup: IconMask,
     accessibility_label: impl Into<SharedString>,
     disabled: bool,
     theme_sig: Signal<ThemePreference>,

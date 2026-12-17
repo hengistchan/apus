@@ -230,7 +230,7 @@ fn render_toolbar(state: PrefsState) -> AnyElement {
 
 fn nav_tab_item(
     id: &'static str,
-    icon_markup: &'static str,
+    icon_markup: IconMask,
     target: PreferencesTab,
     active_tab_sig: nsh_core::prelude::Signal<PreferencesTab>,
     state: PrefsState,
