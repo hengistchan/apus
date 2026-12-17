@@ -487,3 +487,124 @@ fn headless_recording_preview_supports_formats_playback_controls_i18n_and_work_c
 
     Ok(())
 }
+
+#[test]
+fn headless_recording_host_preview_transitions_emit_no_disposed_binding_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    use apus_app::recording::preview::recording_preview_window;
+    use apus_core::coords::{DisplayInfo, LogicalRect};
+    use nsh_core::access::Capabilities;
+    use nsh_core::prelude::{
+        Interactive, IntoElement, ParentElement, Signal, Styled, signal, view, when,
+    };
+    use nsh_engine::Root;
+    use std::sync::Arc;
+    use tracing::Subscriber;
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    #[derive(Clone, Default)]
+    struct CaptureErrors(Arc<Mutex<Vec<String>>>);
+
+    impl<S: Subscriber> Layer<S> for CaptureErrors {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            struct MsgVisitor(String);
+            impl tracing::field::Visit for MsgVisitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            if *event.metadata().level() <= tracing::Level::ERROR {
+                let mut v = MsgVisitor(String::new());
+                event.record(&mut v);
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(format!("{}: {}", event.metadata().target(), v.0));
+                }
+            }
+        }
+    }
+
+    let errors = CaptureErrors::default();
+    let _ = tracing_subscriber::util::SubscriberInitExt::try_init(
+        tracing_subscriber::registry().with(errors.clone()),
+    );
+
+    struct PreviewLifecycleFixture;
+    impl Component for PreviewLifecycleFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let bridge = AppBridge::headless(AppSettings::default());
+            let display = DisplayInfo {
+                id: 1,
+                bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
+                scale_factor: 2.0,
+                is_primary: true,
+            };
+            let region = LogicalRect::new(0.0, 0.0, 320.0, 240.0);
+            let sid = bridge.start_recording(display, region);
+            bridge.stop_recording();
+
+            let completed: Signal<Option<CompletedRecording>> = signal(Some(CompletedRecording {
+                session_id: sid,
+                temp_path: PathBuf::from("/tmp/apus-headless-nonexistent-2.mp4"),
+                format: RecordingFormat::Mp4,
+                duration_secs: 3,
+                scale_factor: 2.0,
+            }));
+            let fin_err: Signal<Option<String>> = signal(None);
+            let session_sig = bridge.recording_session;
+
+            // Mirror `recording_host` effect that clears `completed` on close.
+            effect(move || {
+                if session_sig.get().is_none() {
+                    completed.set(None);
+                }
+            });
+
+            view()
+                .size_full()
+                .child(when(
+                    move || session_sig.get().is_some_and(|s| !s.is_recording),
+                    move || {
+                        let Some(s) = session_sig.get_untracked() else {
+                            return view().into_element();
+                        };
+                        recording_preview_window(s.id, bridge.clone(), completed, fin_err)
+                    },
+                ))
+                .child(when(
+                    move || session_sig.get().is_none(),
+                    || view().size_full().test_id("preview-closed-verified"),
+                ))
+        }
+    }
+
+    let root = Root::new::<PreviewLifecycleFixture>(|| ()).capabilities(Capabilities::all());
+    let mut app = nsh_testing::Headless::start(EngineConfig::new(root))?;
+    app.wait_for("id:preview-format-gif")?;
+    app.press("id:preview-format-gif")?;
+    app.wait_for("id:preview-gif-q-720p")?;
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    app.press("id:preview-discard-btn")?;
+    app.wait_for("id:preview-closed-verified")?;
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    let logged = errors
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        logged.is_empty(),
+        "unexpected ERROR logs during preview lifecycle: {logged:?}"
+    );
+    Ok(())
+}

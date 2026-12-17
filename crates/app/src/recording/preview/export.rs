@@ -146,14 +146,21 @@ impl TempFileRegistry {
 }
 
 impl PreviewController {
-    pub(super) fn cancel_and_cleanup_prebaked_gif(&self) {
+    pub(super) fn cancel_prebake_background_only(&self) {
         self.prebake_seq.fetch_add(1, Ordering::SeqCst);
-        self.pending_gif_action.set(None);
         if let Ok(mut slot) = self.prebake_cancel.lock()
             && let Some(flag) = slot.take()
         {
             flag.store(true, Ordering::SeqCst);
         }
+    }
+
+    pub(super) fn cancel_and_cleanup_prebaked_gif(&self) {
+        self.cancel_prebake_background_only();
+        if !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        self.pending_gif_action.set(None);
         let prev = self.prebaked_gif.get_untracked();
         self.prebaked_gif.set(PrebakedGifState::Idle);
         if let PrebakedGifState::Ready { path, .. } = prev {
@@ -235,7 +242,9 @@ impl PreviewController {
             while !done_for_poll.load(Ordering::Acquire) && ctrl_poll.alive.load(Ordering::Acquire)
             {
                 timer(Duration::from_millis(80)).await;
-                if ctrl_poll.prebake_seq.load(Ordering::SeqCst) != seq {
+                if !ctrl_poll.alive.load(Ordering::Acquire)
+                    || ctrl_poll.prebake_seq.load(Ordering::SeqCst) != seq
+                {
                     break;
                 }
                 let p = progress_shared.lock().map(|g| *g).unwrap_or(0.0);
@@ -372,6 +381,9 @@ impl PreviewController {
                 Ok::<_, std::io::Error>(())
             })
             .await;
+            if !ctrl.alive.load(Ordering::Acquire) {
+                return;
+            }
             match res {
                 Ok(Ok(())) => {
                     tracing::info!(path = %dest.display(), "saved prebaked GIF across volumes");
@@ -487,6 +499,9 @@ impl PreviewController {
                     Ok::<_, std::io::Error>(())
                 })
                 .await;
+                if !ctrl.alive.load(Ordering::Acquire) {
+                    return;
+                }
                 match res {
                     Ok(Ok(())) => {
                         ctrl.exporting.set(false);
@@ -527,6 +542,9 @@ impl PreviewController {
                 )
             })
             .await;
+            if !ctrl.alive.load(Ordering::Acquire) {
+                return;
+            }
             match res {
                 Ok(Ok(())) => {
                     ctrl.audio.close();
@@ -569,11 +587,14 @@ impl PreviewController {
         let ext = format.extension();
         let ctrl = self.clone();
         self.spawn_in_window(async move {
-            match ctrl
+            let prompt_res = ctrl
                 .bridge
                 .prompt_save_file(&default_name, filter_name, &[ext])
-                .await
-            {
+                .await;
+            if !ctrl.alive.load(Ordering::Acquire) {
+                return;
+            }
+            match prompt_res {
                 Ok(Some(dest)) => ctrl.save_to_path(dest),
                 Ok(None) => {}
                 Err(err) => ctrl.status_note.set(Some(err)),
@@ -649,13 +670,13 @@ impl PreviewController {
                 )
             })
             .await;
+            if !ctrl.alive.load(Ordering::Acquire) {
+                let _ = std::fs::remove_file(&trimmed_path);
+                return;
+            }
             match res {
                 Ok(Ok(())) => {
                     ctrl.exporting.set(false);
-                    if !ctrl.alive.load(Ordering::Acquire) {
-                        let _ = std::fs::remove_file(&trimmed_path);
-                        return;
-                    }
                     ctrl.temp_files.track(trimmed_path.clone());
                     ctrl.finalize_copy_file(&trimmed_path);
                 }
@@ -707,6 +728,7 @@ impl PreviewController {
     pub(super) fn discard_and_close(&self) {
         self.audio.close();
         self.cancel_and_cleanup_prebaked_gif();
+        self.alive.store(false, Ordering::SeqCst);
         self.temp_files.discard_all();
         self.bridge.close_recording();
     }

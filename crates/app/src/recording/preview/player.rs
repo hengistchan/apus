@@ -255,6 +255,9 @@ pub(super) fn start_preview_playback(
             })
             .await;
 
+            if !ctrl_decode.alive.load(Ordering::Acquire) {
+                return;
+            }
             ctrl_decode.decoding.set(false);
             if let Ok(Ok(media_ms)) = res
                 && media_ms > 200
@@ -317,6 +320,9 @@ pub(super) fn start_preview_playback(
     let queue_for_tick = Arc::clone(&incoming_frames);
     let ctrl_tick = ctrl.clone();
     let tick_task = set_interval(Duration::from_millis(33), move || {
+        if !ctrl_tick.alive.load(Ordering::Acquire) {
+            return;
+        }
         // Drain newly decoded preview frames so Frame 0 displays immediately.
         let batch: Vec<DecodedPreviewFrame> = queue_for_tick
             .lock()
@@ -359,10 +365,10 @@ pub(super) fn start_preview_playback(
     let ctrl_cleanup = ctrl.clone();
     let alive_cleanup = Arc::clone(&ctrl.alive);
     cleanup(move || {
-        tick_task.cancel();
         alive_cleanup.store(false, Ordering::SeqCst);
+        tick_task.cancel();
         ctrl_cleanup.audio.close();
-        ctrl_cleanup.cancel_and_cleanup_prebaked_gif();
+        ctrl_cleanup.cancel_prebake_background_only();
         ctrl_cleanup.temp_files.cleanup_all();
     });
 }
