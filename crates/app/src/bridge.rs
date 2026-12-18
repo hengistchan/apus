@@ -1185,11 +1185,27 @@ impl AppBridge {
     /// spawns off-thread PNG encoding, and returns the destination path immediately.
     #[must_use]
     pub fn save_rgba_auto_png(&self, prefix: &str, size: PhysicalSize, rgba: Arc<[u8]>) -> PathBuf {
+        self.save_rgba_auto_png_with_scale(prefix, size, 1.0, rgba)
+    }
+
+    /// Resolves a unique PNG path inside [`SharedSettings::save_directory`],
+    /// spawns off-thread PNG encoding with `pHYs` DPI metadata matching
+    /// `scale_factor`, and returns the destination path immediately.
+    #[must_use]
+    pub fn save_rgba_auto_png_with_scale(
+        &self,
+        prefix: &str,
+        size: PhysicalSize,
+        scale_factor: f64,
+        rgba: Arc<[u8]>,
+    ) -> PathBuf {
         let dir = self.shared_settings.save_directory();
         let path = unique_timestamped_path(&dir, prefix, "png");
         let path_bg = path.clone();
         std::thread::spawn(move || {
-            if let Err(err) = apus_platform::save_rgba_as_png(&rgba, size, &path_bg) {
+            if let Err(err) =
+                apus_platform::save_rgba_as_png_with_scale(&rgba, size, scale_factor, &path_bg)
+            {
                 tracing::error!(
                     error = %err,
                     path = %path_bg.display(),

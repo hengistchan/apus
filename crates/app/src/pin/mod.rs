@@ -22,7 +22,6 @@ use apus_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use apus_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use apus_core::pin::{MIN_PIN_DIMENSION, PinState};
 use apus_core::settings::ResolvedLanguage;
-use nsh_core::ImageRendering;
 use nsh_core::desktop::{WindowFrame, WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{WindowRef, current_window, window as desktop_window};
@@ -818,11 +817,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
             .inset_0()
             .size_full()
             .object_fit(ResizeMode::Contain)
-            .rounded(px(metrics::PIN_WINDOW_RADIUS))
-            .style_when(
-                move || pin_state_sig.get().scale() > 1.0,
-                |s| s.image_rendering(ImageRendering::Pixelated),
-            ),
+            .rounded(px(metrics::PIN_WINDOW_RADIUS)),
         );
     }
 

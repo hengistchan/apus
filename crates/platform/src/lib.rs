@@ -19,7 +19,10 @@ pub mod update;
 pub mod macos;
 
 pub use error::PlatformError;
-pub use export::{encode_rgba_to_png, save_rgba_as_png};
+pub use export::{
+    encode_rgba_to_png, encode_rgba_to_png_with_scale, save_rgba_as_png,
+    save_rgba_as_png_with_scale,
+};
 pub use ocr_worker::VISION_WORKER_FLAG;
 pub use services::{PlatformServices, default_services, system_locale};
 pub use traits::{

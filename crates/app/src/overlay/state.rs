@@ -21,7 +21,7 @@ use apus_core::pin::PinState;
 use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 use apus_core::selection::{ResizeHandle, SelectionHit};
 use apus_core::window::WindowSnapshot;
-use apus_platform::{CapturedFrame, PermissionStatus, save_rgba_as_png};
+use apus_platform::{CapturedFrame, PermissionStatus, save_rgba_as_png_with_scale};
 use nsh_core::prelude::{
     Cursor, KeyEvent, Owner, Signal, SignalEquals, blocking, signal, signal_with, spawn, timer,
 };
@@ -1367,9 +1367,12 @@ impl OverlayController {
         let Some(img) = self.build_exported_rgba() else {
             return;
         };
-        let _ = self
-            .bridge
-            .save_rgba_auto_png("Apus", img.size, Arc::from(img.rgba));
+        let _ = self.bridge.save_rgba_auto_png_with_scale(
+            "Apus",
+            img.size,
+            self.display.scale_factor,
+            Arc::from(img.rgba),
+        );
         self.bridge.close_overlay();
     }
 
@@ -1384,6 +1387,7 @@ impl OverlayController {
         };
         let bridge = self.bridge.clone();
         let bridge_task = bridge.clone();
+        let scale = self.display.scale_factor;
         let default_name = timestamp_filename("Apus", "png");
         bridge.close_overlay();
         bridge.spawn_detached(async move {
@@ -1401,7 +1405,10 @@ impl OverlayController {
                 ),
             };
             if let Some(path) = chosen {
-                let res = blocking(move || save_rgba_as_png(&img.rgba, img.size, &path)).await;
+                let res = blocking(move || {
+                    save_rgba_as_png_with_scale(&img.rgba, img.size, scale, &path)
+                })
+                .await;
                 if let Ok(Err(err)) = res {
                     tracing::error!(error = %err, "failed to save PNG screenshot");
                 }
