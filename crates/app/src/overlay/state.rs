@@ -1442,10 +1442,11 @@ impl OverlayController {
             sel.rect().height,
         ));
         let rgba: Arc<[u8]> = Arc::from(img.rgba);
+        let scale = self.display.scale_factor;
         self.bridge.close_overlay();
         let _ = self
             .bridge
-            .open_pin(rgba, img.size, global_origin, pin_state);
+            .open_pin_with_scale(rgba, img.size, global_origin, pin_state, scale);
     }
 
     /// Transitions the active selection into Scroll Capture mode, seeding the

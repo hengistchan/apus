@@ -1012,6 +1012,8 @@ fn decode_mp4_preview_stream_via_reader(
     max_frames: usize,
     on_frame: &mut dyn FnMut(PreviewFrame) -> bool,
 ) -> Result<usize, PlatformError> {
+    // SAFETY: Standard AVFoundation `AVAssetReader` + `AVAssetReaderTrackOutput`
+    // sequential video decoding and `CVPixelBuffer` locking on a background thread.
     objc2::rc::autoreleasepool(|_| unsafe {
         let asset = AVURLAsset::URLAssetWithURL_options(url, None);
         let asset_ref: &AVAsset = &asset;
@@ -1126,7 +1128,8 @@ fn decode_mp4_preview_stream_via_reader(
                                 max_width,
                             ))
                         });
-                        let src_bytes = std::slice::from_raw_parts(base, stride * (h as usize));
+                        let src_bytes =
+                            std::slice::from_raw_parts(base, stride.saturating_mul(h as usize));
                         let src_size = PhysicalSize::new(w, h);
                         if let Some(resized) =
                             resize_bgra_strided_to_rgba(src_bytes, src_size, stride, out_size)

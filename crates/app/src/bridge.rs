@@ -282,6 +282,8 @@ pub struct PinEntry {
     pub pixel_size: PhysicalSize,
     /// Initial logical origin in primary-top-left display coordinates.
     pub origin: LogicalPoint,
+    /// Backing display scale factor (`2.0` on Retina, `1.0` on standard DPI).
+    pub scale_factor: f64,
     /// Pure-Rust Smart Pin transform / opacity / OCR state.
     pub state: PinState,
 }
@@ -948,6 +950,28 @@ impl AppBridge {
         origin: LogicalPoint,
         state: PinState,
     ) -> u64 {
+        let inferred_scale = {
+            let base_w = state.base_size().width;
+            if base_w > 0.0 && pixel_size.width > 0 {
+                (f64::from(pixel_size.width) / base_w).max(1.0)
+            } else {
+                1.0
+            }
+        };
+        self.open_pin_with_scale(rgba, pixel_size, origin, state, inferred_scale)
+    }
+
+    /// Creates a new floating Smart Pin window with an explicit backing display
+    /// `scale_factor` (avoiding DPI distortion when `state.base_size()` is
+    /// shrunk to fit tall scroll captures).
+    pub fn open_pin_with_scale(
+        &self,
+        rgba: Arc<[u8]>,
+        pixel_size: PhysicalSize,
+        origin: LogicalPoint,
+        state: PinState,
+        scale_factor: f64,
+    ) -> u64 {
         let id = self.alloc_id();
         let pin_size = state.current_size();
         let display_rects = self.active_display_bounds();
@@ -967,6 +991,11 @@ impl AppBridge {
             rgba,
             pixel_size,
             origin: clamped_origin,
+            scale_factor: if scale_factor.is_finite() && scale_factor > 0.0 {
+                scale_factor.max(1.0)
+            } else {
+                1.0
+            },
             state,
         };
         self.pins.update(|list| list.push(entry));

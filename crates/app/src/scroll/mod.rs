@@ -290,7 +290,7 @@ impl ScrollHudState {
                 let pin_size = fit_scroll_pin_size(logical_w, logical_h, max_pin_h);
                 let pin_state = PinState::new(pin_size);
                 let rgba_arc: Arc<[u8]> = Arc::from(image.rgba);
-                bridge.open_pin(rgba_arc, image.size, origin, pin_state);
+                bridge.open_pin_with_scale(rgba_arc, image.size, origin, pin_state, scale);
             }
             bridge.close_scroll();
         });

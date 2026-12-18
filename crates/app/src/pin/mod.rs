@@ -140,6 +140,7 @@ pub(crate) struct PinController {
     pub(crate) pin_id: u64,
     pub(crate) rgba: Arc<[u8]>,
     pub(crate) pixel_size: PhysicalSize,
+    pub(crate) scale_factor: f64,
     pub(crate) bridge: AppBridge,
     pub(crate) window_ref: WindowRef,
     pub(crate) pin_state: Signal<PinState>,
@@ -170,6 +171,7 @@ impl PinController {
             pin_id: entry.id,
             rgba: Arc::clone(&entry.rgba),
             pixel_size: entry.pixel_size,
+            scale_factor: entry.scale_factor,
             bridge,
             window_ref,
             pin_state: signal(entry.state),
@@ -651,9 +653,8 @@ impl PinController {
     }
 
     fn native_scale_factor(&self) -> f64 {
-        let base_w = self.pin_state.get_untracked().base_size().width;
-        if base_w > 0.0 && self.pixel_size.width > 0 {
-            (f64::from(self.pixel_size.width) / base_w).max(1.0)
+        if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor.max(1.0)
         } else {
             1.0
         }
@@ -1193,6 +1194,7 @@ mod tests {
             rgba,
             pixel_size: PhysicalSize::new(w, h),
             origin: LogicalPoint::new(100.0, 120.0),
+            scale_factor: 1.0,
             state: PinState::new(LogicalSize::new(240.0, 160.0)),
         }
     }
@@ -1240,6 +1242,7 @@ mod tests {
                     rgba: Arc::from([]),
                     pixel_size: PhysicalSize::new(0, 0),
                     origin: LogicalPoint::new(0.0, 0.0),
+                    scale_factor: 1.0,
                     state: PinState::new(LogicalSize::new(100.0, 80.0)),
                 };
                 pin_content(entry, bridge)
@@ -1319,6 +1322,7 @@ mod tests {
                     rgba: Arc::from(vec![200_u8; 72 * 720 * 4]),
                     pixel_size: PhysicalSize::new(72, 720),
                     origin: LogicalPoint::new(100.0, 40.0),
+                    scale_factor: 1.0,
                     state: PinState::new(LogicalSize::new(72.0, 720.0)),
                 };
                 pin_content(entry, bridge)
@@ -1460,6 +1464,7 @@ mod tests {
                     rgba: Arc::from(vec![200_u8; 180 * 100 * 4]),
                     pixel_size: PhysicalSize::new(180, 100),
                     origin: LogicalPoint::new(100.0, 100.0),
+                    scale_factor: 1.0,
                     state,
                 };
                 pin_content(entry, bridge)
@@ -1517,6 +1522,7 @@ mod tests {
                     rgba: Arc::from(vec![200_u8; 96 * 64 * 4]),
                     pixel_size: PhysicalSize::new(96, 64),
                     origin: LogicalPoint::new(100.0, 100.0),
+                    scale_factor: 1.0,
                     state: PinState::new(LogicalSize::new(96.0, 64.0)),
                 };
                 pin_content(entry, bridge)
