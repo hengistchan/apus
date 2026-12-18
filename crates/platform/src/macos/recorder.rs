@@ -929,7 +929,7 @@ fn decode_mp4_preview_stream_inner(
         generator.setAppliesPreferredTrackTransform(true);
         generator.setMaximumSize(CGSize::new(max_dim, max_dim));
         let tolerance = CMTime {
-            value: 60, // ±0.1s at timescale 600 for fast keyframe-assisted preview seeking
+            value: 15, // ±25ms at timescale 600 so adjacent preview steps stay distinct
             timescale: 600,
             flags: CMTimeFlags::Valid,
             epoch: 0,
@@ -941,9 +941,9 @@ fn decode_mp4_preview_stream_inner(
         let step_secs = if target_count > 1 {
             duration_secs / (target_count as f64)
         } else {
-            0.0
+            duration_secs
         };
-        let delay_ms = ((step_secs * 1000.0).round() as u64).clamp(80, 500);
+        let delay_ms = ((step_secs * 1000.0).round() as u64).max(16);
 
         for i in 0..target_count {
             let t_secs = (i as f64) * step_secs;

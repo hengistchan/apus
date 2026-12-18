@@ -11,7 +11,7 @@ use apus_platform::{PreviewAudioPlayer, load_recording_preview_stream};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{
     AnyElement, Interactive, IntoElement, ParentElement, PressEvent, ResizeMode, Signal, Styled,
-    blocking, cleanup, image, px, set_interval, text, view, when,
+    blocking, cleanup, computed, image, px, set_interval, signal, text, view, when,
 };
 
 use super::PreviewController;
@@ -26,6 +26,7 @@ pub(super) const PREVIEW_DECODE_MAX_FRAMES: usize = 60;
 /// across the full timeline without mid-video truncation.
 const PREVIEW_MAX_MEMORY_BYTES: usize = 96 * 1024 * 1024;
 const SEEK_SYNC_COOLDOWN: Duration = Duration::from_millis(180);
+const AUDIO_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Supported preview playback speed presets.
 pub(crate) const PLAYBACK_RATES: [f32; 4] = [0.5, 1.0, 1.5, 2.0];
@@ -56,12 +57,70 @@ pub(super) struct DecodedPreviewFrame {
     pub(super) src: ImageSrc,
 }
 
-/// Thread-safe handle wrapping [`PreviewAudioPlayer`] with seek cooldown
-/// tracking so async AVFoundation seeks never fight the 30Hz UI scrubber.
+/// Filters raw audio clock samples so an unready, seeking, or stalled
+/// `AVPlayer` clock never traps the UI playhead at `0` or a frozen timestamp.
+#[derive(Debug, Default)]
+struct AudioClockTracker {
+    last_seek_at: Option<Instant>,
+    last_sample: Option<(u64, Instant)>,
+    has_advanced: bool,
+}
+
+impl AudioClockTracker {
+    fn note_seek(&mut self, now: Instant) {
+        self.last_seek_at = Some(now);
+        self.last_sample = None;
+        self.has_advanced = false;
+    }
+
+    fn note_pause(&mut self) {
+        self.last_sample = None;
+        self.has_advanced = false;
+    }
+
+    fn filter(&mut self, raw_ms: Option<u64>, now: Instant) -> Option<u64> {
+        if self
+            .last_seek_at
+            .is_some_and(|t| now.saturating_duration_since(t) < SEEK_SYNC_COOLDOWN)
+        {
+            return None;
+        }
+        let ms = raw_ms?;
+        match self.last_sample {
+            Some((prev_ms, since)) => {
+                if ms != prev_ms {
+                    self.last_sample = Some((ms, now));
+                    self.has_advanced = true;
+                    Some(ms)
+                } else if !self.has_advanced
+                    || now.saturating_duration_since(since) > AUDIO_STALL_TIMEOUT
+                {
+                    None
+                } else {
+                    Some(ms)
+                }
+            }
+            None => {
+                self.last_sample = Some((ms, now));
+                if ms == 0 {
+                    // Wait until the audio clock visibly advances past 0 before
+                    // allowing it to override the 30Hz UI playhead.
+                    None
+                } else {
+                    self.has_advanced = true;
+                    Some(ms)
+                }
+            }
+        }
+    }
+}
+
+/// Thread-safe handle wrapping [`PreviewAudioPlayer`] with seek cooldown and
+/// stall tracking so async AVFoundation seeks never fight the 30Hz UI scrubber.
 #[derive(Clone, Default)]
 pub(super) struct AudioSyncController {
     player: Arc<Mutex<Option<PreviewAudioPlayer>>>,
-    last_seek_at: Arc<Mutex<Option<Instant>>>,
+    tracker: Arc<Mutex<AudioClockTracker>>,
 }
 
 impl AudioSyncController {
@@ -84,12 +143,15 @@ impl AudioSyncController {
         if let Ok(mut slot) = self.player.lock() {
             *slot = Some(player);
         }
-        if let Ok(mut ts) = self.last_seek_at.lock() {
-            *ts = Some(Instant::now());
+        if let Ok(mut tracker) = self.tracker.lock() {
+            tracker.note_seek(Instant::now());
         }
     }
 
     pub(super) fn play(&self) {
+        if let Ok(mut tracker) = self.tracker.lock() {
+            tracker.note_pause();
+        }
         if let Ok(guard) = self.player.lock()
             && let Some(player) = guard.as_ref()
         {
@@ -98,6 +160,9 @@ impl AudioSyncController {
     }
 
     pub(super) fn pause(&self) {
+        if let Ok(mut tracker) = self.tracker.lock() {
+            tracker.note_pause();
+        }
         if let Ok(guard) = self.player.lock()
             && let Some(player) = guard.as_ref()
         {
@@ -106,8 +171,8 @@ impl AudioSyncController {
     }
 
     pub(super) fn seek_ms(&self, ms: u64) {
-        if let Ok(mut ts) = self.last_seek_at.lock() {
-            *ts = Some(Instant::now());
+        if let Ok(mut tracker) = self.tracker.lock() {
+            tracker.note_seek(Instant::now());
         }
         if let Ok(guard) = self.player.lock()
             && let Some(player) = guard.as_ref()
@@ -133,17 +198,12 @@ impl AudioSyncController {
     }
 
     pub(super) fn current_time_ms_if_settled(&self) -> Option<u64> {
-        let in_cooldown = self
-            .last_seek_at
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some_and(|t| t.elapsed() < SEEK_SYNC_COOLDOWN);
-        if in_cooldown {
-            return None;
-        }
-        let guard = self.player.lock().ok()?;
-        guard.as_ref()?.current_time_ms()
+        let now = Instant::now();
+        let raw_ms = {
+            let guard = self.player.lock().ok()?;
+            guard.as_ref()?.current_time_ms()
+        };
+        self.tracker.lock().ok()?.filter(raw_ms, now)
     }
 
     pub(super) fn close(&self) {
@@ -384,30 +444,66 @@ pub(super) fn build_video_stage(
     let decoding = ctrl.decoding;
     let c_click = ctrl.clone();
     let theme_pref = ctrl.bridge.theme_pref;
+    let alive = Arc::clone(&ctrl.alive);
 
-    let has_frames = move || !frames.get().is_empty();
+    let has_frames = move || !frames.with(Vec::is_empty);
+    let active_frame = computed(move || {
+        let pos = playhead_ms.get();
+        let idx = frame_timestamps.with(|ts| frame_index_for_time(ts, pos));
+        frames.with(|list| {
+            idx.and_then(|i| list.get(i))
+                .or_else(|| list.first())
+                .cloned()
+        })
+    });
+    let settled_frame: Signal<Option<DecodedPreviewFrame>> = signal(None);
 
     let frame_view = when(has_frames, move || {
-        image(move || {
-            let list = frames.get();
-            let ts = frame_timestamps.get();
-            let pos = playhead_ms.get();
-            if let Some(idx) = frame_index_for_time(&ts, pos)
-                && let Some(frame) = list.get(idx)
-            {
-                return frame.src.clone();
-            }
-            if let Some(first) = list.first() {
-                return first.src.clone();
-            }
-            ImageSrc::rgba(1, 1, vec![0, 0, 0, 0])
-        })
-        .size_full()
-        .object_fit(ResizeMode::Contain)
+        let alive_load = Arc::clone(&alive);
+        view()
+            .size_full()
+            .relative()
+            .child(when(
+                move || settled_frame.get().is_some(),
+                move || {
+                    image(move || {
+                        settled_frame
+                            .get()
+                            .map_or_else(|| ImageSrc::rgba(1, 1, vec![0, 0, 0, 0]), |f| f.src)
+                    })
+                    .test_id("preview-stage-settled-frame")
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ResizeMode::Contain)
+                },
+            ))
+            .child(
+                image(move || {
+                    active_frame
+                        .get()
+                        .map_or_else(|| ImageSrc::rgba(1, 1, vec![0, 0, 0, 0]), |f| f.src)
+                })
+                .test_id("preview-stage-active-frame")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ResizeMode::Contain)
+                .on_load(
+                    move |_: &nsh_core::geometry::Size<nsh_core::geometry::DevicePixels>| {
+                        if !alive_load.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Some(cur) = active_frame.get_untracked() {
+                            settled_frame.set(Some(cur));
+                        }
+                    },
+                ),
+            )
     });
 
     let loading_placeholder = when(
-        move || frames.get().is_empty(),
+        move || frames.with(Vec::is_empty),
         move || {
             view()
                 .size_full()
@@ -504,5 +600,246 @@ mod tests {
             advance_playhead_step(1_200, 33, 1.0, trim, Some(1_550));
         assert_eq!(pos_reconcile, 1_550);
         assert!(!looped_reconcile);
+    }
+
+    #[test]
+    fn audio_clock_tracker_ignores_stalled_zero_and_cooldown_then_tracks_live_clock() {
+        let mut tracker = AudioClockTracker::default();
+        let t0 = Instant::now();
+        tracker.note_seek(t0);
+
+        // Inside SEEK_SYNC_COOLDOWN (180ms), any sample is ignored.
+        assert_eq!(
+            tracker.filter(Some(500), t0 + Duration::from_millis(80)),
+            None
+        );
+
+        // After cooldown, an initial `0` (e.g. AVPlayer not yet advancing) must
+        // not snap the UI playhead back to 0.
+        assert_eq!(
+            tracker.filter(Some(0), t0 + Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(
+            tracker.filter(Some(0), t0 + Duration::from_millis(300)),
+            None
+        );
+        assert_eq!(
+            tracker.filter(Some(0), t0 + Duration::from_millis(500)),
+            None
+        );
+
+        // Once the audio clock advances, samples are forwarded.
+        assert_eq!(
+            tracker.filter(Some(42), t0 + Duration::from_millis(540)),
+            Some(42)
+        );
+        assert_eq!(
+            tracker.filter(Some(75), t0 + Duration::from_millis(575)),
+            Some(75)
+        );
+
+        // If the clock stalls at the same timestamp past AUDIO_STALL_TIMEOUT,
+        // stop trusting it so the 30Hz UI timer continues animating smoothly.
+        assert_eq!(
+            tracker.filter(Some(75), t0 + Duration::from_millis(800)),
+            None
+        );
+    }
+
+    #[test]
+    fn headless_video_stage_advances_frames_and_playhead_without_audio()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        use apus_core::recording::RecordingFormat;
+        use apus_core::settings::{AppSettings, LanguagePreference};
+        use nsh_core::prelude::{Component, IntoElement, NoEvent, Owner, Scope, view};
+        use nsh_engine::{EngineConfig, Root};
+
+        use super::super::export::{PrebakedGifState, TempFileRegistry};
+        use super::super::timeline::build_timeline_section;
+        use crate::bridge::AppBridge;
+
+        fn solid_frame(ts_ms: u64, r: u8, g: u8, b: u8) -> DecodedPreviewFrame {
+            let mut rgba = Vec::with_capacity(4 * 4 * 4);
+            for _ in 0..16 {
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            DecodedPreviewFrame {
+                timestamp_ms: ts_ms,
+                src: ImageSrc::rgba(4, 4, rgba),
+            }
+        }
+
+        struct VideoStageFixture;
+        impl Component for VideoStageFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let total_ms = signal(800u64);
+                let trim = signal(TrimRange::full(800));
+                let playhead_ms = signal(0u64);
+                let playing = signal(true);
+                let audio_muted = signal(false);
+                let playback_rate = signal(1.0_f32);
+                let decoding = signal(false);
+                let exporting = signal(false);
+                let status_note = signal(None);
+                let format = signal(RecordingFormat::Mp4);
+                let gif_fps = signal(15u32);
+                let gif_quality = signal(super::super::GifQualityPreset::default());
+                let prebaked_gif = signal(PrebakedGifState::Idle);
+                let pending_gif_action = signal(None);
+                let saved_output_path = signal(None);
+                let alive = Arc::new(AtomicBool::new(true));
+
+                let ctrl = PreviewController {
+                    owner: Owner::current(),
+                    bridge: bridge.clone(),
+                    temp_path: PathBuf::from("/tmp/apus-stage-test.mp4"),
+                    scale_factor: 2.0,
+                    mp4_size_bytes: 1024,
+                    format,
+                    gif_fps,
+                    gif_quality,
+                    total_ms,
+                    trim,
+                    playhead_ms,
+                    playing,
+                    audio_muted,
+                    playback_rate,
+                    audio: AudioSyncController::default(),
+                    decoding,
+                    exporting,
+                    status_note,
+                    prebaked_gif,
+                    pending_gif_action,
+                    prebake_seq: Arc::new(AtomicU64::new(0)),
+                    prebake_cancel: Arc::new(Mutex::new(None)),
+                    alive,
+                    temp_files: TempFileRegistry::default(),
+                    saved_output_path,
+                };
+
+                let sample_frames = vec![
+                    solid_frame(0, 255, 0, 0),
+                    solid_frame(120, 0, 255, 0),
+                    solid_frame(240, 0, 0, 255),
+                    solid_frame(360, 255, 255, 0),
+                ];
+                let frames = signal(sample_frames);
+                let frame_timestamps = signal(vec![0, 120, 240, 360]);
+                let track_width = signal(480.0_f32);
+                let drag_target = signal(None);
+                let drag_initial_trim = signal(None);
+
+                // Drive the same 30Hz playback tick used by `start_preview_playback`.
+                let ctrl_tick = ctrl.clone();
+                let tick_task = set_interval(Duration::from_millis(33), move || {
+                    if !ctrl_tick.alive.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if ctrl_tick.playing.get_untracked() && drag_target.get_untracked().is_none() {
+                        let cur_trim = ctrl_tick.trim.get_untracked();
+                        let rate = ctrl_tick.playback_rate.get_untracked();
+                        let audio_ms = ctrl_tick.audio.current_time_ms_if_settled();
+                        let cur_pos = ctrl_tick.playhead_ms.get_untracked();
+                        let (next, _) =
+                            advance_playhead_step(cur_pos, 33, rate, cur_trim, audio_ms);
+                        ctrl_tick.playhead_ms.set(next);
+                    }
+                });
+                let alive_cleanup = Arc::clone(&ctrl.alive);
+                cleanup(move || {
+                    alive_cleanup.store(false, Ordering::SeqCst);
+                    tick_task.cancel();
+                });
+
+                let settings_sig = bridge.settings;
+                view()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(build_video_stage(
+                        &ctrl,
+                        frames,
+                        frame_timestamps,
+                        settings_sig,
+                    ))
+                    .child(build_timeline_section(
+                        &ctrl,
+                        settings_sig,
+                        track_width,
+                        drag_target,
+                        drag_initial_trim,
+                    ))
+            }
+        }
+
+        let observed_uris: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let uris_cb = Arc::clone(&observed_uris);
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(Root::new::<VideoStageFixture>(|| ())))?;
+        app.wait_for("id:preview-stage-active-frame")?;
+        let stage_id = app.screen().id("id:preview-stage-active-frame")?;
+
+        app.observe(move |_phase, batch| {
+            for item in &batch.items {
+                if let nsh_core::MountItem::Image {
+                    id,
+                    source: Some(src),
+                    ..
+                } = item
+                    && *id == stage_id
+                    && let Ok(mut g) = uris_cb.lock()
+                    && g.last().map(String::as_str) != Some(&*src.uri)
+                {
+                    g.push(src.uri.to_string());
+                }
+            }
+        });
+
+        app.wait(Duration::from_millis(450))?;
+
+        let uris = observed_uris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            uris.len() >= 3,
+            "expected video stage to cycle through multiple frame URIs during playback, got {uris:?}"
+        );
+        // Playhead time readout should also have moved past 00:00.0.
+        assert!(
+            !app.shows("00:00.0  ·"),
+            "expected timeline playhead readout to advance past 00:00.0, texts={:?}",
+            app.screen().texts()
+        );
+
+        // Pausing stops further frame changes.
+        app.press("id:preview-play-btn")?;
+        app.wait_for("Play")?;
+        let count_at_pause = observed_uris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        app.wait(Duration::from_millis(200))?;
+        let count_after_pause = observed_uris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(
+            count_at_pause, count_after_pause,
+            "paused video stage must not advance frames"
+        );
+
+        Ok(())
     }
 }
