@@ -635,25 +635,40 @@ impl PinController {
 
         let rgba = Arc::clone(&self.rgba);
         let phys_size = self.pixel_size;
+        let scale = self.native_scale_factor();
         let bridge = self.bridge.clone();
         self.show_toast(strings(self.lang()).pin_copied_image);
 
         self.spawn_in_window(async move {
-            let res =
-                blocking(move || bridge.copy_rgba_image(phys_size.width, phys_size.height, &rgba))
-                    .await;
+            let res = blocking(move || {
+                bridge.copy_rgba_image_with_scale(phys_size.width, phys_size.height, &rgba, scale)
+            })
+            .await;
             if let Ok(Err(err)) = res {
                 tracing::error!(error = %err, "failed to copy Smart Pin image to clipboard");
             }
         });
     }
 
+    fn native_scale_factor(&self) -> f64 {
+        let base_w = self.pin_state.get_untracked().base_size().width;
+        if base_w > 0.0 && self.pixel_size.width > 0 {
+            (f64::from(self.pixel_size.width) / base_w).max(1.0)
+        } else {
+            1.0
+        }
+    }
+
     /// Saves the pinned RGBA buffer directly to the configured save directory
     /// off-thread (`Cmd+S` / Save button) and shows a confirmation toast.
     pub(crate) fn save_png_action(&self) {
-        let path =
-            self.bridge
-                .save_rgba_auto_png("Apus-Pin", self.pixel_size, Arc::clone(&self.rgba));
+        let scale = self.native_scale_factor();
+        let path = self.bridge.save_rgba_auto_png_with_scale(
+            "Apus-Pin",
+            self.pixel_size,
+            scale,
+            Arc::clone(&self.rgba),
+        );
         let display_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -667,6 +682,7 @@ impl PinController {
         let default_name = timestamp_filename("Apus-Pin", "png");
         let rgba = Arc::clone(&self.rgba);
         let phys_size = self.pixel_size;
+        let scale = self.native_scale_factor();
         let ctrl = self.clone();
 
         self.spawn_in_window(async move {
@@ -689,9 +705,10 @@ impl PinController {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or(default_name);
 
-            let write_res =
-                blocking(move || apus_platform::save_rgba_as_png(&rgba, phys_size, &target_path))
-                    .await;
+            let write_res = blocking(move || {
+                apus_platform::save_rgba_as_png_with_scale(&rgba, phys_size, scale, &target_path)
+            })
+            .await;
 
             match write_res {
                 Ok(Ok(())) => ctrl.show_toast(display_name),

@@ -295,7 +295,7 @@ fn start_mp4_recording(
         config.setExcludesCurrentProcessAudio(true);
         config.setCaptureMicrophone(capture_mic);
         config.setColorSpaceName(kCGColorSpaceSRGB);
-        config.setQueueDepth(3);
+        config.setQueueDepth(6);
         config.setMinimumFrameInterval(CMTime {
             value: 1,
             timescale: fps,

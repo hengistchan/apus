@@ -223,6 +223,17 @@ pub trait ClipboardProvider: Send + Sync {
     /// Copies an RGBA8 image to the system clipboard.
     fn write_image_rgba(&self, rgba: &[u8], size: PhysicalSize) -> Result<(), PlatformError>;
 
+    /// Copies an RGBA8 image to the system clipboard with `pHYs` DPI metadata
+    /// matching `scale_factor` (e.g. 144 DPI at `2.0` Retina).
+    fn write_image_rgba_with_scale(
+        &self,
+        rgba: &[u8],
+        size: PhysicalSize,
+        _scale_factor: f64,
+    ) -> Result<(), PlatformError> {
+        self.write_image_rgba(rgba, size)
+    }
+
     /// Copies UTF-8 plain text to the system clipboard.
     fn write_text(&self, text: &str) -> Result<(), PlatformError>;
 

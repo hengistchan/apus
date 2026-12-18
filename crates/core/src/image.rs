@@ -283,7 +283,38 @@ fn swizzle_rb_copy_chunk(src: &[u8], dst: &mut [u8]) {
 
 /// Swaps red and blue channels in place for a tightly packed 32-bit buffer
 /// (`RGBA8 <-> BGRA8`, lossless).
+///
+/// Buffers smaller than `4 MiB` run single-threaded; larger Retina/5K buffers
+/// parallelize across worker threads via `std::thread::scope`.
 pub fn swap_red_blue_in_place(pixels: &mut [u8]) {
+    if pixels.len() < PARALLEL_SWIZZLE_THRESHOLD_BYTES {
+        swap_rb_in_place_chunk(pixels);
+        return;
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 8);
+    if threads <= 1 {
+        swap_rb_in_place_chunk(pixels);
+        return;
+    }
+
+    let total_pixels = pixels.len() / 4;
+    let chunk_pixels = total_pixels.div_ceil(threads).max(16);
+    let chunk_bytes = chunk_pixels * 4;
+
+    std::thread::scope(|s| {
+        for chunk in pixels.chunks_mut(chunk_bytes) {
+            s.spawn(move || {
+                swap_rb_in_place_chunk(chunk);
+            });
+        }
+    });
+}
+
+#[inline]
+fn swap_rb_in_place_chunk(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }

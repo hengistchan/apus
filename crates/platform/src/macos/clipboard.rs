@@ -10,7 +10,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSData, NSString, NSURL};
 
 use crate::error::PlatformError;
-use crate::export::encode_rgba_to_png;
+use crate::export::{encode_rgba_to_png, encode_rgba_to_png_with_scale};
 use crate::traits::ClipboardProvider;
 
 /// macOS [`ClipboardProvider`] backed by `NSPasteboard::generalPasteboard()`.
@@ -19,7 +19,20 @@ pub struct MacClipboardProvider;
 
 impl ClipboardProvider for MacClipboardProvider {
     fn write_image_rgba(&self, rgba: &[u8], size: PhysicalSize) -> Result<(), PlatformError> {
-        let png_bytes = encode_rgba_to_png(rgba, size)?;
+        self.write_image_rgba_with_scale(rgba, size, 1.0)
+    }
+
+    fn write_image_rgba_with_scale(
+        &self,
+        rgba: &[u8],
+        size: PhysicalSize,
+        scale_factor: f64,
+    ) -> Result<(), PlatformError> {
+        let png_bytes = if (scale_factor - 1.0).abs() < f64::EPSILON {
+            encode_rgba_to_png(rgba, size)?
+        } else {
+            encode_rgba_to_png_with_scale(rgba, size, scale_factor)?
+        };
         autoreleasepool(|_| {
             let data = NSData::with_bytes(&png_bytes);
             let pasteboard = NSPasteboard::generalPasteboard();

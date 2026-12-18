@@ -57,11 +57,11 @@ pub fn encode_rgba_to_png_with_scale(
     Ok(out)
 }
 
-/// Pixel count threshold (~8 MP, e.g. 4K+ or tall scroll captures) above which
-/// `save_rgba_as_png` switches from `Filter::Adaptive` to `Filter::Sub` to
-/// avoid evaluating all 5 PNG row filters per scanline (2–3x faster disk export
-/// with negligible file-size impact).
-const LARGE_PNG_PIXEL_THRESHOLD: u64 = 8_000_000;
+/// Pixel count threshold (~2 MP, e.g. 2x Retina screenshots or tall scroll
+/// captures) above which `save_rgba_as_png` switches from `Filter::Adaptive`
+/// to `Filter::Sub` to avoid evaluating all 5 PNG row filters per scanline
+/// (2–3x faster disk export with negligible file-size impact).
+const LARGE_PNG_PIXEL_THRESHOLD: u64 = 2_000_000;
 
 /// Writes an RGBA8 pixel buffer to `path` as a PNG file.
 pub fn save_rgba_as_png(rgba: &[u8], size: PhysicalSize, path: &Path) -> Result<(), PlatformError> {
@@ -79,7 +79,11 @@ pub fn save_rgba_as_png_with_scale(
     let file = File::create(path).map_err(|err| {
         PlatformError::Backend(format!("failed to create {}: {err}", path.display()))
     })?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), size.width, size.height);
+    let mut encoder = png::Encoder::new(
+        BufWriter::with_capacity(256 * 1024, file),
+        size.width,
+        size.height,
+    );
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);

@@ -1149,12 +1149,24 @@ impl AppBridge {
     /// Copies a raw straight RGBA8 image directly to the system clipboard via
     /// `apus-platform` (`NSPasteboard`, avoiding temp-file PNG round-trips).
     pub fn copy_rgba_image(&self, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+        self.copy_rgba_image_with_scale(width, height, rgba, 1.0)
+    }
+
+    /// Copies a raw straight RGBA8 image directly to the system clipboard with
+    /// `pHYs` DPI metadata matching `scale_factor` (e.g. `144 DPI` at `2.0`).
+    pub fn copy_rgba_image_with_scale(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        scale_factor: f64,
+    ) -> Result<(), String> {
         let Some(services) = &self.services else {
             return Err("platform services unavailable".to_string());
         };
         services
             .clipboard
-            .write_image_rgba(rgba, PhysicalSize::new(width, height))
+            .write_image_rgba_with_scale(rgba, PhysicalSize::new(width, height), scale_factor)
             .map_err(|e| e.to_string())
     }
 

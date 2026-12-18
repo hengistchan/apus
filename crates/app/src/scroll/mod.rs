@@ -23,7 +23,7 @@ use apus_core::coords::{
 use apus_core::image::RgbaImageData;
 use apus_core::pin::{PinState, fit_scroll_pin_size};
 use apus_core::settings::ResolvedLanguage;
-use apus_platform::save_rgba_as_png;
+use apus_platform::save_rgba_as_png_with_scale;
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, window as desktop_window};
@@ -165,13 +165,17 @@ impl ScrollHudState {
         self.spawn_in_window(async move {
             let pipeline = state.pipeline.clone();
             let bridge_bg = bridge.clone();
+            let scale = state.scale_factor;
             let res = blocking(move || {
                 let Some(image) = pipeline.take_stitched_image() else {
                     return Ok(());
                 };
-                if let Err(err) =
-                    bridge_bg.copy_rgba_image(image.size.width, image.size.height, &image.rgba)
-                {
+                if let Err(err) = bridge_bg.copy_rgba_image_with_scale(
+                    image.size.width,
+                    image.size.height,
+                    &image.rgba,
+                    scale,
+                ) {
                     pipeline.restore_stitched_image(&image);
                     return Err(err);
                 }
@@ -217,11 +221,14 @@ impl ScrollHudState {
         self.spawn_in_window(async move {
             let pipeline = state.pipeline.clone();
             let path_bg = path.clone();
+            let scale = state.scale_factor;
             let res = blocking(move || {
                 let Some(image) = pipeline.take_stitched_image() else {
                     return Ok(());
                 };
-                if let Err(err) = save_rgba_as_png(&image.rgba, image.size, &path_bg) {
+                if let Err(err) =
+                    save_rgba_as_png_with_scale(&image.rgba, image.size, scale, &path_bg)
+                {
                     pipeline.restore_stitched_image(&image);
                     return Err(err.to_string());
                 }

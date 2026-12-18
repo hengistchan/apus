@@ -1346,10 +1346,16 @@ impl OverlayController {
         };
         let bridge = self.bridge.clone();
         let bridge_task = bridge.clone();
+        let scale = self.display.scale_factor;
         bridge.close_overlay();
         bridge.spawn_detached(async move {
             let res = blocking(move || {
-                bridge_task.copy_rgba_image(img.size.width, img.size.height, &img.rgba)
+                bridge_task.copy_rgba_image_with_scale(
+                    img.size.width,
+                    img.size.height,
+                    &img.rgba,
+                    scale,
+                )
             })
             .await;
             if let Ok(Err(err)) = res {

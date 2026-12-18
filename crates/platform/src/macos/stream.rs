@@ -177,7 +177,7 @@ impl MacRegionStream {
                 flags: CMTimeFlags::Valid,
                 epoch: 0,
             });
-            config.setQueueDepth(3);
+            config.setQueueDepth(5);
             config.setShowsCursor(shows_cursor);
             config.setColorSpaceName(kCGColorSpaceSRGB);
 
