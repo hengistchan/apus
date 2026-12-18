@@ -30,8 +30,8 @@ use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::prelude::{
     AnyElement, Cursor, Element, Interactive, IntoElement, KeyEvent, MacOsBackdrop,
     MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, ParentElement, ResizeMode,
-    Signal, Styled, batch, blocking, cleanup, dynamic, each, effect, element_ref, image, point, px,
-    scroll, set_interval, signal, size, spawn, text, view,
+    Signal, Styled, batch, blocking, cleanup, computed, dynamic, each, effect, element_ref, image,
+    point, px, scroll, set_interval, signal, size, spawn, text, view,
 };
 
 use crate::bridge::{AppBridge, ScrollSession};
@@ -483,13 +483,16 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
 
     let well_w = HUD_WIDTH - HUD_CHROME_PAD * 2.0;
     let preview_scroll_ref = element_ref();
+    let settled_preview_src: Signal<Option<ImageSrc>> = signal(None);
+    let has_preview_sig = computed(move || preview_src_sig.with(Option::is_some));
+    let is_scrollable_sig = computed(move || {
+        compute_preview_presentation(preview_size_sig.get(), well_w, PREVIEW_WELL_H)
+            .is_some_and(|p| p.scrollable)
+    });
     effect(move || {
-        let sz = preview_size_sig.get();
+        let _sz = preview_size_sig.get();
         let phase = phase_sig.get_untracked();
-        if phase == ScrollPhase::Capturing
-            && compute_preview_presentation(sz, well_w, PREVIEW_WELL_H)
-                .is_some_and(|p| p.scrollable)
-        {
+        if phase == ScrollPhase::Capturing && is_scrollable_sig.get_untracked() {
             preview_scroll_ref.scroll_to_end(false);
         }
     });
@@ -538,13 +541,8 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                     SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).bg_subtle)
                 })
                 .child(dynamic(move || {
-                    let has_preview = preview_src_sig.get().is_some();
-                    let scrollable = compute_preview_presentation(
-                        preview_size_sig.get(),
-                        well_w,
-                        PREVIEW_WELL_H,
-                    )
-                    .is_some_and(|p| p.scrollable);
+                    let has_preview = has_preview_sig.get();
+                    let scrollable = is_scrollable_sig.get();
 
                     if !has_preview {
                         return text(move || {
@@ -560,27 +558,64 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                         .into_element();
                     }
 
-                    let img_el =
-                        image(move || preview_src_sig.get().unwrap_or_else(|| ImageSrc::from("")))
-                            .object_fit(ResizeMode::Contain)
-                            .w(move || {
-                                let w = compute_preview_presentation(
-                                    preview_size_sig.get(),
-                                    well_w,
-                                    PREVIEW_WELL_H,
-                                )
-                                .map_or(well_w as f32, |p| p.width);
-                                px(w)
+                    // Keep the previously decoded frame visible in a backing layer
+                    // while `image::set` decodes each new `ImageSrc::rgba` off-thread,
+                    // and only remount this subtree when `has_preview` or `scrollable`
+                    // flips so rapid progress ticks update the image in place.
+                    let scroll_ref_load = scroll_ref_well;
+                    let img_el = view()
+                        .relative()
+                        .w(move || {
+                            let w = compute_preview_presentation(
+                                preview_size_sig.get(),
+                                well_w,
+                                PREVIEW_WELL_H,
+                            )
+                            .map_or(well_w as f32, |p| p.width);
+                            px(w)
+                        })
+                        .h(move || {
+                            let h = compute_preview_presentation(
+                                preview_size_sig.get(),
+                                well_w,
+                                PREVIEW_WELL_H,
+                            )
+                            .map_or(PREVIEW_WELL_H as f32, |p| p.height);
+                            px(h)
+                        })
+                        .child(
+                            image(move || {
+                                settled_preview_src
+                                    .get()
+                                    .unwrap_or_else(|| ImageSrc::from(""))
                             })
-                            .h(move || {
-                                let h = compute_preview_presentation(
-                                    preview_size_sig.get(),
-                                    well_w,
-                                    PREVIEW_WELL_H,
-                                )
-                                .map_or(PREVIEW_WELL_H as f32, |p| p.height);
-                                px(h)
-                            });
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ResizeMode::Contain),
+                        )
+                        .child(
+                            image(move || {
+                                preview_src_sig.get().unwrap_or_else(|| ImageSrc::from(""))
+                            })
+                            .test_id("scroll-hud-preview-image")
+                            .size_full()
+                            .object_fit(ResizeMode::Contain)
+                            .on_load(
+                                move |_: &nsh_core::geometry::Size<
+                                    nsh_core::geometry::DevicePixels,
+                                >| {
+                                    if let Some(cur) = preview_src_sig.get_untracked() {
+                                        settled_preview_src.set(Some(cur));
+                                    }
+                                    if phase_sig.get_untracked() == ScrollPhase::Capturing
+                                        && is_scrollable_sig.get_untracked()
+                                    {
+                                        scroll_ref_load.scroll_to_end(false);
+                                    }
+                                },
+                            ),
+                        );
 
                     if scrollable {
                         scroll()
@@ -1241,6 +1276,136 @@ mod tests {
         app.wait_for("完成")?;
         app.press("完成")?;
         app.wait_for("复制")?;
+        Ok(())
+    }
+
+    #[test]
+    fn headless_scroll_hud_updates_preview_image_in_place_without_remount()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nsh_core::{MountItem, prelude::*};
+        use std::sync::{Arc, Mutex};
+
+        struct LivePreviewFixture;
+        impl Component for LivePreviewFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let settings = AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                };
+                let bridge = AppBridge::headless(settings);
+                let f1 = RgbaImageData {
+                    size: PhysicalSize::new(64, 128),
+                    rgba: vec![255_u8; 64 * 128 * 4],
+                };
+                let pipeline = ScrollPipeline::with_seed_frame(f1.clone());
+                let state = ScrollHudState::new(pipeline, 2.0, LogicalPoint::new(100.0, 100.0));
+                state.apply_progress(ScrollProgress {
+                    size: f1.size,
+                    frames: 1,
+                    mismatch: false,
+                    preview: Some(f1),
+                });
+
+                let s2 = state.clone();
+                drop(set_timeout(Duration::from_millis(80), move || {
+                    let f2 = RgbaImageData {
+                        size: PhysicalSize::new(64, 220),
+                        rgba: vec![120_u8; 64 * 220 * 4],
+                    };
+                    s2.apply_progress(ScrollProgress {
+                        size: f2.size,
+                        frames: 2,
+                        mismatch: false,
+                        preview: Some(f2),
+                    });
+                }));
+
+                let s3 = state.clone();
+                drop(set_timeout(Duration::from_millis(160), move || {
+                    let f3 = RgbaImageData {
+                        size: PhysicalSize::new(400, 4000),
+                        rgba: vec![60_u8; 400 * 4000 * 4],
+                    };
+                    s3.apply_progress(ScrollProgress {
+                        size: f3.size,
+                        frames: 3,
+                        mismatch: false,
+                        preview: Some(f3),
+                    });
+                }));
+
+                let s4 = state.clone();
+                drop(set_timeout(Duration::from_millis(240), move || {
+                    let f4 = RgbaImageData {
+                        size: PhysicalSize::new(400, 4400),
+                        rgba: vec![90_u8; 400 * 4400 * 4],
+                    };
+                    s4.apply_progress(ScrollProgress {
+                        size: f4.size,
+                        frames: 4,
+                        mismatch: false,
+                        preview: Some(f4),
+                    });
+                }));
+
+                scroll_hud_content(bridge, state)
+            }
+        }
+
+        let updates: Arc<Mutex<Vec<(nsh_core::NodeId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let updates_obs = Arc::clone(&updates);
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                LivePreviewFixture,
+            >()))?;
+        app.wait_for("id:scroll-hud-preview-image")?;
+        let non_scroll_id = app.screen().id("id:scroll-hud-preview-image")?;
+
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::Image {
+                    id,
+                    source: Some(src),
+                    ..
+                } = item
+                    && src.data.is_some()
+                    && let Ok(mut g) = updates_obs.lock()
+                    && g.last().map(|(_, u)| u.as_str()) != Some(&*src.uri)
+                {
+                    g.push((*id, src.uri.to_string()));
+                }
+            }
+        });
+
+        app.wait_for("Scrolling · 64×220px · 2")?;
+        assert_eq!(
+            app.screen().id("id:scroll-hud-preview-image")?,
+            non_scroll_id,
+            "non-scrollable preview updates must reuse the same image node without remounting"
+        );
+
+        app.wait_for("id:scroll-hud-preview-scroll")?;
+        let scroll_img_id = app.screen().id("id:scroll-hud-preview-image")?;
+        app.wait_for("Scrolling · 400×4400px · 4")?;
+        assert_eq!(
+            app.screen().id("id:scroll-hud-preview-image")?,
+            scroll_img_id,
+            "scrollable preview updates must reuse the same image node without remounting"
+        );
+
+        let seen = updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            seen.iter().filter(|(id, _)| *id == non_scroll_id).count() >= 1
+                && seen.iter().filter(|(id, _)| *id == scroll_img_id).count() >= 1,
+            "expected distinct image URI updates on both non-scrollable and scrollable nodes, got {seen:?}"
+        );
         Ok(())
     }
 }
