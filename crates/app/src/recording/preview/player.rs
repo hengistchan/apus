@@ -463,21 +463,18 @@ pub(super) fn build_video_stage(
         view()
             .size_full()
             .relative()
-            .child(when(
-                move || settled_frame.get().is_some(),
-                move || {
-                    image(move || {
-                        settled_frame
-                            .get()
-                            .map_or_else(|| ImageSrc::rgba(1, 1, vec![0, 0, 0, 0]), |f| f.src)
-                    })
-                    .test_id("preview-stage-settled-frame")
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ResizeMode::Contain)
-                },
-            ))
+            .child(
+                image(move || {
+                    settled_frame
+                        .get()
+                        .map_or_else(|| ImageSrc::from(""), |f| f.src)
+                })
+                .test_id("preview-stage-settled-frame")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ResizeMode::Contain),
+            )
             .child(
                 image(move || {
                     active_frame

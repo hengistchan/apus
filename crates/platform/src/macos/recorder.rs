@@ -911,25 +911,44 @@ fn decode_mp4_preview_stream_inner(
     let url = NSURL::fileURLWithPath(&ns_path);
     let max_dim = f64::from(max_width.max(320));
 
+    // SAFETY: `AVURLAsset` is a standard thread-safe AVFoundation class.
+    let duration_secs = unsafe {
+        let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
+        let asset_ref: &AVAsset = &asset;
+        #[allow(deprecated)]
+        let duration_cm = asset_ref.duration();
+        if duration_cm.timescale > 0 {
+            (duration_cm.value as f64 / f64::from(duration_cm.timescale)).max(0.1)
+        } else {
+            1.0
+        }
+    };
+    let duration_ms = (duration_secs * 1_000.0).round().max(1.0) as u64;
+
+    if let Ok(emitted) = decode_mp4_preview_stream_via_reader(
+        &url,
+        duration_secs,
+        max_width.max(320),
+        max_frames.max(1),
+        on_frame,
+    ) && emitted > 0
+    {
+        return Ok(duration_ms);
+    }
+
+    // Fallback: `AVAssetImageGenerator` with relaxed tolerance when `AVAssetReader`
+    // is unavailable for an exotic container.
     // SAFETY: `AVURLAsset` and `AVAssetImageGenerator` are standard thread-safe
     // AVFoundation classes; `copyCGImageAtTime_actualTime_error` returns a
     // retained `CGImage` when successful.
     unsafe {
         let asset = AVURLAsset::assetWithURL(&url);
         let asset_ref: &AVAsset = &asset;
-        #[allow(deprecated)]
-        let duration_cm = asset_ref.duration();
-        let duration_secs = if duration_cm.timescale > 0 {
-            (duration_cm.value as f64 / f64::from(duration_cm.timescale)).max(0.1)
-        } else {
-            1.0
-        };
-
         let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(asset_ref);
         generator.setAppliesPreferredTrackTransform(true);
         generator.setMaximumSize(CGSize::new(max_dim, max_dim));
         let tolerance = CMTime {
-            value: 15, // ±25ms at timescale 600 so adjacent preview steps stay distinct
+            value: 200, // ±333ms so sparse-keyframe VFR recordings still yield frames
             timescale: 600,
             flags: CMTimeFlags::Valid,
             epoch: 0,
@@ -979,8 +998,184 @@ fn decode_mp4_preview_stream_inner(
                 break;
             }
         }
-        Ok((duration_secs * 1_000.0).round().max(1.0) as u64)
+        Ok(duration_ms)
     }
+}
+
+/// Sequential single-pass `AVAssetReader` preview decoder that handles
+/// variable-frame-rate `SCRecordingOutput` MP4s without `AVAssetImageGenerator`
+/// keyframe/tolerance misses.
+fn decode_mp4_preview_stream_via_reader(
+    url: &NSURL,
+    duration_secs: f64,
+    max_width: u32,
+    max_frames: usize,
+    on_frame: &mut dyn FnMut(PreviewFrame) -> bool,
+) -> Result<usize, PlatformError> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let asset = AVURLAsset::URLAssetWithURL_options(url, None);
+        let asset_ref: &AVAsset = &asset;
+        let Some(video_type) = AVMediaTypeVideo else {
+            return Err(PlatformError::Backend(
+                "AVMediaTypeVideo constant unavailable".into(),
+            ));
+        };
+        #[allow(deprecated)]
+        let tracks = asset_ref.tracksWithMediaType(video_type);
+        let Some(video_track) = tracks.firstObject() else {
+            return Err(PlatformError::Backend(
+                "no video track found in MP4 for preview".into(),
+            ));
+        };
+
+        let reader = AVAssetReader::assetReaderWithAsset_error(asset_ref).map_err(|e| {
+            PlatformError::Backend(format!(
+                "failed to create preview AVAssetReader: {}",
+                e.localizedDescription()
+            ))
+        })?;
+
+        #[allow(deprecated)]
+        let nat = video_track.naturalSize();
+        #[allow(deprecated)]
+        let xform = video_track.preferredTransform();
+        let rot_w = (nat.width * xform.a + nat.height * xform.c).abs();
+        let rot_h = (nat.width * xform.b + nat.height * xform.d).abs();
+        let nat_w = rot_w.round() as u32;
+        let nat_h = rot_h.round() as u32;
+        let hw_target = (nat_w > 0 && nat_h > 0).then(|| {
+            even_physical_dimensions(compute_gif_output_size(
+                PhysicalSize::new(nat_w, nat_h),
+                1.0,
+                max_width,
+            ))
+        });
+
+        let px_key: &NSString = &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
+        let px_val = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
+        let output_settings = if let Some(target) = hw_target {
+            let w_key: &NSString = &*(kCVPixelBufferWidthKey as *const _ as *const NSString);
+            let h_key: &NSString = &*(kCVPixelBufferHeightKey as *const _ as *const NSString);
+            let w_val = NSNumber::new_u32(target.width);
+            let h_val = NSNumber::new_u32(target.height);
+            let keys = [px_key, w_key, h_key];
+            let vals: [&AnyObject; 3] = [&px_val, &w_val, &h_val];
+            NSDictionary::from_slices(&keys, &vals)
+        } else {
+            let keys = [px_key];
+            let vals: [&AnyObject; 1] = [&px_val];
+            NSDictionary::from_slices(&keys, &vals)
+        };
+
+        let track_output = AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
+            &video_track,
+            Some(&output_settings),
+        );
+        track_output.setAlwaysCopiesSampleData(false);
+        reader.addOutput(&track_output);
+
+        if !reader.startReading() {
+            let err_msg = reader.error().map_or_else(
+                || "unknown error".into(),
+                |e| e.localizedDescription().to_string(),
+            );
+            return Err(PlatformError::Backend(format!(
+                "preview AVAssetReader failed to start: {err_msg}"
+            )));
+        }
+
+        let target_count = ((duration_secs * 8.0).ceil() as usize).clamp(1, max_frames.max(1));
+        let step_ms = ((duration_secs * 1_000.0) / (target_count as f64)).max(16.0);
+        let mut next_target_ms = 0.0_f64;
+        let mut emitted = 0_usize;
+        let mut pending: Option<(u64, PhysicalSize, Vec<u8>)> = None;
+        let mut keep_going = true;
+
+        while keep_going {
+            let cont = objc2::rc::autoreleasepool(|_| -> bool {
+                let Some(sample_buf) = track_output.copyNextSampleBuffer() else {
+                    return false;
+                };
+                let pts = CMSampleBuffer::presentation_time_stamp(&sample_buf);
+                let pts_ms = if pts.timescale > 0 && pts.value >= 0 {
+                    ((pts.value as f64 / f64::from(pts.timescale)) * 1_000.0).max(0.0)
+                } else {
+                    next_target_ms
+                };
+                if emitted > 0 && pts_ms + 2.0 < next_target_ms {
+                    return true;
+                }
+                while next_target_ms <= pts_ms + 2.0 {
+                    next_target_ms += step_ms;
+                }
+
+                let Some(img_buf) = CMSampleBuffer::image_buffer(&sample_buf) else {
+                    return true;
+                };
+                let mut extracted: Option<(PhysicalSize, Vec<u8>)> = None;
+                if CVPixelBufferLockBaseAddress(&img_buf, CVPixelBufferLockFlags::ReadOnly) == 0 {
+                    let w = CVPixelBufferGetWidth(&img_buf) as u32;
+                    let h = CVPixelBufferGetHeight(&img_buf) as u32;
+                    let stride = CVPixelBufferGetBytesPerRow(&img_buf);
+                    let base = CVPixelBufferGetBaseAddress(&img_buf).cast::<u8>();
+                    if !base.is_null() && w > 0 && h > 0 && stride >= (w as usize) * 4 {
+                        let out_size = hw_target.unwrap_or_else(|| {
+                            even_physical_dimensions(compute_gif_output_size(
+                                PhysicalSize::new(w, h),
+                                1.0,
+                                max_width,
+                            ))
+                        });
+                        let src_bytes = std::slice::from_raw_parts(base, stride * (h as usize));
+                        let src_size = PhysicalSize::new(w, h);
+                        if let Some(resized) =
+                            resize_bgra_strided_to_rgba(src_bytes, src_size, stride, out_size)
+                        {
+                            extracted = Some((resized.size, resized.rgba));
+                        }
+                    }
+                    let _ =
+                        CVPixelBufferUnlockBaseAddress(&img_buf, CVPixelBufferLockFlags::ReadOnly);
+                }
+
+                let Some((out_size, rgba)) = extracted else {
+                    return true;
+                };
+                let cur_ms = pts_ms.round() as u64;
+                if let Some((prev_ms, prev_size, prev_rgba)) = pending.take() {
+                    let delay_ms = cur_ms.saturating_sub(prev_ms).max(16);
+                    emitted += 1;
+                    if !on_frame(PreviewFrame {
+                        size: prev_size,
+                        rgba: prev_rgba,
+                        delay_ms,
+                    }) {
+                        return false;
+                    }
+                }
+                pending = Some((cur_ms, out_size, rgba));
+                true
+            });
+            if !cont {
+                keep_going = false;
+            }
+        }
+
+        if let Some((prev_ms, prev_size, prev_rgba)) = pending.take() {
+            let tail_ms = ((duration_secs * 1_000.0).round() as u64)
+                .saturating_sub(prev_ms)
+                .max(step_ms.round() as u64);
+            emitted += 1;
+            let _ = on_frame(PreviewFrame {
+                size: prev_size,
+                rgba: prev_rgba,
+                delay_ms: tail_ms.max(16),
+            });
+        }
+
+        reader.cancelReading();
+        Ok(emitted)
+    })
 }
 
 /// Trims a recorded `.mp4` or `.gif` file to `[start_ms, end_ms]` and writes
@@ -1372,6 +1567,44 @@ pub(crate) mod tests {
         assert!(gif_bytes > 0);
         eprintln!(
             "[Perf] export_mp4_to_gif (30f 1280x720 @ 15fps): elapsed={elapsed_ms:.2} ms, gif_bytes={gif_bytes}"
+        );
+    }
+
+    #[test]
+    fn load_recording_preview_stream_decodes_distinct_frames_across_mp4() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir();
+        let src_mp4 = dir.join(format!("apus-preview-stream-{pid}.mp4"));
+
+        // 24 frames @ 12fps = 2.0s synthetic 640x360 MP4 with moving bar.
+        write_synthetic_mp4(&src_mp4, 640, 360, 24, 12);
+
+        let mut frames = Vec::new();
+        let duration_ms = load_recording_preview_stream(&src_mp4, 640, 60, |frame| {
+            frames.push(frame);
+            true
+        })
+        .expect("load_recording_preview_stream should succeed");
+
+        let _ = std::fs::remove_file(&src_mp4);
+
+        assert!(
+            duration_ms >= 1_800,
+            "expected ~2000ms duration, got {duration_ms}"
+        );
+        assert!(
+            frames.len() >= 8,
+            "expected >= 8 distinct preview frames across 2.0s MP4, got {}",
+            frames.len()
+        );
+        let first_bytes = &frames[0].rgba;
+        let has_different_frame = frames
+            .iter()
+            .skip(1)
+            .any(|f| f.rgba.as_slice() != first_bytes.as_slice());
+        assert!(
+            has_different_frame,
+            "expected preview stream frames to change visually over time"
         );
     }
 }
