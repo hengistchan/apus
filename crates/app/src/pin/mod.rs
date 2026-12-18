@@ -57,6 +57,11 @@ const LIFECYCLE_SETTLE_MS: u64 = 250;
 /// are not synced back into [`PinState`].
 const ZOOM_SYNC_GRACE: Duration = Duration::from_millis(250);
 
+/// Grace window after a single click during which native `window_drag` is
+/// paused so the second click of a double-click reaches `on_press` with
+/// `clicks >= 2` instead of triggering macOS title-bar `NSWindow::zoom:`.
+const DOUBLE_CLICK_ARM_MS: u64 = 550;
+
 /// Reactive host rendering one floating NSH `WindowKind::Panel` per active Smart Pin.
 pub fn pin_host(bridge: AppBridge) -> AnyElement {
     let pins_sig = bridge.pins;
@@ -142,6 +147,9 @@ pub(crate) struct PinController {
     pub(crate) live_size: Signal<LogicalSize>,
     pub(crate) hovered: Signal<bool>,
     pub(crate) menu_pinned: Signal<bool>,
+    pub(crate) toolbar_page: Signal<u8>,
+    pub(crate) double_click_armed: Signal<bool>,
+    pub(crate) double_click_seq: Signal<u64>,
     pub(crate) ocr_layer: Signal<Option<Arc<OcrLayerState>>>,
     pub(crate) ocr_loading: Signal<bool>,
     pub(crate) ocr_seq: Signal<u64>,
@@ -169,6 +177,9 @@ impl PinController {
             live_size: signal(initial_size),
             hovered: signal(false),
             menu_pinned: signal(false),
+            toolbar_page: signal(0),
+            double_click_armed: signal(false),
+            double_click_seq: signal(0),
             ocr_layer: signal_with(None, SignalEquals::Never),
             ocr_loading: signal(false),
             ocr_seq: signal(0),
@@ -402,7 +413,50 @@ impl PinController {
 
     /// Resets scale to `100%` and opacity to `100%`, resizing back to base size.
     pub(crate) fn reset_transform(&self) {
+        self.toolbar_page.set(0);
         self.apply_zoom(PinState::reset_transform, None);
+    }
+
+    /// Shows or hides the pinned micro-toolbar, resetting paging on close.
+    pub(crate) fn set_menu_pinned(&self, pinned: bool) {
+        self.menu_pinned.set(pinned);
+        if !pinned {
+            self.toolbar_page.set(0);
+        }
+    }
+
+    /// Advances the compact narrow-pin toolbar page modulo `page_count`.
+    pub(crate) fn cycle_toolbar_page(&self, page_count: u8) {
+        let count = page_count.max(1);
+        self.toolbar_page
+            .set(self.toolbar_page.get_untracked().wrapping_add(1) % count);
+    }
+
+    /// Briefly disables native `window_drag` after a single click so a follow-up
+    /// double-click is delivered to `on_press` instead of `NSWindow::zoom:`.
+    pub(crate) fn arm_double_click_window(&self) {
+        let next_seq = self.double_click_seq.get_untracked().wrapping_add(1);
+        self.double_click_seq.set(next_seq);
+        self.double_click_armed.set(true);
+
+        let armed_sig = self.double_click_armed;
+        let seq_sig = self.double_click_seq;
+        self.owner.run(|| {
+            drop(set_timeout(
+                Duration::from_millis(DOUBLE_CLICK_ARM_MS),
+                move || {
+                    if seq_sig.get_untracked() == next_seq {
+                        armed_sig.set(false);
+                    }
+                },
+            ));
+        });
+    }
+
+    fn disarm_double_click_window(&self) {
+        self.double_click_seq
+            .set(self.double_click_seq.get_untracked().wrapping_add(1));
+        self.double_click_armed.set(false);
     }
 
     /// Synchronizes [`PinState`] scale and OCR projection after an external
@@ -672,7 +726,7 @@ impl PinController {
     /// Handles Escape key with layered dismissal: pinned menu -> OCR -> close pin.
     fn handle_escape(&self) {
         if self.menu_pinned.get_untracked() {
-            self.menu_pinned.set(false);
+            self.set_menu_pinned(false);
         } else if self.pin_state.get_untracked().is_ocr_active() {
             self.toggle_ocr();
         } else {
@@ -722,6 +776,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     let half_image_sig = ctrl.half_image_src;
     let hovered_sig = ctrl.hovered;
     let menu_pinned_sig = ctrl.menu_pinned;
+    let double_click_armed_sig = ctrl.double_click_armed;
     let ocr_layer_sig = ctrl.ocr_layer;
     let toast_sig = ctrl.toast;
     let bridge_theme = ctrl.bridge.clone();
@@ -893,7 +948,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         .rounded(px(metrics::PIN_WINDOW_RADIUS))
         .overflow_hidden()
         .focusable(true)
-        .window_drag(move || !pin_state_sig.get().is_ocr_active())
+        .window_drag(move || !pin_state_sig.get().is_ocr_active() && !double_click_armed_sig.get())
         .cursor(move || {
             if pin_state_sig.get().is_ocr_active() {
                 Cursor::Text
@@ -937,15 +992,20 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         .on_press(move |e: &PressEvent| {
             ctrl_press.clear_toast();
             if ctrl_press.menu_pinned.get_untracked() {
-                ctrl_press.menu_pinned.set(false);
+                ctrl_press.set_menu_pinned(false);
             }
-            if e.clicks >= 2 && !ctrl_press.pin_state.get_untracked().is_ocr_active() {
-                ctrl_press.close_with_reason("double_click");
+            if !ctrl_press.pin_state.get_untracked().is_ocr_active() {
+                if e.clicks >= 2 {
+                    ctrl_press.disarm_double_click_window();
+                    ctrl_press.close_with_reason("double_click");
+                } else if e.clicks == 1 {
+                    ctrl_press.arm_double_click_window();
+                }
             }
         })
         .on_context_menu(move |_: &ContextMenuEvent| {
             let next = !ctrl_context.menu_pinned.get_untracked();
-            ctrl_context.menu_pinned.set(next);
+            ctrl_context.set_menu_pinned(next);
         })
         .child(image_layer)
         .child(ocr_overlay)
@@ -1272,6 +1332,208 @@ mod tests {
             app.wait_for(id)?;
             assert!(app.screen().matches(id)?, "expected {id} to remain visible");
         }
+        let bar_layout = app
+            .screen()
+            .layout("id:pin-micro-toolbar")?
+            .ok_or("pin-micro-toolbar layout missing")?;
+        assert!(
+            bar_layout.bounds.size.width <= Points(36.0),
+            "narrow tall pin toolbar should use slim vertical column, got width {}",
+            bar_layout.bounds.size.width.0
+        );
+        Ok(())
+    }
+
+    fn dismissible_pin_view(ocr_active: bool) -> AnyElement {
+        let bridge = AppBridge::headless(AppSettings {
+            language: LanguagePreference::English,
+            ..AppSettings::default()
+        });
+        let mut entry = sample_pin_entry(42);
+        entry.state.set_ocr_active(ocr_active);
+        bridge.pins.set(vec![entry]);
+
+        let bridge_for_dynamic = bridge.clone();
+        view()
+            .size_full()
+            .child(dynamic(move || {
+                if let Some(current) = bridge_for_dynamic.pins.get().into_iter().next() {
+                    pin_content(current, bridge_for_dynamic.clone())
+                } else {
+                    view()
+                        .test_id("pin-dismissed")
+                        .size_full()
+                        .child(nsh_core::prelude::text("dismissed"))
+                        .into_element()
+                }
+            }))
+            .into_element()
+    }
+
+    #[test]
+    fn headless_pin_double_click_dismisses_and_ocr_blocks_dismiss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct NormalPinFixture;
+        impl Component for NormalPinFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                dismissible_pin_view(false)
+            }
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<NormalPinFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        cfg.viewport = size(px(240.0), px(160.0));
+        cfg.environment.window = size(px(240.0), px(160.0));
+        let mut app = nsh_testing::Headless::start(cfg)?;
+        app.wait_for("id:apus-smart-pin-42")?;
+
+        // First click keeps the pin open (and arms double-click suppression of window_drag).
+        app.press("id:apus-smart-pin-42")?;
+        assert!(app.screen().matches("id:apus-smart-pin-42")?);
+        assert!(!app.screen().matches("id:pin-dismissed")?);
+
+        // Second quick click dismisses the Smart Pin via double_click.
+        app.press("id:apus-smart-pin-42")?;
+        app.wait_for("id:pin-dismissed")?;
+        assert!(!app.screen().matches("id:apus-smart-pin-42")?);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_pin_ocr_active_does_not_dismiss_on_double_click()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct OcrPinFixture;
+        impl Component for OcrPinFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                dismissible_pin_view(true)
+            }
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<OcrPinFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        cfg.viewport = size(px(240.0), px(160.0));
+        cfg.environment.window = size(px(240.0), px(160.0));
+        let mut app = nsh_testing::Headless::start(cfg)?;
+        app.wait_for("id:apus-smart-pin-42")?;
+
+        app.press("id:apus-smart-pin-42")?;
+        app.press("id:apus-smart-pin-42")?;
+        assert!(app.screen().matches("id:apus-smart-pin-42")?);
+        assert!(!app.screen().matches("id:pin-dismissed")?);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_pin_narrow_transformed_toolbar_stays_single_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct NarrowTransformedFixture;
+        impl Component for NarrowTransformedFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let mut state = PinState::new(LogicalSize::new(180.0, 100.0));
+                state.adjust_opacity(-0.2);
+                let entry = PinEntry {
+                    id: 88,
+                    rgba: Arc::from(vec![200_u8; 180 * 100 * 4]),
+                    pixel_size: PhysicalSize::new(180, 100),
+                    origin: LogicalPoint::new(100.0, 100.0),
+                    state,
+                };
+                pin_content(entry, bridge)
+            }
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<NarrowTransformedFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        cfg.viewport = size(px(180.0), px(100.0));
+        cfg.environment.window = size(px(180.0), px(100.0));
+        let mut app = nsh_testing::Headless::start(cfg)?;
+        app.wait_for("id:apus-smart-pin-88")?;
+        app.right_click("id:apus-smart-pin-88")?;
+        app.wait_for("id:pin-micro-toolbar")?;
+
+        let bar_layout = app
+            .screen()
+            .layout("id:pin-micro-toolbar")?
+            .ok_or("pin-micro-toolbar layout missing")?;
+        assert!(
+            bar_layout.bounds.size.height <= Points(40.0),
+            "narrow transformed pin toolbar must stay single-row, got height {}",
+            bar_layout.bounds.size.height.0
+        );
+        assert!(
+            !app.screen().matches("Reset 100%")?,
+            "narrow transformed pin must use icon reset instead of wrapping text badge"
+        );
+        for id in [
+            "id:pin-btn-ocr",
+            "id:pin-btn-copy",
+            "id:pin-btn-save",
+            "id:pin-opacity-indicator",
+            "id:pin-btn-close",
+        ] {
+            app.wait_for(id)?;
+            assert!(app.screen().matches(id)?, "expected {id} to be visible");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn headless_pin_ultra_narrow_short_toolbar_pages_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TinyPinFixture;
+        impl Component for TinyPinFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let entry = PinEntry {
+                    id: 91,
+                    rgba: Arc::from(vec![200_u8; 96 * 64 * 4]),
+                    pixel_size: PhysicalSize::new(96, 64),
+                    origin: LogicalPoint::new(100.0, 100.0),
+                    state: PinState::new(LogicalSize::new(96.0, 64.0)),
+                };
+                pin_content(entry, bridge)
+            }
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<TinyPinFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        cfg.viewport = size(px(96.0), px(64.0));
+        cfg.environment.window = size(px(96.0), px(64.0));
+        let mut app = nsh_testing::Headless::start(cfg)?;
+        app.wait_for("id:apus-smart-pin-91")?;
+        app.right_click("id:apus-smart-pin-91")?;
+        app.wait_for("id:pin-micro-toolbar")?;
+
+        let bar_layout = app
+            .screen()
+            .layout("id:pin-micro-toolbar")?
+            .ok_or("pin-micro-toolbar layout missing")?;
+        assert!(bar_layout.bounds.size.height <= Points(36.0));
+        assert!(app.screen().matches("id:pin-btn-copy")?);
+        assert!(app.screen().matches("id:pin-btn-more")?);
+        assert!(app.screen().matches("id:pin-btn-close")?);
+
+        // Paging reveals secondary actions on the same crisp single row.
+        app.press("id:pin-btn-more")?;
+        app.wait_for("id:pin-btn-ocr")?;
+        assert!(app.screen().matches("id:pin-btn-save")?);
         Ok(())
     }
 }
