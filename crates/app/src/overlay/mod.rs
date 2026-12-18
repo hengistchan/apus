@@ -1120,7 +1120,7 @@ mod tests {
                     },
                     size: PhysicalSize::new(640, 400),
                     format: PixelFormat::Rgba8,
-                    pixels: vec![255_u8; 640 * 400 * 4],
+                    pixels: Arc::from(vec![255_u8; 640 * 400 * 4]),
                 };
                 let windows = sample_windows();
                 seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));

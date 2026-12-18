@@ -33,6 +33,32 @@ pub use traits::{
 };
 pub use update::{StagedUpdate, UpdateProgress};
 
+/// Snapshot of the current process's memory footprint in MiB.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessMemorySnapshot {
+    /// Physical memory footprint (`phys_footprint` on macOS, matching Activity Monitor).
+    pub phys_footprint_mb: f64,
+    /// Resident set size (`RSS`).
+    pub resident_mb: f64,
+}
+
+/// Returns the current process's memory footprint snapshot in MiB.
+#[must_use]
+pub fn process_memory_snapshot() -> ProcessMemorySnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        let s = macos::memory::process_memory_snapshot();
+        ProcessMemorySnapshot {
+            phys_footprint_mb: s.phys_footprint_mb,
+            resident_mb: s.resident_mb,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ProcessMemorySnapshot::default()
+    }
+}
+
 /// Immediately advises the OS allocator to release idle heap pages back to the
 /// operating system (macOS `malloc_zone_pressure_relief(NULL, 0)`).
 pub fn reclaim_idle_memory() {

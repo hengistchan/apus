@@ -760,16 +760,26 @@ impl AppBridge {
 
             match result {
                 Ok(Ok((frames, windows))) => {
+                    let frame_bytes: usize = frames.iter().map(|f| f.pixels.len()).sum();
                     let session = CaptureSession {
                         id: bridge.alloc_id(),
                         mode,
                         frames: Arc::new(frames),
                         windows: Arc::new(windows),
                     };
+                    let mem = apus_platform::process_memory_snapshot();
                     tracing::info!(
                         displays = session.frames.len(),
                         capture_ms = started.elapsed().as_millis(),
                         "capture snapshot ready for NSH overlay"
+                    );
+                    tracing::info!(
+                        target: "apus::mem",
+                        displays = session.frames.len(),
+                        frame_buffers_mb = format_args!("{:.1}", frame_bytes as f64 / (1024.0 * 1024.0)),
+                        phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+                        resident_mb = format_args!("{:.1}", mem.resident_mb),
+                        "capture_overlay_ready"
                     );
                     bridge.overlay_session.set(Some(session));
                 }
@@ -791,6 +801,13 @@ impl AppBridge {
     pub fn close_overlay(&self) {
         self.locked_display.set(None);
         self.overlay_session.set(None);
+        let mem = apus_platform::process_memory_snapshot();
+        tracing::info!(
+            target: "apus::mem",
+            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+            resident_mb = format_args!("{:.1}", mem.resident_mb),
+            "overlay_closed"
+        );
         apus_platform::schedule_memory_relief();
     }
 
@@ -998,7 +1015,9 @@ impl AppBridge {
             },
             state,
         };
+        let pin_rgba_mb = entry.rgba.len() as f64 / (1024.0 * 1024.0);
         self.pins.update(|list| list.push(entry));
+        let mem = apus_platform::process_memory_snapshot();
         tracing::info!(
             target: "apus::pin",
             pin_id = id,
@@ -1009,6 +1028,14 @@ impl AppBridge {
             cross_display = placement.cross_display,
             edge_snapped = placement.edge_snapped,
             display_count = placement.display_count,
+            "pin_created"
+        );
+        tracing::info!(
+            target: "apus::mem",
+            pin_id = id,
+            pin_rgba_mb = format_args!("{pin_rgba_mb:.1}"),
+            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+            resident_mb = format_args!("{:.1}", mem.resident_mb),
             "pin_created"
         );
         if was_empty && try_os().is_some() {
@@ -1034,10 +1061,20 @@ impl AppBridge {
         });
         self.unregister_pin_window(pin_id);
         if removed {
+            let mem = apus_platform::process_memory_snapshot();
             tracing::info!(
                 target: "apus::pin",
                 pin_id,
                 reason,
+                "pin_closed"
+            );
+            tracing::info!(
+                target: "apus::mem",
+                pin_id,
+                reason,
+                remaining_pins = self.pins.get_untracked().len(),
+                phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+                resident_mb = format_args!("{:.1}", mem.resident_mb),
                 "pin_closed"
             );
             if now_empty && try_os().is_some() {
@@ -1069,12 +1106,27 @@ impl AppBridge {
             region,
             seed_frame: seed,
         }));
+        let mem = apus_platform::process_memory_snapshot();
+        tracing::info!(
+            target: "apus::mem",
+            scroll_id = id,
+            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+            resident_mb = format_args!("{:.1}", mem.resident_mb),
+            "scroll_started"
+        );
         id
     }
 
     /// Dismisses the active Scroll Capture session.
     pub fn close_scroll(&self) {
         self.scroll_session.set(None);
+        let mem = apus_platform::process_memory_snapshot();
+        tracing::info!(
+            target: "apus::mem",
+            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+            resident_mb = format_args!("{:.1}", mem.resident_mb),
+            "scroll_closed"
+        );
         apus_platform::schedule_memory_relief();
     }
 
@@ -1113,6 +1165,14 @@ impl AppBridge {
             options,
             is_recording: true,
         }));
+        let mem = apus_platform::process_memory_snapshot();
+        tracing::info!(
+            target: "apus::mem",
+            recording_id = id,
+            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+            resident_mb = format_args!("{:.1}", mem.resident_mb),
+            "recording_started"
+        );
         id
     }
 
@@ -1123,11 +1183,25 @@ impl AppBridge {
                 session.is_recording = false;
             }
         });
+        let mem = apus_platform::process_memory_snapshot();
+        tracing::info!(
+            target: "apus::mem",
+            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+            resident_mb = format_args!("{:.1}", mem.resident_mb),
+            "recording_stopped_preview"
+        );
     }
 
     /// Closes the active recording HUD or preview window.
     pub fn close_recording(&self) {
         self.recording_session.set(None);
+        let mem = apus_platform::process_memory_snapshot();
+        tracing::info!(
+            target: "apus::mem",
+            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+            resident_mb = format_args!("{:.1}", mem.resident_mb),
+            "recording_closed"
+        );
         apus_platform::schedule_memory_relief();
     }
 

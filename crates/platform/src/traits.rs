@@ -21,7 +21,7 @@ pub struct CapturedFrame {
     /// Native pixel byte order (`Bgra8` on macOS for zero-copy Metal upload).
     pub format: PixelFormat,
     /// Tightly packed 32-bit pixel data (`size.width * size.height * 4` bytes).
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<[u8]>,
 }
 
 impl CapturedFrame {
@@ -32,7 +32,7 @@ impl CapturedFrame {
             display,
             size,
             format: PixelFormat::Rgba8,
-            pixels: rgba,
+            pixels: Arc::from(rgba),
         }
     }
 
@@ -43,19 +43,20 @@ impl CapturedFrame {
             display,
             size,
             format: PixelFormat::Bgra8,
-            pixels: bgra,
+            pixels: Arc::from(bgra),
         }
     }
 
     /// Consumes this frame and returns tightly packed BGRA8 pixels without
-    /// allocating a second buffer (zero-copy when already `Bgra8`, in-place
-    /// lossless channel swap when `Rgba8`).
+    /// allocating a second buffer when uniquely owned (in-place lossless
+    /// channel swap when `Rgba8`).
     #[must_use]
-    pub fn into_bgra(mut self) -> Vec<u8> {
+    pub fn into_bgra(self) -> Vec<u8> {
+        let mut vec = self.pixels.to_vec();
         if self.format == PixelFormat::Rgba8 {
-            swap_red_blue_in_place(&mut self.pixels);
+            swap_red_blue_in_place(&mut vec);
         }
-        self.pixels
+        vec
     }
 }
 

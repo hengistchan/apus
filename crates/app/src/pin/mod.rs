@@ -156,6 +156,7 @@ pub(crate) struct PinController {
     pub(crate) toast: Signal<Option<String>>,
     pub(crate) toast_seq: Signal<u64>,
     pub(crate) half_image_src: Signal<Option<ImageSrc>>,
+    pub(crate) half_mipmap_requested: Signal<bool>,
     pub(crate) zoom_in_flight_until: Signal<Option<Instant>>,
     pub(crate) last_zoom_bounds: Signal<Option<LogicalRect>>,
     pub(crate) zoom_log_seq: Signal<u64>,
@@ -187,6 +188,7 @@ impl PinController {
             toast: signal(None),
             toast_seq: signal(0),
             half_image_src: signal_with(None, SignalEquals::Never),
+            half_mipmap_requested: signal(false),
             zoom_in_flight_until: signal(None),
             last_zoom_bounds: signal(None),
             zoom_log_seq: signal(0),
@@ -266,6 +268,9 @@ impl PinController {
             .set(Some(Instant::now() + ZOOM_SYNC_GRACE));
 
         self.reproject_ocr(new_size);
+        if next.scale() <= 0.75 {
+            self.ensure_half_mipmap(next.base_size());
+        }
 
         let base_bounds = if zoom_in_flight {
             self.last_zoom_bounds.get_untracked()
@@ -367,6 +372,15 @@ impl PinController {
         }
     }
 
+    /// Generates an async 0.5× Lanczos-3 mipmap lazily once zoomed <= 75%.
+    fn ensure_half_mipmap(&self, base_size: LogicalSize) {
+        if self.half_mipmap_requested.get_untracked() {
+            return;
+        }
+        self.half_mipmap_requested.set(true);
+        self.spawn_half_mipmap(base_size);
+    }
+
     /// Generates an async 0.5× Lanczos-3 mipmap off-thread for crisp downscaled
     /// Smart Pin rendering when zoomed to `<= 60%`.
     fn spawn_half_mipmap(&self, base_size: LogicalSize) {
@@ -398,6 +412,7 @@ impl PinController {
             .ok()
             .flatten();
             if let Some(down) = down {
+                let mipmap_mb = down.rgba.len() as f64 / (1024.0 * 1024.0);
                 let mip_src = ImageSrc::rgba(
                     down.size.width,
                     down.size.height,
@@ -408,6 +423,15 @@ impl PinController {
                     px(base_size.height as f32),
                 ));
                 ctrl.half_image_src.set(Some(mip_src));
+                let mem = apus_platform::process_memory_snapshot();
+                tracing::info!(
+                    target: "apus::mem",
+                    pin_id = ctrl.pin_id,
+                    mipmap_mb = format_args!("{mipmap_mb:.1}"),
+                    phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+                    resident_mb = format_args!("{:.1}", mem.resident_mb),
+                    "pin_mipmap_ready"
+                );
             }
         });
     }
@@ -483,6 +507,9 @@ impl PinController {
             let mut next = self.pin_state.get_untracked();
             next.sync_scale_from_size(live);
             self.pin_state.set(next);
+            if next.scale() <= 0.75 {
+                self.ensure_half_mipmap(next.base_size());
+            }
             self.reproject_ocr(live);
         }
     }
@@ -785,7 +812,6 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     register_pin_shortcuts(&ctrl);
 
     let base_size = entry.state.base_size();
-    ctrl.spawn_half_mipmap(base_size);
 
     let image_src = build_gpu_pin_src(&entry.rgba, entry.pixel_size, base_size);
 

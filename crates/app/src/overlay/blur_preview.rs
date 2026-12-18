@@ -16,13 +16,14 @@ use nsh_core::prelude::{Signal, blocking, px, size};
 
 use super::state::OverlayController;
 
-/// Minimum interval between non-forced blur preview jobs while dragging (~60 Hz).
-const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(16);
+/// Minimum interval between non-forced blur preview jobs while dragging (~30 Hz
+/// to avoid NSH/CoreImage texture churn; mouse-up `force` renders full-res at once).
+const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(33);
 
 /// Dirty-rect edge threshold (physical pixels) above which interactive
 /// drag-time blur/mosaic previews downsample 2x to cut memory bandwidth and
 /// filter work by 75% (mouse-up `force` and export always render full-res).
-const BLUR_PREVIEW_HALF_RES_THRESHOLD: u32 = 1_200;
+const BLUR_PREVIEW_HALF_RES_THRESHOLD: u32 = 640;
 
 /// Live GPU/CPU-composited Mosaic & Gaussian Blur preview texture.
 #[derive(Clone, PartialEq)]
@@ -438,7 +439,7 @@ impl OverlayController {
                     visible_logical,
                     effective_scale,
                 )?;
-                let image = build_blur_preview_image_src(&trimmed_img, trimmed_rect);
+                let image = build_blur_preview_image_src(trimmed_img, trimmed_rect);
                 Some(BlurPreviewTexture {
                     rect: trimmed_rect,
                     image,
@@ -477,14 +478,11 @@ impl OverlayController {
 
 /// Wraps a physical RGBA8 blur/mosaic buffer in an [`ImageSrc`] declared at
 /// `logical_rect` points so NSH assigns the true Retina `contentsScale`.
-fn build_blur_preview_image_src(
-    trimmed_img: &RgbaImageData,
-    logical_rect: LogicalRect,
-) -> ImageSrc {
+fn build_blur_preview_image_src(trimmed_img: RgbaImageData, logical_rect: LogicalRect) -> ImageSrc {
     ImageSrc::rgba(
         trimmed_img.size.width,
         trimmed_img.size.height,
-        Arc::from(trimmed_img.rgba.as_slice()),
+        Arc::from(trimmed_img.rgba),
     )
     .size(size(
         px(logical_rect.width as f32),
@@ -591,7 +589,7 @@ mod tests {
             rgba: vec![255_u8; 400 * 200 * 4],
         };
         let logical = LogicalRect::new(12.0, 24.0, 200.0, 100.0);
-        let src = build_blur_preview_image_src(&img, logical);
+        let src = build_blur_preview_image_src(img, logical);
         let debug = format!("{src:?}");
         assert!(
             debug.contains("size: Some((200.0, 100.0))"),

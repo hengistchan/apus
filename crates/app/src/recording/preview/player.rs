@@ -2,7 +2,7 @@
 //! stage rendering for the post-recording Preview modal.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -272,6 +272,10 @@ pub(super) fn start_preview_playback(
         let path_bg = ctrl.temp_path.clone();
         let alive_bg = Arc::clone(&ctrl.alive);
         let queue_bg = Arc::clone(&incoming_frames);
+        let decoded_count = Arc::new(AtomicUsize::new(0));
+        let decoded_count_bg = Arc::clone(&decoded_count);
+        let decoded_bytes_total = Arc::new(AtomicUsize::new(0));
+        let decoded_bytes_bg = Arc::clone(&decoded_bytes_total);
         let ctrl_decode = ctrl.clone();
         ctrl.spawn_in_window(async move {
             let res = blocking(move || {
@@ -300,6 +304,8 @@ pub(super) fn start_preview_playback(
                                 return false;
                             }
                             decoded_bytes = decoded_bytes.saturating_add(pf.rgba.len());
+                            decoded_bytes_bg.store(decoded_bytes, Ordering::Relaxed);
+                            decoded_count_bg.fetch_add(1, Ordering::Relaxed);
                             let src = ImageSrc::rgba(pf.size.width, pf.size.height, pf.rgba);
                             if let Ok(mut buf) = queue_bg.lock() {
                                 buf.push(DecodedPreviewFrame {
@@ -319,6 +325,17 @@ pub(super) fn start_preview_playback(
                 return;
             }
             ctrl_decode.decoding.set(false);
+            let mem = apus_platform::process_memory_snapshot();
+            let frame_count = decoded_count.load(Ordering::Relaxed);
+            let decoded_mb = decoded_bytes_total.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+            tracing::info!(
+                target: "apus::mem",
+                decoded_frames = frame_count,
+                decoded_mb = format_args!("{decoded_mb:.1}"),
+                phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+                resident_mb = format_args!("{:.1}", mem.resident_mb),
+                "recording_preview_decoded"
+            );
             if let Ok(Ok(media_ms)) = res
                 && media_ms > 200
             {

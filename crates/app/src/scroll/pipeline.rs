@@ -21,11 +21,11 @@ use crate::theme::metrics;
 const SCROLL_POLL_INTERVAL_MS: u64 = 90;
 /// Minimum interval between downsampled preview rebuilds for the HUD well.
 const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
-/// Maximum preview texture width (physical pixels) for normal DPI displays.
-const MAX_PREVIEW_EDGE_PX: u32 = 1600;
+/// Maximum preview texture width (physical pixels) for the compact Scroll HUD well.
+const MAX_PREVIEW_EDGE_PX: u32 = 960;
 /// Maximum preview texture height (physical pixels), safely below Metal's
-/// `16384px` 2D limit while preserving crisp legibility for tall captures.
-const MAX_PREVIEW_TEX_HEIGHT: u32 = 4096;
+/// `16384px` 2D limit while preserving crisp legibility in the 424×200pt HUD well.
+const MAX_PREVIEW_TEX_HEIGHT: u32 = 2400;
 /// Minimum comfortable preview width (logical points) before switching the
 /// Scroll HUD preview well to vertical scrolling instead of squeezing text
 /// into a narrow vertical sliver.
@@ -325,6 +325,23 @@ fn run_scroll_worker(
                     let stitched = matches!(outcome, ScrollAppendOutcome::Stitched { .. });
                     if stitched {
                         preview_dirty = true;
+                        let frames = st.frame_count();
+                        if frames.is_multiple_of(10) {
+                            let sz = st.size();
+                            let stitched_mb = (f64::from(sz.width) * f64::from(sz.height) * 4.0)
+                                / (1024.0 * 1024.0);
+                            let mem = apus_platform::process_memory_snapshot();
+                            tracing::info!(
+                                target: "apus::mem",
+                                frames,
+                                stitched_w = sz.width,
+                                stitched_h = sz.height,
+                                stitched_mb = format_args!("{stitched_mb:.1}"),
+                                phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
+                                resident_mb = format_args!("{:.1}", mem.resident_mb),
+                                "scroll_stitched_mem"
+                            );
+                        }
                     }
                     let flush_preview = preview_dirty && preview_ready;
                     if !stitched && !mismatch && !flush_preview {

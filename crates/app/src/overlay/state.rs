@@ -127,7 +127,7 @@ pub fn format_hsl(color: RgbaColor) -> String {
 #[must_use]
 pub fn frame_to_rgba_arc(frame: &CapturedFrame) -> Arc<[u8]> {
     match frame.format {
-        PixelFormat::Rgba8 => Arc::from(frame.pixels.as_slice()),
+        PixelFormat::Rgba8 => Arc::clone(&frame.pixels),
         PixelFormat::Bgra8 => Arc::from(bgra_to_rgba_vec(&frame.pixels)),
     }
 }
