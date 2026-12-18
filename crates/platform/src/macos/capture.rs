@@ -25,6 +25,7 @@ use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGDisplayMode,
     CGGetActiveDisplayList, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
+use objc2_core_video::kCVPixelFormatType_32BGRA;
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCDisplay, SCRunningApplication, SCScreenshotManager,
@@ -263,7 +264,7 @@ impl MacScreenCapturer {
                 .into_iter()
                 .map(|(info, physical, cg_image)| {
                     scope.spawn(move || {
-                        let (rgba, fast_path) = cg_image_to_rgba(&cg_image, physical)?;
+                        let (rgba, fast_path) = cg_image_to_opaque_rgba(&cg_image, physical)?;
                         Ok::<(CapturedFrame, bool), PlatformError>((
                             CapturedFrame::from_rgba(info, physical, rgba),
                             fast_path,
@@ -380,7 +381,7 @@ impl MacScreenCapturer {
             }
             Err(err) => return Err(err),
         };
-        let (pixels, _) = cg_image_to_rgba(&cg_image, region_size)?;
+        let (pixels, _) = cg_image_to_opaque_rgba(&cg_image, region_size)?;
         Ok(RgbaImageData {
             size: region_size,
             rgba: pixels,
@@ -535,6 +536,7 @@ fn dispatch_region_capture(
         config.setSourceRect(source_rect);
         config.setWidth(physical.width as usize);
         config.setHeight(physical.height as usize);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
         config.setScalesToFit(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(false);
@@ -673,6 +675,7 @@ fn dispatch_display_capture(
         let config = SCStreamConfiguration::new();
         config.setWidth(physical.width as usize);
         config.setHeight(physical.height as usize);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
         config.setScalesToFit(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(false);
@@ -720,7 +723,17 @@ fn dispatch_display_capture(
     rx
 }
 
-/// Extracts lossless tightly packed 32-bit **RGBA8** pixels from `image`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlphaMode {
+    /// Set alpha to `255` (opaque desktop/region captures, zero-copy `CGImage` eligible).
+    ForceOpaque,
+    /// Preserve straight alpha channel as-is.
+    CopyStraight,
+    /// Convert premultiplied RGB (`PremultipliedFirst`) to straight RGBA8.
+    Unpremultiply,
+}
+
+/// Extracts lossless tightly packed straight 32-bit **RGBA8** pixels from `image`.
 ///
 /// Returns `(pixels, used_fast_path)`. When the `CGImage` is native 32-bit
 /// little-endian BGRA at the exact physical resolution (the standard macOS
@@ -728,9 +741,32 @@ fn dispatch_display_capture(
 /// `CGDataProvider` in a single pass (parallelized across row chunks via
 /// `std::thread::scope` when `total_bytes >= 4 MiB`). Otherwise falls back to
 /// a BGRA8 `CGBitmapContext` render plus in-place R/B swap.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn cg_image_to_rgba(
     image: &CGImage,
     size: PhysicalSize,
+) -> Result<(Vec<u8>, bool), PlatformError> {
+    cg_image_to_rgba_with_mode(image, size, false)
+}
+
+/// Extracts opaque (`alpha = 255`) tightly packed 32-bit **RGBA8** pixels from
+/// a desktop or screen-region `CGImage`.
+///
+/// Stripping corner-mask `alpha = 0` pixels returned by `SCScreenshotManager`
+/// ensures NSH takes the zero-copy `CGImage` path (`is_opaque == true`) instead
+/// of copying and re-premultiplying into an `IOSurface`, and prevents transparent
+/// holes in exported PNGs.
+pub(crate) fn cg_image_to_opaque_rgba(
+    image: &CGImage,
+    size: PhysicalSize,
+) -> Result<(Vec<u8>, bool), PlatformError> {
+    cg_image_to_rgba_with_mode(image, size, true)
+}
+
+fn cg_image_to_rgba_with_mode(
+    image: &CGImage,
+    size: PhysicalSize,
+    force_opaque: bool,
 ) -> Result<(Vec<u8>, bool), PlatformError> {
     let width = size.width as usize;
     let height = size.height as usize;
@@ -741,7 +777,8 @@ pub(crate) fn cg_image_to_rgba(
         .checked_mul(height)
         .ok_or_else(|| PlatformError::Backend("image buffer size overflow".to_string()))?;
 
-    if let Some(rgba) = try_extract_native_rgba_direct(image, width, height, row_bytes, total_bytes)
+    if let Some(rgba) =
+        try_extract_native_rgba_direct(image, width, height, row_bytes, total_bytes, force_opaque)
     {
         return Ok((rgba, true));
     }
@@ -778,6 +815,15 @@ pub(crate) fn cg_image_to_rgba(
     drop(ctx);
 
     swap_red_blue_in_place(&mut pixels);
+    if force_opaque {
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    } else {
+        for px in pixels.as_chunks_mut::<4>().0 {
+            unpremultiply_rgba_pixel(px);
+        }
+    }
     Ok((pixels, false))
 }
 
@@ -787,6 +833,7 @@ fn try_extract_native_rgba_direct(
     height: usize,
     row_bytes: usize,
     total_bytes: usize,
+    force_opaque: bool,
 ) -> Option<Vec<u8>> {
     if total_bytes == 0 {
         return Some(Vec::new());
@@ -805,10 +852,20 @@ fn try_extract_native_rgba_direct(
     }
 
     let alpha_info = CGImage::alpha_info(Some(image));
-    let force_opaque_alpha = match alpha_info {
-        CGImageAlphaInfo::PremultipliedFirst | CGImageAlphaInfo::First => false,
-        CGImageAlphaInfo::NoneSkipFirst => true,
-        _ => return None,
+    let alpha_mode = if force_opaque {
+        match alpha_info {
+            CGImageAlphaInfo::PremultipliedFirst
+            | CGImageAlphaInfo::First
+            | CGImageAlphaInfo::NoneSkipFirst => AlphaMode::ForceOpaque,
+            _ => return None,
+        }
+    } else {
+        match alpha_info {
+            CGImageAlphaInfo::PremultipliedFirst => AlphaMode::Unpremultiply,
+            CGImageAlphaInfo::First => AlphaMode::CopyStraight,
+            CGImageAlphaInfo::NoneSkipFirst => AlphaMode::ForceOpaque,
+            _ => return None,
+        }
     };
 
     let src_stride = CGImage::bytes_per_row(Some(image));
@@ -841,18 +898,13 @@ fn try_extract_native_rgba_direct(
                 let start_row = chunk_idx * rows_per_chunk;
                 scope.spawn(move || {
                     copy_bgra_chunk_to_rgba(
-                        src,
-                        src_stride,
-                        start_row,
-                        row_bytes,
-                        force_opaque_alpha,
-                        dst_chunk,
+                        src, src_stride, start_row, row_bytes, alpha_mode, dst_chunk,
                     );
                 });
             }
         });
     } else {
-        copy_bgra_chunk_to_rgba(src, src_stride, 0, row_bytes, force_opaque_alpha, &mut rgba);
+        copy_bgra_chunk_to_rgba(src, src_stride, 0, row_bytes, alpha_mode, &mut rgba);
     }
 
     Some(rgba)
@@ -863,7 +915,7 @@ fn copy_bgra_chunk_to_rgba(
     src_stride: usize,
     start_row: usize,
     row_bytes: usize,
-    force_opaque_alpha: bool,
+    alpha_mode: AlphaMode,
     dst_chunk: &mut [u8],
 ) {
     let chunk_rows = dst_chunk.len() / row_bytes;
@@ -871,27 +923,54 @@ fn copy_bgra_chunk_to_rgba(
         let src_off = (start_row + row) * src_stride;
         let src_row = &src[src_off..src_off + row_bytes];
         let dst_row = &mut dst_chunk[row * row_bytes..(row + 1) * row_bytes];
-        swizzle_bgra_row_to_rgba(src_row, dst_row, force_opaque_alpha);
+        swizzle_bgra_row_to_rgba(src_row, dst_row, alpha_mode);
     }
 }
 
 #[inline]
-fn swizzle_bgra_row_to_rgba(src_row: &[u8], dst_row: &mut [u8], force_opaque_alpha: bool) {
+fn unpremultiply_rgba_pixel(px: &mut [u8; 4]) {
+    let a = u16::from(px[3]);
+    if a == 255 {
+        return;
+    }
+    if a == 0 {
+        px[0] = 0;
+        px[1] = 0;
+        px[2] = 0;
+        return;
+    }
+    let half = a / 2;
+    px[0] = ((u16::from(px[0]) * 255 + half) / a).min(255) as u8;
+    px[1] = ((u16::from(px[1]) * 255 + half) / a).min(255) as u8;
+    px[2] = ((u16::from(px[2]) * 255 + half) / a).min(255) as u8;
+}
+
+#[inline]
+fn swizzle_bgra_row_to_rgba(src_row: &[u8], dst_row: &mut [u8], alpha_mode: AlphaMode) {
     let (src_px, _) = src_row.as_chunks::<4>();
     let (dst_px, _) = dst_row.as_chunks_mut::<4>();
-    if force_opaque_alpha {
-        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = 255;
+    match alpha_mode {
+        AlphaMode::ForceOpaque => {
+            for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
         }
-    } else {
-        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
+        AlphaMode::CopyStraight => {
+            for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+        }
+        AlphaMode::Unpremultiply => {
+            for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                *d = [s[2], s[1], s[0], s[3]];
+                unpremultiply_rgba_pixel(d);
+            }
         }
     }
 }
@@ -956,6 +1035,17 @@ mod tests {
                 frame.pixels.len(),
                 (frame.size.width as usize) * (frame.size.height as usize) * 4
             );
+            // Display captures must strip corner-mask alpha=0 so NSH uses zero-copy CGImage.
+            assert!(
+                frame
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[3] == 255),
+                "display {} frame should be fully opaque",
+                frame.display.id
+            );
         }
 
         eprintln!(
@@ -993,12 +1083,13 @@ mod tests {
 
     #[test]
     fn cg_image_to_rgba_swizzles_small_and_parallel_4mib_buffers() {
-        // 1. Small buffer (< 4 MiB, sequential path).
+        // 1. Small buffer (< 4 MiB, sequential path): PremultipliedFirst un-premultiplies to straight RGBA8.
         let mut small_bgra = vec![
             10, 20, 30, 255, // B=10, G=20, R=30, A=255 -> RGBA [30, 20, 10, 255]
-            40, 50, 60, 128, // B=40, G=50, R=60, A=128 -> RGBA [60, 50, 40, 128]
-            70, 80, 90, 255, //
-            100, 110, 120, 200,
+            40, 50, 60,
+            128, // Premultiplied B=40, G=50, R=60, A=128 -> straight RGBA [120, 100, 80, 128]
+            0, 0, 0, 0, // Zero alpha -> [0, 0, 0, 0]
+            100, 110, 120, 200, // Premultiplied -> straight RGBA [153, 140, 128, 200]
         ];
         let small_img = make_bgra_cg_image(2, 2, &mut small_bgra);
         let (small_rgba, small_fast) =
@@ -1007,7 +1098,18 @@ mod tests {
         assert_eq!(
             small_rgba,
             vec![
-                30, 20, 10, 255, 60, 50, 40, 128, 90, 80, 70, 255, 120, 110, 100, 200
+                30, 20, 10, 255, 120, 100, 80, 128, 0, 0, 0, 0, 153, 140, 128, 200
+            ]
+        );
+
+        // 1b. Desktop/region capture helper forces alpha=255 even on corner-mask alpha=0 pixels.
+        let (opaque_rgba, opaque_fast) =
+            cg_image_to_opaque_rgba(&small_img, PhysicalSize::new(2, 2)).expect("opaque extract");
+        assert!(opaque_fast);
+        assert_eq!(
+            opaque_rgba,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 255, 0, 0, 0, 255, 120, 110, 100, 255
             ]
         );
 

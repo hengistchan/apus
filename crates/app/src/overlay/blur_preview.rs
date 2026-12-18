@@ -12,7 +12,7 @@ use apus_core::annotation::{AnnotationShape, composite_annotations};
 use apus_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
 use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
 use nsh_core::element::ImageSrc;
-use nsh_core::prelude::{Signal, blocking};
+use nsh_core::prelude::{Signal, blocking, px, size};
 
 use super::state::OverlayController;
 
@@ -438,11 +438,7 @@ impl OverlayController {
                     visible_logical,
                     effective_scale,
                 )?;
-                let image = ImageSrc::rgba(
-                    trimmed_img.size.width,
-                    trimmed_img.size.height,
-                    Arc::from(trimmed_img.rgba),
-                );
+                let image = build_blur_preview_image_src(&trimmed_img, trimmed_rect);
                 Some(BlurPreviewTexture {
                     rect: trimmed_rect,
                     image,
@@ -477,6 +473,23 @@ impl OverlayController {
             }
         });
     }
+}
+
+/// Wraps a physical RGBA8 blur/mosaic buffer in an [`ImageSrc`] declared at
+/// `logical_rect` points so NSH assigns the true Retina `contentsScale`.
+fn build_blur_preview_image_src(
+    trimmed_img: &RgbaImageData,
+    logical_rect: LogicalRect,
+) -> ImageSrc {
+    ImageSrc::rgba(
+        trimmed_img.size.width,
+        trimmed_img.size.height,
+        Arc::from(trimmed_img.rgba.as_slice()),
+    )
+    .size(size(
+        px(logical_rect.width as f32),
+        px(logical_rect.height as f32),
+    ))
 }
 
 #[cfg(test)]
@@ -569,5 +582,24 @@ mod tests {
         };
         assert_eq!(rect, dirty);
         assert_eq!(img.size, PhysicalSize::new(40, 30));
+    }
+
+    #[test]
+    fn blur_preview_image_src_declares_logical_retina_size() {
+        let img = RgbaImageData {
+            size: PhysicalSize::new(400, 200),
+            rgba: vec![255_u8; 400 * 200 * 4],
+        };
+        let logical = LogicalRect::new(12.0, 24.0, 200.0, 100.0);
+        let src = build_blur_preview_image_src(&img, logical);
+        let debug = format!("{src:?}");
+        assert!(
+            debug.contains("size: Some((200.0, 100.0))"),
+            "expected Retina logical size in ImageSrc debug output, got: {debug}"
+        );
+        assert!(
+            debug.contains("400x200 RGBA"),
+            "expected full 400x200 physical buffer in ImageSrc debug output, got: {debug}"
+        );
     }
 }

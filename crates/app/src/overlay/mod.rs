@@ -26,9 +26,9 @@ use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::keymap::When;
 use nsh_core::prelude::{
     AnyElement, ContextMenuEvent, Interactive, IntoElement, KeyCapture, KeyEvent, KeyOptions,
-    KeyScope, MouseEvent, ParentElement, PointerEvents, PressEvent, ResponderEvent, Styled,
-    TouchClaim, canvas as nsh_canvas, dynamic, each, image, on_key, on_key_with, point, px, size,
-    view, when,
+    KeyScope, MouseEvent, ParentElement, PointerEvents, PressEvent, ResizeMode, ResponderEvent,
+    Styled, TouchClaim, canvas as nsh_canvas, dynamic, each, image, on_key, on_key_with, point, px,
+    size, view, when,
 };
 
 use self::canvas::paint_overlay;
@@ -302,22 +302,26 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
         // 1. Frozen Retina display backdrop
         .child(
             image(backdrop_src)
+                .test_id("overlay-backdrop")
                 .absolute()
                 .left(px(0.0))
                 .top(px(0.0))
                 .w(px(logical_w))
                 .h(px(logical_h))
+                .object_fit(ResizeMode::Stretch)
                 .pointer_events(PointerEvents::None),
         )
         // 1.5. GPU/CPU-composited Gaussian Blur & Mosaic live preview layer
         .child(dynamic(move || {
             if let Some(preview) = blur_preview_sig.get() {
                 image(preview.image)
+                    .test_id("overlay-blur-preview")
                     .absolute()
                     .left(px(preview.rect.x as f32))
                     .top(px(preview.rect.y as f32))
                     .w(px(preview.rect.width as f32))
                     .h(px(preview.rect.height as f32))
+                    .object_fit(ResizeMode::Stretch)
                     .pointer_events(PointerEvents::None)
                     .into_element()
             } else {
@@ -1089,6 +1093,54 @@ mod tests {
         app.wait_for("id:rec-cancel")?;
         app.wait_for("id:rec-start")?;
         app.wait_for("Recording Ready")?;
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_retina_backdrop_and_blur_preview_mount_exact_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::coords::{DisplayInfo, LogicalRect, PhysicalSize};
+        use apus_core::image::PixelFormat;
+        use apus_platform::CapturedFrame;
+        use nsh_core::prelude::Scope;
+
+        struct RetinaOverlayHarness;
+        impl Component for RetinaOverlayHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let frame = CapturedFrame {
+                    display: DisplayInfo {
+                        id: 1,
+                        bounds: LogicalRect::new(0.0, 0.0, 320.0, 200.0),
+                        scale_factor: 2.0,
+                        is_primary: true,
+                    },
+                    size: PhysicalSize::new(640, 400),
+                    format: PixelFormat::Rgba8,
+                    pixels: vec![255_u8; 640 * 400 * 4],
+                };
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(bridge, OverlayMode::Screenshot, &frame, windows);
+                ctrl.blur_preview
+                    .set(Some(blur_preview::BlurPreviewTexture {
+                        rect: LogicalRect::new(20.0, 30.0, 120.0, 80.0),
+                        image: ImageSrc::rgba(240, 160, vec![255_u8; 240 * 160 * 4])
+                            .size(size(px(120.0), px(80.0))),
+                    }));
+                overlay_display_content(ctrl)
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            RetinaOverlayHarness,
+        >()))?;
+        app.set_viewport(size(px(320.0), px(200.0)))?;
+        app.wait_for("id:overlay-backdrop")?;
+        app.wait_for("id:overlay-blur-preview")?;
         Ok(())
     }
 }
