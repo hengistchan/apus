@@ -2,11 +2,11 @@
 //! copied color feedback, permission reminders).
 
 use nsh_core::prelude::{
-    AnyElement, IntoElement, ParentElement, PointerEvents, Styled, dynamic, px, rgba, text, view,
+    AnyElement, IntoElement, ParentElement, PointerEvents, Styled, dynamic, px, view,
 };
 
 use super::state::{OverlayController, ToastKind};
-use crate::theme::{floating_capsule_shadow_for, metrics};
+use crate::ui::{ToastTone, status_toast_pill};
 
 /// Renders a non-interactive floating status pill centered near the top of the
 /// display whenever [`OverlayController::toast`] is `Some`.
@@ -20,10 +20,16 @@ pub fn overlay_toast(ctrl: OverlayController) -> AnyElement {
             return view().into_element();
         };
         let theme = bridge.surface_theme();
-        let dot_color = match toast.kind {
-            ToastKind::Info => 0x0A84FFFF,
-            ToastKind::Success => 0x22C55EFF,
-            ToastKind::Error => 0xEF4444FF,
+        let tone = match toast.kind {
+            ToastKind::Info => ToastTone::Status {
+                dot_rgba: Some(0x0A84FFFF),
+            },
+            ToastKind::Success => ToastTone::Status {
+                dot_rgba: Some(0x22C55EFF),
+            },
+            ToastKind::Error => ToastTone::Alert {
+                dot_rgba: 0xEF4444FF,
+            },
         };
 
         view()
@@ -35,31 +41,7 @@ pub fn overlay_toast(ctrl: OverlayController) -> AnyElement {
             .justify_center()
             .pointer_events(PointerEvents::None)
             .z_index(60)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
-                    .bg(rgba(theme.bg))
-                    .border_1()
-                    .border_color(rgba(theme.hairline))
-                    .shadow(floating_capsule_shadow_for(theme.is_dark))
-                    .child(
-                        view()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded(px(4.0))
-                            .bg(rgba(dot_color)),
-                    )
-                    .child(
-                        text(toast.message)
-                            .text_size(px(12.0))
-                            .text_color(rgba(theme.ink_primary)),
-                    ),
-            )
+            .child(status_toast_pill(toast.message, tone, false, theme))
             .into_element()
     })
 }

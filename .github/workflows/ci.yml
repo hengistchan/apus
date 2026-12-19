@@ -87,6 +87,29 @@ jobs:
             echo "ERROR: apus-platform must not depend on NSH or GPUI UI framework crates."
             exit 1
           fi
+      - name: Verify apus-app has zero unsafe and no hardcoded i18n branches outside i18n.rs
+        run: |
+          if grep -rnE '\bunsafe\b' crates/app/src/; then
+            echo "ERROR: apus-app must remain 100% safe Rust (keep FFI unsafe in apus-platform)."
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          bad = []
+          for p in Path("crates/app/src").rglob("*.rs"):
+              if p.name == "i18n.rs":
+                  continue
+              for idx, line in enumerate(p.read_text().splitlines(), 1):
+                  if line.strip().startswith("#[cfg(test)]"):
+                      break
+                  if "ResolvedLanguage::" in line:
+                      bad.append(f"{p}:{idx}: {line.strip()}")
+          if bad:
+              print("ERROR: Hardcoded ResolvedLanguage:: branches found outside i18n.rs:")
+              print("\n".join(bad))
+              sys.exit(1)
+          PY
 
       - name: End-to-end release bundle, link, OCR worker, and memory verification
         run: ./scripts/verify-macos-e2e.sh

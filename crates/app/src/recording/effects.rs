@@ -581,33 +581,28 @@ mod tests {
     #[test]
     fn input_queue_parks_when_empty_and_wakes_on_event_or_close() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::task::{RawWaker, RawWakerVTable};
+        use std::task::Wake;
 
-        fn noop_clone(ptr: *const ()) -> RawWaker {
-            RawWaker::new(ptr, &VTABLE)
+        struct FlagWaker(AtomicBool);
+
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
         }
-        fn wake_flag(ptr: *const ()) {
-            // SAFETY: `ptr` points to a valid `AtomicBool` in this test.
-            let flag = unsafe { &*(ptr.cast::<AtomicBool>()) };
-            flag.store(true, Ordering::SeqCst);
-        }
-        fn wake_ref(ptr: *const ()) {
-            wake_flag(ptr);
-        }
-        fn noop_drop(_: *const ()) {}
-        static VTABLE: RawWakerVTable =
-            RawWakerVTable::new(noop_clone, wake_flag, wake_ref, noop_drop);
 
         let queue = Arc::new(Mutex::new(EffectsInputQueue::default()));
-        let woken = AtomicBool::new(false);
-        let raw = RawWaker::new((&raw const woken).cast(), &VTABLE);
-        // SAFETY: `raw` points to stack-pinned `woken` valid for the scope of the test.
-        let waker = unsafe { Waker::from_raw(raw) };
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
         let mut cx = TaskContext::from_waker(&waker);
 
         let mut fut = WaitForInputEvents(Arc::clone(&queue));
         assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
-        assert!(!woken.load(Ordering::SeqCst));
+        assert!(!flag.0.load(Ordering::SeqCst));
 
         queue
             .lock()
@@ -615,7 +610,7 @@ mod tests {
             .push(InputActivityEvent::KeyDown {
                 label: "A".to_string(),
             });
-        assert!(woken.load(Ordering::SeqCst));
+        assert!(flag.0.load(Ordering::SeqCst));
         assert!(matches!(
             Pin::new(&mut fut).poll(&mut cx),
             Poll::Ready(true)

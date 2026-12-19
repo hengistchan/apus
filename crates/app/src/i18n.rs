@@ -204,6 +204,30 @@ pub struct Strings {
     pub color_profile_desc: &'static str,
     pub color_profile_srgb: &'static str,
     pub color_profile_p3: &'static str,
+
+    // Tray menu
+    pub tray_capture_area: &'static str,
+    pub tray_record_screen: &'static str,
+    pub tray_preferences: &'static str,
+    pub tray_check_updates: &'static str,
+    pub tray_quit: &'static str,
+
+    // Scroll capture HUD
+    pub scroll_done: &'static str,
+    pub scroll_pause_tip: &'static str,
+    pub scroll_resume_tip: &'static str,
+    pub scroll_status_scrolling: &'static str,
+    pub scroll_status_paused: &'static str,
+    pub scroll_status_ready: &'static str,
+    pub scroll_waiting_hint: &'static str,
+
+    // Overlay toolbar OCR & close
+    pub ocr_select_all_short: &'static str,
+    pub ocr_deselect_short: &'static str,
+    pub ocr_select_all_tip: &'static str,
+    pub ocr_deselect_all_tip: &'static str,
+    pub close_overlay_tip: &'static str,
+    pub exit_ocr_tip: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -385,6 +409,27 @@ const EN: Strings = Strings {
     color_profile_desc: "Display P3 preserves wide-gamut colors with an embedded ICC profile",
     color_profile_srgb: "sRGB",
     color_profile_p3: "Display P3",
+
+    tray_capture_area: "Capture Area",
+    tray_record_screen: "Record Screen",
+    tray_preferences: "Preferences…",
+    tray_check_updates: "Check for Updates…",
+    tray_quit: "Quit Apus",
+
+    scroll_done: "Done",
+    scroll_pause_tip: "Pause (Space)",
+    scroll_resume_tip: "Resume (Space)",
+    scroll_status_scrolling: "Scrolling",
+    scroll_status_paused: "Paused",
+    scroll_status_ready: "Ready",
+    scroll_waiting_hint: "Scroll inside the blue frame…",
+
+    ocr_select_all_short: "All",
+    ocr_deselect_short: "Deselect",
+    ocr_select_all_tip: "Select All (Cmd+A)",
+    ocr_deselect_all_tip: "Deselect All",
+    close_overlay_tip: "Close (Esc)",
+    exit_ocr_tip: "Exit OCR (Esc)",
 };
 
 const ZH_CN: Strings = Strings {
@@ -566,6 +611,27 @@ const ZH_CN: Strings = Strings {
     color_profile_desc: "Display P3 会嵌入广色域 ICC 配置文件（sRGB 跨设备兼容性最好）",
     color_profile_srgb: "sRGB",
     color_profile_p3: "Display P3",
+
+    tray_capture_area: "截取区域",
+    tray_record_screen: "录制屏幕",
+    tray_preferences: "偏好设置…",
+    tray_check_updates: "检查更新…",
+    tray_quit: "退出 Apus",
+
+    scroll_done: "完成",
+    scroll_pause_tip: "暂停 (空格)",
+    scroll_resume_tip: "继续 (空格)",
+    scroll_status_scrolling: "滚动中",
+    scroll_status_paused: "已暂停",
+    scroll_status_ready: "已完成",
+    scroll_waiting_hint: "请在蓝色框内滚动…",
+
+    ocr_select_all_short: "全选",
+    ocr_deselect_short: "取消全选",
+    ocr_select_all_tip: "全选 (Cmd+A)",
+    ocr_deselect_all_tip: "取消全选",
+    close_overlay_tip: "关闭 (Esc)",
+    exit_ocr_tip: "退出 OCR (Esc)",
 };
 
 /// Returns the static localized [`Strings`] table for `lang`.
@@ -935,6 +1001,28 @@ mod tests {
                 ("preview_quality_orig", catalog.preview_quality_orig),
                 ("preview_save_as", catalog.preview_save_as),
                 ("prefs_copied_dir", catalog.prefs_copied_dir),
+                ("color_profile_label", catalog.color_profile_label),
+                ("color_profile_desc", catalog.color_profile_desc),
+                ("color_profile_srgb", catalog.color_profile_srgb),
+                ("color_profile_p3", catalog.color_profile_p3),
+                ("tray_capture_area", catalog.tray_capture_area),
+                ("tray_record_screen", catalog.tray_record_screen),
+                ("tray_preferences", catalog.tray_preferences),
+                ("tray_check_updates", catalog.tray_check_updates),
+                ("tray_quit", catalog.tray_quit),
+                ("scroll_done", catalog.scroll_done),
+                ("scroll_pause_tip", catalog.scroll_pause_tip),
+                ("scroll_resume_tip", catalog.scroll_resume_tip),
+                ("scroll_status_scrolling", catalog.scroll_status_scrolling),
+                ("scroll_status_paused", catalog.scroll_status_paused),
+                ("scroll_status_ready", catalog.scroll_status_ready),
+                ("scroll_waiting_hint", catalog.scroll_waiting_hint),
+                ("ocr_select_all_short", catalog.ocr_select_all_short),
+                ("ocr_deselect_short", catalog.ocr_deselect_short),
+                ("ocr_select_all_tip", catalog.ocr_select_all_tip),
+                ("ocr_deselect_all_tip", catalog.ocr_deselect_all_tip),
+                ("close_overlay_tip", catalog.close_overlay_tip),
+                ("exit_ocr_tip", catalog.exit_ocr_tip),
             ];
             for (key, val) in all_entries(catalog).into_iter().chain(extra) {
                 assert!(!val.is_empty(), "{locale}.{key} must not be empty");

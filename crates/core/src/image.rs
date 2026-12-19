@@ -161,7 +161,7 @@ pub fn crop_to_rgba(
 /// without channel swapping when `format == PixelFormat::Bgra8`.
 ///
 /// Ideal for channel-order-invariant preview passes (box blur, mosaic) that
-/// upload directly into GPUI's Metal `RenderImage`.
+/// upload directly into BGRA8 GPU textures.
 #[must_use]
 pub fn crop_to_bgra(
     pixels: &[u8],
@@ -360,8 +360,8 @@ pub fn bgra_to_rgba_vec(bgra: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Converts a tightly packed RGBA8 buffer into BGRA8 (as required by GPUI's
-/// `RenderImage` texture upload on Metal).
+/// Converts a tightly packed RGBA8 buffer into BGRA8 (e.g. for BGRA8 GPU
+/// texture upload or `CVPixelBuffer` submission).
 #[must_use]
 pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     bgra_to_rgba_vec(rgba)

@@ -28,7 +28,8 @@ use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::keymap::OverFocused;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, Owner, ParentElement,
-    Signal, Styled, on_key, on_key_with, px, relative, rgba, signal, size, spawn, text, view, when,
+    ReadSignal, Signal, Styled, on_key, on_key_with, px, relative, rgba, signal, size, spawn, text,
+    view, when,
 };
 
 use self::export::{PendingGifAction, PrebakedGifState, TempFileRegistry, format_file_size};
@@ -123,7 +124,7 @@ pub fn recording_preview_window(
     completed: Signal<Option<CompletedRecording>>,
     finalizing_error: Signal<Option<String>>,
 ) -> AnyElement {
-    let settings_sig = bridge.settings;
+    let settings_sig = bridge.settings_signal();
     let bridge_close = bridge.clone();
     let bridge_content = bridge.clone();
 
@@ -150,7 +151,7 @@ pub fn recording_preview_window(
             current_window().focus();
             let bridge_inner = bridge_content.clone();
             let bridge_placeholder = bridge_content.clone();
-            let theme_pref = bridge_content.theme_pref;
+            let theme_pref = bridge_content.theme_pref_signal();
             view()
                 .size_full()
                 .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).bg))
@@ -175,8 +176,8 @@ fn finalizing_placeholder(
     bridge: AppBridge,
     finalizing_error: Signal<Option<String>>,
 ) -> AnyElement {
-    let settings_sig = bridge.settings;
-    let theme_pref = bridge.theme_pref;
+    let settings_sig = bridge.settings_signal();
+    let theme_pref = bridge.theme_pref_signal();
     let bridge_close = bridge.clone();
 
     view()
@@ -493,7 +494,7 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
         );
     }
 
-    let settings_sig = bridge.settings;
+    let settings_sig = bridge.settings_signal();
 
     // 1. Header: Format switcher (MP4 / GIF), metadata badge, Reveal & Open buttons.
     let header = build_header(&ctrl, settings_sig);
@@ -591,9 +592,9 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
 
 fn build_header(
     ctrl: &PreviewController,
-    settings_sig: Signal<apus_core::settings::AppSettings>,
+    settings_sig: ReadSignal<apus_core::settings::AppSettings>,
 ) -> AnyElement {
-    let theme_pref = ctrl.bridge.theme_pref;
+    let theme_pref = ctrl.bridge.theme_pref_signal();
     let format = ctrl.format;
     let trim = ctrl.trim;
     let total_ms = ctrl.total_ms;
@@ -817,9 +818,9 @@ fn build_header(
 
 fn build_gif_options_bar(
     ctrl: &PreviewController,
-    settings_sig: Signal<apus_core::settings::AppSettings>,
+    settings_sig: ReadSignal<apus_core::settings::AppSettings>,
 ) -> AnyElement {
-    let theme_pref = ctrl.bridge.theme_pref;
+    let theme_pref = ctrl.bridge.theme_pref_signal();
     let gif_fps = ctrl.gif_fps;
     let gif_quality = ctrl.gif_quality;
     let exporting = ctrl.exporting;
@@ -936,7 +937,7 @@ fn build_gif_options_bar(
 
 fn build_footer(
     ctrl: &PreviewController,
-    settings_sig: Signal<apus_core::settings::AppSettings>,
+    settings_sig: ReadSignal<apus_core::settings::AppSettings>,
 ) -> AnyElement {
     let exporting = ctrl.exporting;
     let status_note = ctrl.status_note;
@@ -945,7 +946,7 @@ fn build_footer(
     let c_copy = ctrl.clone();
     let c_save_as = ctrl.clone();
     let c_save = ctrl.clone();
-    let theme_pref = ctrl.bridge.theme_pref;
+    let theme_pref = ctrl.bridge.theme_pref_signal();
 
     view()
         .w_full()

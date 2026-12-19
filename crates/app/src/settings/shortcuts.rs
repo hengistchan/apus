@@ -2,7 +2,7 @@
 
 use apus_core::settings::ThemePreference;
 use nsh_core::prelude::{
-    AnyElement, IntoElement, ParentElement, Signal, Styled, dynamic, px, text, view,
+    AnyElement, IntoElement, ParentElement, ReadSignal, Styled, dynamic, px, text, view,
 };
 
 use crate::i18n::{resolve_language, strings};
@@ -12,8 +12,8 @@ use super::ui::{PrefsPalette, keycap};
 
 /// Renders the two-column Shortcuts reference tab reactively.
 pub(crate) fn render_shortcuts_tab(state: PrefsState) -> AnyElement {
-    let settings_sig = state.bridge.settings;
-    let theme_sig = state.bridge.theme_pref;
+    let settings_sig = state.bridge.settings_signal();
+    let theme_sig = state.bridge.theme_pref_signal();
 
     dynamic(move || {
         let lang = resolve_language(settings_sig.get().language);
@@ -87,7 +87,7 @@ pub(crate) fn render_shortcuts_tab(state: PrefsState) -> AnyElement {
 fn shortcut_item(
     label: &'static str,
     keys: &[&'static str],
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
 ) -> AnyElement {
     let mut keycaps = view().flex_row().items_center().gap(px(4.0));
     for &key in keys {

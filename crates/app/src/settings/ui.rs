@@ -3,8 +3,8 @@
 use apus_core::settings::ThemePreference;
 use nsh_base::{button, link, switch};
 use nsh_core::prelude::{
-    AnyElement, ComponentBuilder, FontWeight, Hsla, IntoElement, ParentElement, SharedString,
-    Signal, Styled, px, rgba, text, view,
+    AnyElement, ComponentBuilder, FontWeight, Hsla, IntoElement, ParentElement, ReadSignal,
+    SharedString, Styled, px, rgba, text, view,
 };
 
 use crate::theme::{SurfaceTheme, reduced_transparency_enabled};
@@ -188,7 +188,7 @@ impl PrefsPalette {
 pub(crate) fn form_row(
     label: impl Into<SharedString>,
     content: AnyElement,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
 ) -> AnyElement {
     let label = label.into();
     view()
@@ -216,7 +216,7 @@ pub(crate) fn form_row(
 /// Secondary muted caption text under a form control.
 pub(crate) fn caption_text(
     label: impl Into<SharedString>,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
 ) -> AnyElement {
     text(label.into())
         .text_xs()
@@ -229,7 +229,7 @@ pub(crate) fn outline_button(
     id: &str,
     label: impl Into<SharedString>,
     disabled: bool,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     let label = label.into();
@@ -264,7 +264,7 @@ pub(crate) fn outline_icon_button(
     icon_markup: IconMask,
     label: impl Into<SharedString>,
     disabled: bool,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     let label = label.into();
@@ -303,7 +303,7 @@ pub(crate) fn icon_button(
     icon_markup: IconMask,
     accessibility_label: impl Into<SharedString>,
     disabled: bool,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     button()
@@ -334,7 +334,7 @@ pub(crate) fn primary_button(
     id: &'static str,
     label: impl Into<SharedString>,
     disabled: bool,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     let label = label.into();
@@ -366,7 +366,7 @@ pub(crate) fn segment_button(
     id: String,
     label: impl Into<SharedString>,
     selected: bool,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     let label = label.into();
@@ -424,7 +424,7 @@ pub(crate) fn styled_switch(
     id: &str,
     checked: bool,
     accessibility_label: impl Into<SharedString>,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
     on_change: impl Fn(bool) + 'static,
 ) -> AnyElement {
     switch()
@@ -462,7 +462,7 @@ pub(crate) fn styled_switch(
 pub(crate) fn status_dot_row(
     label: &'static str,
     ok: bool,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
 ) -> AnyElement {
     view()
         .flex_row()
@@ -482,7 +482,7 @@ pub(crate) fn status_dot_row(
 /// Visual keycap badge for shortcuts.
 pub(crate) fn keycap(
     label: impl Into<SharedString>,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
 ) -> AnyElement {
     view()
         .px(px(6.0))
@@ -505,7 +505,7 @@ pub(crate) fn external_link(
     id: &'static str,
     href: String,
     label: &'static str,
-    theme_sig: Signal<ThemePreference>,
+    theme_sig: ReadSignal<ThemePreference>,
 ) -> AnyElement {
     let href_for_open = href.clone();
     link()
@@ -513,7 +513,10 @@ pub(crate) fn external_link(
         .href(Some(SharedString::from(href)))
         .open_with(nsh_base::LinkOpenWith::App)
         .on_open(move |_: &SharedString| {
-            let _ = apus_platform::open_url_in_browser(&href_for_open);
+            let url = href_for_open.clone();
+            nsh_core::prelude::spawn(async move {
+                let _ = nsh_core::prelude::open_url(url).await;
+            });
         })
         .child(
             text(label)

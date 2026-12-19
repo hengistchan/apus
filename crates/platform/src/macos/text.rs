@@ -85,7 +85,7 @@ impl TextRasterizer for MacTextRasterizer {
             )
         })?;
 
-        // Flip CTM to top-left origin (Y downward) to match GPUI / LogicalPoint.
+        // Flip CTM to top-left origin (Y downward) to match NSH / LogicalPoint.
         CGContext::translate_ctm(Some(&cg_ctx), 0.0, height as f64);
         CGContext::scale_ctm(Some(&cg_ctx), 1.0, -1.0);
 

@@ -13,8 +13,8 @@ use super::ui::{
 
 /// Renders the Permissions Preferences tab reactively.
 pub(crate) fn render_permissions_tab(state: PrefsState) -> AnyElement {
-    let settings_sig = state.bridge.settings;
-    let theme_sig = state.bridge.theme_pref;
+    let settings_sig = state.bridge.settings_signal();
+    let theme_sig = state.bridge.theme_pref_signal();
     let screen_sig = state.screen_recording_granted;
     let ax_sig = state.accessibility_granted;
     let mic_sig = state.microphone_granted;

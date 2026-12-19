@@ -13,25 +13,24 @@
 //!      (Copy, Save PNG, Pin, Close) wired to `apus_core::scroll` and [`AppBridge`].
 
 pub mod pipeline;
+mod state;
 
-use std::sync::Arc;
+pub use state::ScrollHudState;
+
 use std::time::Duration;
 
 use apus_core::coords::{
     LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, display_local_to_physical,
 };
-use apus_core::image::RgbaImageData;
-use apus_core::pin::{PinState, fit_scroll_pin_size};
 use apus_core::settings::ResolvedLanguage;
-use apus_platform::save_rgba_as_png_with_scale;
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::prelude::{
     AnyElement, Cursor, Element, Interactive, IntoElement, KeyEvent, MacOsBackdrop,
-    MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, ParentElement, ResizeMode,
-    Signal, Styled, batch, blocking, cleanup, computed, dynamic, each, effect, element_ref, image,
-    point, px, scroll, set_interval, signal, size, spawn, text, view,
+    MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, ParentElement, ReadSignal,
+    ResizeMode, Signal, Styled, cleanup, computed, dynamic, each, effect, element_ref, image,
+    point, px, scroll, set_interval, signal, size, text, view,
 };
 
 use crate::bridge::{AppBridge, ScrollSession};
@@ -41,10 +40,11 @@ use crate::icons::{
 };
 use crate::scroll::pipeline::{
     CARD_GAP, CONTROLS_H, HUD_CHROME_PAD, HUD_OUTER_RADIUS, HUD_WIDTH, PREVIEW_WELL_H, ScrollPhase,
-    ScrollPipeline, ScrollProgress, compute_preview_presentation, compute_scroll_guide_bounds,
-    compute_scroll_hud_bounds, default_scroll_save_path,
+    ScrollPipeline, compute_preview_presentation, compute_scroll_guide_bounds,
+    compute_scroll_hud_bounds,
 };
 use crate::theme::{SurfaceTheme, metrics, reduced_motion_enabled, reduced_transparency_enabled};
+use crate::ui::transparent_1x1_src;
 
 /// Interval at which the UI thread drains coalesced stitcher progress updates.
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(60);
@@ -52,254 +52,9 @@ const UI_POLL_INTERVAL: Duration = Duration::from_millis(60);
 /// Number of UI poll ticks per guide-border accent pulse half-cycle (~600ms).
 const GUIDE_PULSE_TICKS: u32 = 10;
 
-/// Reactive state shared between the Scroll Guide border, Scroll HUD, and
-/// action handlers for a single [`ScrollSession`].
-#[derive(Clone)]
-pub struct ScrollHudState {
-    /// Window-root NSH [`Owner`] so export tasks survive HUD `dynamic` reruns.
-    owner: nsh_core::prelude::Owner,
-    pub(crate) phase: Signal<ScrollPhase>,
-    pub(crate) stitched_size: Signal<PhysicalSize>,
-    pub(crate) frame_count: Signal<usize>,
-    pub(crate) last_mismatch: Signal<bool>,
-    pub(crate) preview_src: Signal<Option<ImageSrc>>,
-    pub(crate) preview_size: Signal<PhysicalSize>,
-    pub(crate) exporting: Signal<bool>,
-    pub(crate) error_message: Signal<Option<String>>,
-    pub(crate) guide_pulse: Signal<bool>,
-    pub(crate) pipeline: ScrollPipeline,
-    pub(crate) scale_factor: f64,
-    pub(crate) global_origin: LogicalPoint,
-    pub(crate) max_pin_height: f64,
-}
-
-impl ScrollHudState {
-    /// Creates reactive state for a scroll session with the given pipeline.
-    #[must_use]
-    pub fn new(pipeline: ScrollPipeline, scale_factor: f64, global_origin: LogicalPoint) -> Self {
-        Self {
-            owner: nsh_core::prelude::Owner::current(),
-            phase: signal(ScrollPhase::Capturing),
-            stitched_size: signal(PhysicalSize::new(0, 0)),
-            frame_count: signal(0),
-            last_mismatch: signal(false),
-            preview_src: signal(None),
-            preview_size: signal(PhysicalSize::new(0, 0)),
-            exporting: signal(false),
-            error_message: signal(None),
-            guide_pulse: signal(false),
-            pipeline,
-            scale_factor: scale_factor.max(1.0),
-            global_origin,
-            max_pin_height: 720.0,
-        }
-    }
-
-    fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
-        self.owner.run(|| {
-            drop(spawn(future));
-        });
-    }
-
-    /// Applies an incremental [`ScrollProgress`] snapshot to the reactive HUD signals.
-    pub fn apply_progress(&self, progress: ScrollProgress) {
-        batch(|| {
-            self.stitched_size.set(progress.size);
-            self.frame_count.set(progress.frames);
-            self.last_mismatch.set(progress.mismatch);
-            if let Some(preview) = progress.preview {
-                let preview_size = preview.size;
-                if let Some(src) = rgba_preview_src(preview) {
-                    self.preview_size.set(preview_size);
-                    self.preview_src.set(Some(src));
-                }
-            }
-        });
-    }
-
-    /// Toggles pause/resume while capture is active.
-    pub fn toggle_pause(&self) {
-        match self.phase.get_untracked() {
-            ScrollPhase::Capturing => {
-                self.pipeline.set_paused(true);
-                self.phase.set(ScrollPhase::Paused);
-            }
-            ScrollPhase::Paused => {
-                self.pipeline.set_paused(false);
-                self.phase.set(ScrollPhase::Capturing);
-            }
-            ScrollPhase::Completed => {}
-        }
-    }
-
-    /// Stops live streaming and transitions the HUD into post-capture review mode.
-    pub fn finish_capture(&self) {
-        if self.phase.get_untracked() == ScrollPhase::Completed {
-            return;
-        }
-        self.pipeline.stop();
-        if let Some(final_snap) = self.pipeline.snapshot_preview(self.scale_factor) {
-            self.apply_progress(final_snap);
-        }
-        self.last_mismatch.set(false);
-        self.phase.set(ScrollPhase::Completed);
-    }
-
-    /// Stops the capture stream immediately and dismisses the Scroll Capture session.
-    pub fn cancel_and_close(&self, bridge: &AppBridge) {
-        self.pipeline.stop();
-        bridge.close_scroll();
-    }
-
-    /// Copies the stitched RGBA image to the system clipboard off-thread and closes
-    /// the session on success (preserving the stitcher on failure).
-    pub fn copy_and_close(&self, bridge: AppBridge) {
-        if self.exporting.get_untracked() {
-            return;
-        }
-        self.pipeline.stop();
-        self.exporting.set(true);
-        self.error_message.set(None);
-
-        let state = self.clone();
-        self.spawn_in_window(async move {
-            let pipeline = state.pipeline.clone();
-            let bridge_bg = bridge.clone();
-            let scale = state.scale_factor;
-            let res = blocking(move || {
-                let Some(image) = pipeline.take_stitched_image() else {
-                    return Ok(());
-                };
-                if let Err(err) = bridge_bg.copy_rgba_image_with_scale(
-                    image.size.width,
-                    image.size.height,
-                    &image.rgba,
-                    scale,
-                ) {
-                    pipeline.restore_stitched_image(&image);
-                    return Err(err);
-                }
-                Ok(())
-            })
-            .await;
-
-            state.exporting.set(false);
-            match res {
-                Ok(Ok(())) => bridge.close_scroll(),
-                Ok(Err(err)) => {
-                    tracing::error!(error = %err, "failed to copy scroll capture to clipboard");
-                    let lang = resolve_language(bridge.settings.get_untracked().language);
-                    state.error_message.set(Some(format!(
-                        "{}: {err}",
-                        strings(lang).scroll_export_failed
-                    )));
-                }
-                Err(join_err) => {
-                    tracing::error!(error = %join_err, "scroll copy task failed");
-                    let lang = resolve_language(bridge.settings.get_untracked().language);
-                    state.error_message.set(Some(format!(
-                        "{}: {join_err}",
-                        strings(lang).scroll_export_failed
-                    )));
-                }
-            }
-        });
-    }
-
-    /// Saves the stitched RGBA image as a PNG in the configured save directory
-    /// off-thread and closes the session on success (preserving the stitcher on failure).
-    pub fn save_and_close(&self, bridge: AppBridge) {
-        if self.exporting.get_untracked() {
-            return;
-        }
-        self.pipeline.stop();
-        self.exporting.set(true);
-        self.error_message.set(None);
-
-        let path = default_scroll_save_path(&bridge.shared_settings);
-        let state = self.clone();
-        self.spawn_in_window(async move {
-            let pipeline = state.pipeline.clone();
-            let path_bg = path.clone();
-            let scale = state.scale_factor;
-            let res = blocking(move || {
-                let Some(image) = pipeline.take_stitched_image() else {
-                    return Ok(());
-                };
-                if let Err(err) =
-                    save_rgba_as_png_with_scale(&image.rgba, image.size, scale, &path_bg)
-                {
-                    pipeline.restore_stitched_image(&image);
-                    return Err(err.to_string());
-                }
-                Ok(())
-            })
-            .await;
-
-            state.exporting.set(false);
-            match res {
-                Ok(Ok(())) => {
-                    tracing::info!(path = %path.display(), "saved scroll capture PNG");
-                    bridge.close_scroll();
-                }
-                Ok(Err(err)) => {
-                    tracing::error!(
-                        error = %err,
-                        path = %path.display(),
-                        "failed to save scroll capture PNG"
-                    );
-                    let lang = resolve_language(bridge.settings.get_untracked().language);
-                    state.error_message.set(Some(format!(
-                        "{}: {err}",
-                        strings(lang).scroll_export_failed
-                    )));
-                }
-                Err(join_err) => {
-                    tracing::error!(error = %join_err, "scroll save task failed");
-                    let lang = resolve_language(bridge.settings.get_untracked().language);
-                    state.error_message.set(Some(format!(
-                        "{}: {join_err}",
-                        strings(lang).scroll_export_failed
-                    )));
-                }
-            }
-        });
-    }
-
-    /// Spawns a floating Smart Pin from the stitched image and closes the scroll session.
-    pub fn pin_and_close(&self, bridge: AppBridge) {
-        if self.exporting.get_untracked() {
-            return;
-        }
-        self.pipeline.stop();
-        self.exporting.set(true);
-        self.error_message.set(None);
-
-        let scale = self.scale_factor.max(1.0);
-        let origin = self.global_origin;
-        let max_pin_h = self.max_pin_height.max(720.0);
-        let state = self.clone();
-        self.spawn_in_window(async move {
-            let pipeline = state.pipeline.clone();
-            let image_res = blocking(move || pipeline.take_stitched_image()).await;
-
-            state.exporting.set(false);
-            if let Ok(Some(image)) = image_res {
-                let logical_w = f64::from(image.size.width) / scale;
-                let logical_h = f64::from(image.size.height) / scale;
-                let pin_size = fit_scroll_pin_size(logical_w, logical_h, max_pin_h);
-                let pin_state = PinState::new(pin_size);
-                let rgba_arc: Arc<[u8]> = Arc::from(image.rgba);
-                bridge.open_pin_with_scale(rgba_arc, image.size, origin, pin_state, scale);
-            }
-            bridge.close_scroll();
-        });
-    }
-}
-
 /// Reactive host for the active Scroll Capture guide border and floating HUD.
 pub fn scroll_host(bridge: AppBridge) -> AnyElement {
-    let session_sig = bridge.scroll_session;
+    let session_sig = bridge.scroll_session_signal();
     let bridge_for_session = bridge.clone();
 
     view()
@@ -474,8 +229,8 @@ fn build_hud_window(
 pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElement {
     current_window().focus();
 
-    let settings_sig = bridge.settings;
-    let theme_pref_sig = bridge.theme_pref;
+    let settings_sig = bridge.settings_signal();
+    let theme_pref_sig = bridge.theme_pref_signal();
     let phase_sig = state.phase;
     let size_sig = state.stitched_size;
     let frames_sig = state.frame_count;
@@ -748,8 +503,8 @@ fn build_controls_cluster(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
 }
 
 fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement {
-    let settings_sig = bridge.settings;
-    let theme_pref_sig = bridge.theme_pref;
+    let settings_sig = bridge.settings_signal();
+    let theme_pref_sig = bridge.theme_pref_signal();
     let phase_sig = state.phase;
 
     let state_pause = state.clone();
@@ -831,8 +586,8 @@ fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElem
 }
 
 fn build_review_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement {
-    let settings_sig = bridge.settings;
-    let theme_pref_sig = bridge.theme_pref;
+    let settings_sig = bridge.settings_signal();
+    let theme_pref_sig = bridge.theme_pref_signal();
 
     let state_pin = state.clone();
     let bridge_pin = bridge.clone();
@@ -892,7 +647,7 @@ fn build_review_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement
 
 fn hud_icon_btn(
     icon: IconMask,
-    theme_pref_sig: Signal<apus_core::settings::ThemePreference>,
+    theme_pref_sig: ReadSignal<apus_core::settings::ThemePreference>,
     tip: impl Fn() -> &'static str + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
@@ -926,7 +681,7 @@ fn hud_icon_btn(
 }
 
 fn hud_primary_btn(
-    theme_pref_sig: Signal<apus_core::settings::ThemePreference>,
+    theme_pref_sig: ReadSignal<apus_core::settings::ThemePreference>,
     label: impl Fn() -> &'static str + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
@@ -986,20 +741,6 @@ fn handle_hud_key_down(event: &KeyEvent, bridge: &AppBridge, state: &ScrollHudSt
     }
 }
 
-fn rgba_preview_src(preview: RgbaImageData) -> Option<ImageSrc> {
-    let expected = (preview.size.width as usize)
-        .checked_mul(preview.size.height as usize)?
-        .checked_mul(4)?;
-    if preview.size.width == 0 || preview.size.height == 0 || preview.rgba.len() != expected {
-        return None;
-    }
-    Some(ImageSrc::rgba(
-        preview.size.width,
-        preview.size.height,
-        preview.rgba,
-    ))
-}
-
 fn format_status_line(
     lang: ResolvedLanguage,
     phase: ScrollPhase,
@@ -1033,61 +774,39 @@ fn format_status_line(
 }
 
 const fn done_label(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Done",
-        ResolvedLanguage::ZhCn => "完成",
-    }
+    strings(lang).scroll_done
 }
 
 const fn pause_label(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Pause (Space)",
-        ResolvedLanguage::ZhCn => "暂停 (空格)",
-    }
+    strings(lang).scroll_pause_tip
 }
 
 const fn resume_label(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Resume (Space)",
-        ResolvedLanguage::ZhCn => "继续 (空格)",
-    }
+    strings(lang).scroll_resume_tip
 }
 
 const fn capturing_label(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Scrolling",
-        ResolvedLanguage::ZhCn => "滚动中",
-    }
+    strings(lang).scroll_status_scrolling
 }
 
 const fn paused_label(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Paused",
-        ResolvedLanguage::ZhCn => "已暂停",
-    }
+    strings(lang).scroll_status_paused
 }
 
 const fn completed_label(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Ready",
-        ResolvedLanguage::ZhCn => "已完成",
-    }
+    strings(lang).scroll_status_ready
 }
 
 const fn waiting_label(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Scroll inside the blue frame…",
-        ResolvedLanguage::ZhCn => "请在蓝色框内滚动…",
-    }
-}
-
-fn transparent_1x1_src() -> ImageSrc {
-    ImageSrc::rgba(1, 1, Arc::from([0_u8, 0, 0, 0]))
+    strings(lang).scroll_waiting_hint
 }
 
 #[cfg(test)]
 mod tests {
+    use apus_core::image::RgbaImageData;
+
     use super::*;
+    use crate::scroll::pipeline::ScrollProgress;
     use crate::scroll::pipeline::{HUD_HEIGHT, HUD_MARGIN, fitted_logical_size, rects_overlap};
     use apus_core::settings::{AppSettings, LanguagePreference};
     use nsh_core::prelude::{Component, NoEvent, Scope};

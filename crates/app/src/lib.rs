@@ -25,6 +25,7 @@ pub mod recording;
 pub mod scroll;
 pub mod settings;
 pub mod theme;
+pub mod ui;
 pub mod window_presets;
 
 use nsh_core::access::Capabilities;

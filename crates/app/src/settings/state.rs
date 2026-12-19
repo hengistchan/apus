@@ -53,16 +53,16 @@ pub(crate) struct PrefsState {
     /// Window-root NSH [`Owner`] so tasks spawned from `dynamic`/`effect` UI
     /// callbacks survive subtree reruns and cancel cleanly when Preferences closes.
     owner: Owner,
-    pub active_tab: Signal<PreferencesTab>,
-    pub recording_target: Signal<Option<HotkeyTarget>>,
-    pub status_note: Signal<Option<String>>,
-    pub update_state: Signal<UpdateCheckState>,
-    pub update_progress: Signal<Option<UpdateProgress>>,
-    pub launch_at_login_enabled: Signal<bool>,
-    pub screen_recording_granted: Signal<bool>,
-    pub accessibility_granted: Signal<bool>,
-    pub microphone_granted: Signal<bool>,
-    pub microphone_requesting: Signal<bool>,
+    pub(super) active_tab: Signal<PreferencesTab>,
+    pub(super) recording_target: Signal<Option<HotkeyTarget>>,
+    pub(super) status_note: Signal<Option<String>>,
+    pub(super) update_state: Signal<UpdateCheckState>,
+    pub(super) update_progress: Signal<Option<UpdateProgress>>,
+    pub(super) launch_at_login_enabled: Signal<bool>,
+    pub(super) screen_recording_granted: Signal<bool>,
+    pub(super) accessibility_granted: Signal<bool>,
+    pub(super) microphone_granted: Signal<bool>,
+    pub(super) microphone_requesting: Signal<bool>,
     update_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     /// Monotonic sequence number guarding async update install / cancel races.
     update_seq: Signal<u64>,
@@ -75,8 +75,8 @@ impl PrefsState {
     /// permission and Launch-at-Login status.
     #[must_use]
     pub(crate) fn new(bridge: AppBridge) -> Self {
-        let initial_settings = bridge.settings.get_untracked();
-        let initial_note = if bridge.startup_hotkey_failed.get_untracked() {
+        let initial_settings = bridge.settings_signal().get_untracked();
+        let initial_note = if bridge.startup_hotkey_failed_signal().get_untracked() {
             let lang = resolve_language(initial_settings.language);
             let label = initial_settings.capture_hotkey.display_label();
             Some(fmt_hotkey_failed(lang, &label))
@@ -116,10 +116,10 @@ impl PrefsState {
         // after Preferences opens.
         let state_hk = state.clone();
         nsh_core::prelude::effect(move || {
-            if state_hk.bridge.startup_hotkey_failed.get()
+            if state_hk.bridge.startup_hotkey_failed_signal().get()
                 && state_hk.status_note.get_untracked().is_none()
             {
-                let cur = state_hk.bridge.settings.get_untracked();
+                let cur = state_hk.bridge.settings_signal().get_untracked();
                 let lang = resolve_language(cur.language);
                 let label = cur.capture_hotkey.display_label();
                 state_hk
@@ -213,7 +213,7 @@ impl PrefsState {
 
     /// Validates, persists, and live-registers a new global shortcut.
     pub(crate) fn apply_hotkey(&self, target: HotkeyTarget, hotkey: Hotkey) {
-        let current = self.bridge.settings.get_untracked();
+        let current = self.bridge.settings_signal().get_untracked();
         let lang = resolve_language(current.language);
         let label = hotkey.display_label();
         let other = match target {
@@ -279,7 +279,7 @@ impl PrefsState {
                 return;
             }
 
-            state.bridge.startup_hotkey_failed.set(!cap_ok || !rec_ok);
+            state.bridge.set_startup_hotkey_failed(!cap_ok || !rec_ok);
             state
                 .bridge
                 .update_settings_without_shortcut_resync(|s| match target {
@@ -322,7 +322,7 @@ impl PrefsState {
             if is_modifier_only_key(&key_lower) {
                 return;
             }
-            let lang = resolve_language(self.bridge.settings.get_untracked().language);
+            let lang = self.bridge.current_language();
             let t = strings(lang);
             let Some(parsed_key) = parse_key_event(event) else {
                 self.status_note
@@ -371,7 +371,7 @@ impl PrefsState {
 
     /// Selects a preset save directory (`~/Desktop`, `~/Pictures`, or `~/Downloads`).
     pub(crate) fn select_save_location(&self, loc: SaveLocation) {
-        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let lang = self.bridge.current_language();
         self.bridge.update_settings(|s| {
             s.save_location = loc;
             s.custom_save_dir = None;
@@ -388,7 +388,7 @@ impl PrefsState {
                 return;
             };
             let raw = chosen.to_string_lossy().to_string();
-            let lang = resolve_language(state.bridge.settings.get_untracked().language);
+            let lang = state.bridge.current_language();
             state.bridge.update_settings(|s| {
                 s.custom_save_dir = Some(raw.clone());
             });
@@ -453,7 +453,7 @@ impl PrefsState {
     /// Exports scrubbed diagnostic logs into the user's save directory and opens them.
     pub(crate) fn export_diagnostic_logs(&self) {
         let save_dir = self.bridge.shared_settings.save_directory();
-        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let lang = self.bridge.current_language();
         match diagnostics::export_diagnostic_logs(&save_dir) {
             Ok(path) => {
                 let _ = open_file_in_default_app(&path);
@@ -478,7 +478,7 @@ impl PrefsState {
             |p| p.display().to_string(),
         );
         self.bridge.copy_text(dir.clone());
-        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let lang = self.bridge.current_language();
         self.status_note.set(Some(format!(
             "{} {}",
             strings(lang).prefs_copied_dir,
@@ -617,7 +617,7 @@ impl PrefsState {
 
     /// Copies the Homebrew cask upgrade command to the system clipboard.
     pub(crate) fn copy_brew_upgrade(&self) {
-        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let lang = self.bridge.current_language();
         self.bridge.copy_text("brew upgrade --cask apus");
         self.status_note
             .set(Some(strings(lang).updates_brew_copied.to_string()));
@@ -635,7 +635,7 @@ impl PrefsState {
 
     /// Toggles opt-in `AXUIElement` UI-element Smart Snap.
     pub(crate) fn toggle_ui_element_snap(&self, enabled: bool) {
-        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let lang = self.bridge.current_language();
         let t = strings(lang);
         self.bridge.update_settings(|s| s.ui_element_snap = enabled);
         let ax_ok = self.accessibility_granted.get_untracked();
@@ -655,7 +655,7 @@ impl PrefsState {
 
     /// Prompts macOS Accessibility permission for UI-element Smart Snap.
     pub(crate) fn request_accessibility(&self) {
-        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let lang = self.bridge.current_language();
         if let Some(services) = &self.bridge.services {
             let _ = services.permissions.request_accessibility();
             self.refresh_permission_statuses();
@@ -692,7 +692,7 @@ impl PrefsState {
 
     /// Clears stale macOS TCC permission records for Apus.
     pub(crate) fn reset_permission_records(&self) {
-        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let lang = self.bridge.current_language();
         let t = strings(lang);
         let Some(services) = &self.bridge.services else {
             self.status_note.set(Some(t.perm_reset_failed.to_string()));
@@ -712,7 +712,7 @@ impl PrefsState {
         match relaunch_app() {
             Ok(()) => quit(),
             Err(_) => {
-                let lang = resolve_language(self.bridge.settings.get_untracked().language);
+                let lang = self.bridge.current_language();
                 self.status_note
                     .set(Some(strings(lang).restart_unavailable.to_string()));
             }

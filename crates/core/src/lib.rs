@@ -1,8 +1,8 @@
 //! Pure Rust domain logic for Apus.
 //!
-//! This crate intentionally has **zero** dependencies on GPUI or OS-specific
-//! frameworks so that all coordinate conversions, selection state machines,
-//! and Z-order hit-testing remain 100% unit-testable on any platform.
+//! This crate intentionally has **zero** dependencies on NSH, UI frameworks, or
+//! OS-specific crates so that all coordinate conversions, selection state
+//! machines, and Z-order hit-testing remain 100% unit-testable on any platform.
 
 pub mod annotation;
 pub mod capture;

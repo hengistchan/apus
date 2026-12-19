@@ -84,7 +84,7 @@ fn session_global_region(session: &RecordingSession) -> LogicalRect {
 /// Reactive host for active Screen Recording HUD, Effects Overlay, Region Guide,
 /// and post-recording Preview modal windows.
 pub fn recording_host(bridge: AppBridge) -> AnyElement {
-    let session_sig = bridge.recording_session;
+    let session_sig = bridge.recording_session_signal();
 
     let active_session_id: Signal<Option<u64>> = signal(None);
     let elapsed_secs: Signal<u64> = signal(0);
@@ -116,7 +116,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
     let active_flag = Arc::new(AtomicBool::new(false));
     let started_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
-    // Synchronize platform `ScreenRecorder` lifecycle with `bridge.recording_session`.
+    // Synchronize platform `ScreenRecorder` lifecycle with `bridge.recording_session_signal()`.
     {
         let bridge_eff = bridge.clone();
         let handle_eff = Arc::clone(&active_handle);
@@ -549,8 +549,8 @@ fn hud_capsule_content(
         on_key("mod+s", move |_| b.stop_recording());
     }
 
-    let settings_sig = bridge.settings;
-    let theme_pref = bridge.theme_pref;
+    let settings_sig = bridge.settings_signal();
+    let theme_pref = bridge.theme_pref_signal();
     let hud_notice: Signal<Option<String>> = signal(None);
     let b_keys = bridge.clone();
     let b_cancel_btn = bridge.clone();

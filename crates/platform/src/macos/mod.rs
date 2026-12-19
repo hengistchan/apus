@@ -7,6 +7,7 @@
 //! - Main-thread-marshalled global `NSEvent` activity monitoring and accessibility queries.
 
 pub mod accessibility;
+pub(crate) mod av_compat;
 pub mod capture;
 pub mod clipboard;
 pub mod filter;
@@ -15,6 +16,7 @@ pub mod login_item;
 pub mod memory;
 pub mod ocr;
 pub mod permissions;
+pub(crate) mod pixel_convert;
 pub mod player;
 pub mod recorder;
 pub mod stream;

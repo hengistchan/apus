@@ -10,8 +10,8 @@ use apus_core::recording::{RecordingFormat, TrimRange};
 use apus_platform::{PreviewAudioPlayer, load_recording_preview_stream};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{
-    AnyElement, Interactive, IntoElement, ParentElement, PressEvent, ResizeMode, Signal, Styled,
-    blocking, cleanup, computed, image, px, set_interval, signal, text, view, when,
+    AnyElement, Interactive, IntoElement, ParentElement, PressEvent, ReadSignal, ResizeMode,
+    Signal, Styled, blocking, cleanup, computed, image, px, set_interval, signal, text, view, when,
 };
 
 use super::PreviewController;
@@ -19,12 +19,12 @@ use super::timeline::TrimDragTarget;
 use crate::i18n::{resolve_language, strings};
 use crate::theme::SurfaceTheme;
 
-pub(super) const PREVIEW_DECODE_MAX_WIDTH: u32 = 640;
-pub(super) const PREVIEW_DECODE_MAX_FRAMES: usize = 60;
-/// Hard heap budget (96 MiB) for decoded RGBA8 preview frames as a safety
-/// backstop; `640×640×4 × 60 = 93.75 MiB` fits worst-case square recordings
-/// across the full timeline without mid-video truncation.
-const PREVIEW_MAX_MEMORY_BYTES: usize = 96 * 1024 * 1024;
+pub(super) const PREVIEW_DECODE_MAX_WIDTH: u32 = 1_280;
+pub(super) const PREVIEW_DECODE_MAX_FRAMES: usize = 180;
+/// Hard heap budget (192 MiB) for decoded RGBA8 preview frames so crisp 2×
+/// Retina preview frames (~1280px wide) stay smooth across typical clips while
+/// keeping memory tightly bounded and released on modal close.
+const PREVIEW_MAX_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 const SEEK_SYNC_COOLDOWN: Duration = Duration::from_millis(180);
 const AUDIO_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -455,12 +455,12 @@ pub(super) fn build_video_stage(
     ctrl: &PreviewController,
     frames: Signal<Vec<DecodedPreviewFrame>>,
     frame_timestamps: Signal<Vec<u64>>,
-    settings_sig: Signal<apus_core::settings::AppSettings>,
+    settings_sig: ReadSignal<apus_core::settings::AppSettings>,
 ) -> AnyElement {
     let playhead_ms = ctrl.playhead_ms;
     let decoding = ctrl.decoding;
     let c_click = ctrl.clone();
-    let theme_pref = ctrl.bridge.theme_pref;
+    let theme_pref = ctrl.bridge.theme_pref_signal();
     let alive = Arc::clone(&ctrl.alive);
 
     let has_frames = move || !frames.with(Vec::is_empty);
@@ -484,7 +484,7 @@ pub(super) fn build_video_stage(
                 image(move || {
                     settled_frame
                         .get()
-                        .map_or_else(|| ImageSrc::from(""), |f| f.src)
+                        .map_or_else(|| ImageSrc::rgba(1, 1, vec![0, 0, 0, 0]), |f| f.src)
                 })
                 .test_id("preview-stage-settled-frame")
                 .absolute()
@@ -775,7 +775,7 @@ mod tests {
                     tick_task.cancel();
                 });
 
-                let settings_sig = bridge.settings;
+                let settings_sig = bridge.settings_signal();
                 view()
                     .size_full()
                     .flex()

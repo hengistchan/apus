@@ -316,9 +316,17 @@ pub fn fast_out_ease(t: f32) -> f32 {
 }
 
 /// Returns `true` when the system "Reduce motion" accessibility preference is enabled.
+///
+/// Inside a live NSH engine (app or headless test), subscribes reactively to
+/// [`nsh_core::prelude::reduce_motion()`] so animated components respond
+/// immediately to OS accessibility toggles.
 #[must_use]
 pub fn reduced_motion_enabled() -> bool {
-    apus_platform::prefers_reduced_motion()
+    if nsh_core::prelude::try_os().is_some() {
+        nsh_core::prelude::reduce_motion()
+    } else {
+        apus_platform::prefers_reduced_motion()
+    }
 }
 
 /// Returns `true` when the system "Reduce transparency" or "Increase contrast"

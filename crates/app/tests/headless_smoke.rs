@@ -54,7 +54,7 @@ impl Component for SharedFixture {
     fn view(props: FixtureProps, _cx: Scope<Self::Event>) -> impl IntoElement {
         let shared = fixture_settings(props.slot.get_untracked());
         let bridge = AppBridge::headless(shared.get());
-        let bridge_settings = bridge.settings;
+        let bridge_settings = bridge.settings_signal();
         effect(move || {
             let latest = bridge_settings.get();
             shared.update(|slot| *slot = latest);
@@ -560,7 +560,7 @@ fn headless_recording_host_preview_transitions_emit_no_disposed_binding_errors()
                 scale_factor: 2.0,
             }));
             let fin_err: Signal<Option<String>> = signal(None);
-            let session_sig = bridge.recording_session;
+            let session_sig = bridge.recording_session_signal();
 
             // Mirror `recording_host` effect that clears `completed` on close.
             effect(move || {

@@ -14,7 +14,7 @@ use apus_platform::{
 use nsh_core::prelude::{blocking, open_path, reveal_path, timer};
 
 use super::{GifQualityPreset, PREBAKE_DEBOUNCE, PREBAKE_MAX_DURATION_MS, PreviewController};
-use crate::i18n::{resolve_language, strings};
+use crate::i18n::strings;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum PrebakedGifState {
@@ -525,7 +525,7 @@ impl PreviewController {
 
         // Trimmed MP4 save path
         self.exporting.set(true);
-        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let lang = self.bridge.current_language();
         self.status_note
             .set(Some(strings(lang).rec_trimming.to_string()));
         let src = self.temp_path.clone();
@@ -649,7 +649,7 @@ impl PreviewController {
         }
 
         self.exporting.set(true);
-        let lang = resolve_language(self.bridge.settings.get_untracked().language);
+        let lang = self.bridge.current_language();
         self.status_note
             .set(Some(strings(lang).rec_trimming.to_string()));
         let src = self.temp_path.clone();
@@ -710,12 +710,11 @@ impl PreviewController {
 
     pub(super) fn open_in_player(&self) {
         let target = self.current_preview_file();
-        if open_file_in_default_app(&target).is_err() {
-            let path_fallback = target.clone();
-            self.spawn_in_window(async move {
-                let _ = open_path(path_fallback).await;
-            });
-        }
+        self.spawn_in_window(async move {
+            if open_path(target.clone()).await.is_err() {
+                let _ = open_file_in_default_app(&target);
+            }
+        });
     }
 
     pub(super) fn reveal_in_finder(&self) {

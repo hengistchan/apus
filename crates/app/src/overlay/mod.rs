@@ -11,9 +11,12 @@
 //! - All capture actions (Copy, Save, Pin, Scroll, Record, Cancel) dispatch back
 //!   through [`AppBridge`].
 
+pub mod actions;
 pub mod blur_preview;
 pub mod canvas;
+pub mod color;
 pub mod icons;
+pub mod pointer;
 pub mod state;
 pub mod text_edit;
 pub mod toast;
@@ -41,7 +44,7 @@ use crate::bridge::AppBridge;
 /// Reactive host rendering one borderless NSH `WindowKind::Overlay` per display
 /// whenever [`AppBridge::overlay_session`] is active.
 pub fn overlay_host(bridge: AppBridge) -> AnyElement {
-    let session_sig = bridge.overlay_session;
+    let session_sig = bridge.overlay_session_signal();
     let bridge_for_esc = bridge.clone();
     let bridge_for_list = bridge;
 
@@ -475,14 +478,12 @@ mod tests {
         windows: Arc<WindowSnapshot>,
     ) {
         let id = bridge.alloc_id();
-        bridge
-            .overlay_session
-            .set(Some(crate::bridge::CaptureSession {
-                id,
-                mode: OverlayMode::Screenshot,
-                frames: Arc::new(vec![frame]),
-                windows,
-            }));
+        bridge.set_overlay_session_for_test(Some(crate::bridge::CaptureSession {
+            id,
+            mode: OverlayMode::Screenshot,
+            frames: Arc::new(vec![frame]),
+            windows,
+        }));
     }
 
     fn select_snap_region(ctrl: &OverlayController) {
@@ -521,7 +522,7 @@ mod tests {
                     editing_index: None,
                 }));
 
-                let session_sig = bridge.overlay_session;
+                let session_sig = bridge.overlay_session_signal();
                 let text_sig = ctrl.text_edit;
                 view()
                     .relative()
@@ -591,7 +592,7 @@ mod tests {
                     &frame,
                     windows,
                 );
-                let session_sig = bridge.overlay_session;
+                let session_sig = bridge.overlay_session_signal();
                 view()
                     .relative()
                     .w(px(960.0))
@@ -651,7 +652,7 @@ mod tests {
                 ctrl.select_tool(AnnotationTool::Rectangle);
 
                 let tool_sig = ctrl.active_tool;
-                let scroll_sig = bridge.scroll_session;
+                let scroll_sig = bridge.scroll_session_signal();
                 view()
                     .relative()
                     .w(px(960.0))
@@ -757,8 +758,8 @@ mod tests {
                 ctrl.ocr.set(state::OcrUiState::Ready(layer));
 
                 let ocr_sig = ctrl.ocr;
-                let session_sig = bridge.overlay_session;
-                let locked_sig = bridge.locked_display;
+                let session_sig = bridge.overlay_session_signal();
+                let locked_sig = bridge.locked_display_signal();
                 view()
                     .relative()
                     .w(px(960.0))
@@ -991,7 +992,7 @@ mod tests {
                     MosaicStyle::Pixelate
                 );
 
-                let session_sig = bridge.overlay_session;
+                let session_sig = bridge.overlay_session_signal();
                 view()
                     .relative()
                     .w(px(960.0))

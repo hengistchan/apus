@@ -91,8 +91,8 @@ impl PreferencesTab {
 
 /// Reactive host for the Apus Preferences window.
 pub fn preferences_host(bridge: AppBridge) -> AnyElement {
-    let open_sig = bridge.preferences_open;
-    let settings_sig = bridge.settings;
+    let open_sig = bridge.preferences_open_signal();
+    let settings_sig = bridge.settings_signal();
     let bridge_close = bridge.clone();
     let bridge_content = bridge.clone();
 
@@ -168,17 +168,18 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
     }
 
     // React to "Check for Updates..." triggered from the system tray.
-    let check_updates_sig = bridge.preferences_check_updates;
+    let check_updates_sig = bridge.preferences_check_updates_signal();
+    let bridge_updates = bridge.clone();
     let state_updates = state.clone();
     effect(move || {
         if check_updates_sig.get() {
             state_updates.select_tab(PreferencesTab::General);
             state_updates.trigger_update_check();
-            check_updates_sig.set(false);
+            bridge_updates.clear_preferences_check_updates();
         }
     });
 
-    let theme_sig = bridge.theme_pref;
+    let theme_sig = bridge.theme_pref_signal();
     let active_tab_sig = state.active_tab;
     let state_keys = state.clone();
     let state_tabs = state.clone();
@@ -221,8 +222,8 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
 }
 
 fn render_toolbar(state: PrefsState) -> AnyElement {
-    let settings_sig = state.bridge.settings;
-    let theme_sig = state.bridge.theme_pref;
+    let settings_sig = state.bridge.settings_signal();
+    let theme_sig = state.bridge.theme_pref_signal();
     let active_tab_sig = state.active_tab;
 
     view()
@@ -301,7 +302,7 @@ fn nav_tab_item(
     state: PrefsState,
     label: impl Fn() -> &'static str + Copy + 'static,
 ) -> AnyElement {
-    let theme_sig = state.bridge.theme_pref;
+    let theme_sig = state.bridge.theme_pref_signal();
     tab()
         .test_id(id)
         .selected(move || active_tab_sig.get() == target)
@@ -352,8 +353,8 @@ fn nav_tab_item(
 }
 
 fn render_footer(state: PrefsState) -> AnyElement {
-    let settings_sig = state.bridge.settings;
-    let theme_sig = state.bridge.theme_pref;
+    let settings_sig = state.bridge.settings_signal();
+    let theme_sig = state.bridge.theme_pref_signal();
     let note_sig = state.status_note;
     let update_sig = state.update_state;
 

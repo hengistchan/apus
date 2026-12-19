@@ -61,41 +61,35 @@ const fn tool_test_id(tool: AnnotationTool) -> &'static str {
 /// Localized label for the OCR "Select All" / "Deselect All" toggle button.
 #[must_use]
 const fn ocr_select_toggle_label(lang: ResolvedLanguage, all_selected: bool) -> &'static str {
-    match (lang, all_selected) {
-        (ResolvedLanguage::En, false) => "All",
-        (ResolvedLanguage::En, true) => "Deselect",
-        (ResolvedLanguage::ZhCn, false) => "全选",
-        (ResolvedLanguage::ZhCn, true) => "取消全选",
+    let t = strings(lang);
+    if all_selected {
+        t.ocr_deselect_short
+    } else {
+        t.ocr_select_all_short
     }
 }
 
 /// Localized tooltip for the OCR "Select All" / "Deselect All" toggle button.
 #[must_use]
 const fn ocr_select_toggle_tip(lang: ResolvedLanguage, all_selected: bool) -> &'static str {
-    match (lang, all_selected) {
-        (ResolvedLanguage::En, false) => "Select All (Cmd+A)",
-        (ResolvedLanguage::En, true) => "Deselect All",
-        (ResolvedLanguage::ZhCn, false) => "全选 (Cmd+A)",
-        (ResolvedLanguage::ZhCn, true) => "取消全选",
+    let t = strings(lang);
+    if all_selected {
+        t.ocr_deselect_all_tip
+    } else {
+        t.ocr_select_all_tip
     }
 }
 
 /// Localized tooltip for closing the overlay.
 #[must_use]
 const fn close_overlay_tip(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Close (Esc)",
-        ResolvedLanguage::ZhCn => "关闭 (Esc)",
-    }
+    strings(lang).close_overlay_tip
 }
 
 /// Localized tooltip for exiting OCR mode.
 #[must_use]
 const fn exit_ocr_tip(lang: ResolvedLanguage) -> &'static str {
-    match lang {
-        ResolvedLanguage::En => "Exit OCR (Esc)",
-        ResolvedLanguage::ZhCn => "退出 OCR (Esc)",
-    }
+    strings(lang).exit_ocr_tip
 }
 
 /// Builds a frosted macOS capsule container with concentric outer radius and
@@ -122,35 +116,47 @@ fn capsule_container(theme: SurfaceTheme) -> nsh_core::prelude::View {
     box_view
 }
 
-/// Compact tooltip pill element for toolbar buttons.
-fn tooltip_pill(label: &str, theme: SurfaceTheme) -> AnyElement {
-    view()
-        .px(px(7.0))
-        .py(px(3.0))
-        .rounded(px(5.0))
-        .bg(rgba(theme.bg))
-        .border_1()
-        .border_color(rgba(theme.hairline))
-        .child(
-            text(label.to_string())
-                .text_size(px(11.0))
-                .text_color(rgba(theme.ink_primary)),
-        )
-        .into_element()
+use crate::ui::tooltip_pill;
+
+/// Interactive state flags for a toolbar button.
+#[derive(Clone, Copy, Default)]
+struct ButtonState {
+    active: bool,
+    disabled: bool,
+}
+
+impl ButtonState {
+    const NORMAL: Self = Self {
+        active: false,
+        disabled: false,
+    };
+
+    const fn active(active: bool) -> Self {
+        Self {
+            active,
+            disabled: false,
+        }
+    }
+
+    const fn disabled(disabled: bool) -> Self {
+        Self {
+            active: false,
+            disabled,
+        }
+    }
 }
 
 /// Square icon-only toolbar button (`30×30px`) with hover & `:active` feedback.
-#[allow(clippy::too_many_arguments)]
 fn icon_button(
     test_id: &'static str,
     icon_src: ImageSrc,
     icon_size: f32,
     tooltip: &str,
-    active: bool,
-    disabled: bool,
+    state: ButtonState,
     theme: SurfaceTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
+    let ButtonState { active, disabled } = state;
     let bg_color = if active { theme.active_bg } else { 0x00000000 };
     let border = if active {
         theme.hairline_active
@@ -190,7 +196,6 @@ fn icon_button(
 }
 
 /// Icon + compact label toolbar button (e.g. OCR) with hover & `:active` feedback.
-#[allow(clippy::too_many_arguments)]
 fn icon_label_button(
     test_id: &'static str,
     icon_src: ImageSrc,
@@ -246,7 +251,6 @@ fn icon_label_button(
 
 /// Compact text pill toolbar button (e.g. `35%`, `MP4`, `Pixel`, `All`) with
 /// hover & `:active` feedback.
-#[allow(clippy::too_many_arguments)]
 fn tool_button(
     test_id: &'static str,
     label: &str,
@@ -362,7 +366,6 @@ fn size_dot_button(
 
 /// Primary CTA button (Copy / Copy Text / Start Recording) with optional icon,
 /// hover, and `:active` feedback.
-#[allow(clippy::too_many_arguments)]
 fn cta_button(
     test_id: &'static str,
     icon_src: Option<ImageSrc>,
@@ -618,7 +621,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
     let ann_sig = ctrl.annotations;
     let ocr_sig = ctrl.ocr;
     let rec_sig = ctrl.recording_options;
-    let settings_sig = ctrl.bridge.settings;
+    let settings_sig = ctrl.bridge.settings_signal();
 
     // Decouple high-frequency pointer moves (which update `session_sig` with
     // `SignalEquals::Never`) from rebuilding the toolbar subtree: the toolbar
@@ -755,8 +758,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
                 annotation_tool_icon(tool, ink, theme.icon_faint, 15),
                 15.0,
                 tip,
-                is_active,
-                false,
+                ButtonState::active(is_active),
                 theme,
                 move || c.select_tool(tool),
             ));
@@ -783,8 +785,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             ),
             15.0,
             s.tip_undo,
-            false,
-            !can_undo,
+            ButtonState::disabled(!can_undo),
             theme,
             move || c_undo.undo(),
         ));
@@ -802,8 +803,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             ),
             15.0,
             s.tip_redo,
-            false,
-            !can_redo,
+            ButtonState::disabled(!can_redo),
             theme,
             move || c_redo.redo(),
         ));
@@ -833,8 +833,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             stroke_icon(ICON_SCROLL, theme.ink_primary, 15),
             15.0,
             s.tip_scroll,
-            false,
-            false,
+            ButtonState::NORMAL,
             theme,
             move || c_scroll.start_scroll(),
         ));
@@ -844,8 +843,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             stroke_icon(ICON_PIN, theme.ink_primary, 15),
             15.0,
             s.tip_pin,
-            false,
-            false,
+            ButtonState::NORMAL,
             theme,
             move || c_pin.spawn_pin(),
         ));
@@ -855,8 +853,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             stroke_icon(ICON_DOWNLOAD, theme.ink_primary, 15),
             15.0,
             s.tip_save,
-            false,
-            false,
+            ButtonState::NORMAL,
             theme,
             move || c_save.save_png(),
         ));
@@ -878,8 +875,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             stroke_icon(ICON_CLOSE, theme.ink_primary, 14),
             14.0,
             close_overlay_tip(lang),
-            false,
-            false,
+            ButtonState::NORMAL,
             theme,
             move || c_close.bridge.close_overlay(),
         ));
@@ -945,8 +941,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
                 stroke_icon(ICON_CLOSE, theme.ink_primary, 14),
                 14.0,
                 exit_ocr_tip(lang),
-                false,
-                false,
+                ButtonState::NORMAL,
                 theme,
                 move || {
                     c_exit.cancel_ocr();
@@ -1152,8 +1147,7 @@ fn build_secondary_options_bar(
                         fill_mode_icon(mode, ink, theme.icon_faint, 14),
                         14.0,
                         tip,
-                        is_active,
-                        false,
+                        ButtonState::active(is_active),
                         theme,
                         move || c.set_fill_mode(mode),
                     ));
@@ -1319,8 +1313,7 @@ fn render_recording_setup_bar(
         stroke_icon(ICON_CLOSE, theme.ink_primary, 14),
         14.0,
         s.rec_cancel,
-        false,
-        false,
+        ButtonState::NORMAL,
         theme,
         move || c_cancel.bridge.close_overlay(),
     ));

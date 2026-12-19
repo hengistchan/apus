@@ -138,22 +138,7 @@ pub(crate) fn select_pin_toolbar_layout(
     PinToolbarLayout::HorizontalPaged { max_slots }
 }
 
-/// Compact tooltip pill element for Smart Pin toolbar controls.
-fn tooltip_pill(label: &'static str, theme: SurfaceTheme) -> AnyElement {
-    view()
-        .px(px(7.0))
-        .py(px(3.0))
-        .rounded(px(5.0))
-        .bg(rgba(theme.bg))
-        .border_1()
-        .border_color(rgba(theme.hairline))
-        .child(
-            text(label)
-                .text_size(px(11.0))
-                .text_color(rgba(theme.ink_primary)),
-        )
-        .into_element()
-}
+use crate::ui::{ToastTone, status_toast_pill, tooltip_pill};
 
 /// Renders the unobtrusive `26×26px` circular `⋯` hover trigger pill in the
 /// top-right corner of a Smart Pin panel.
@@ -163,7 +148,7 @@ fn tooltip_pill(label: &'static str, theme: SurfaceTheme) -> AnyElement {
 #[must_use]
 pub fn pin_hover_trigger(ctrl: PinController) -> AnyElement {
     let theme = ctrl.bridge.surface_theme();
-    let lang = resolve_language(ctrl.bridge.settings.get().language);
+    let lang = resolve_language(ctrl.bridge.settings_signal().get().language);
     let t = strings(lang);
     let live = ctrl.live_size.get();
     let current = ctrl.pin_state.get().current_size();
@@ -214,7 +199,7 @@ pub fn pin_hover_trigger(ctrl: PinController) -> AnyElement {
 #[must_use]
 pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
     let theme = ctrl.bridge.surface_theme();
-    let lang = resolve_language(ctrl.bridge.settings.get().language);
+    let lang = resolve_language(ctrl.bridge.settings_signal().get().language);
     let t = strings(lang);
     let state = ctrl.pin_state.get();
     let live = ctrl.live_size.get();
@@ -246,81 +231,71 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
         | PinToolbarLayout::HorizontalPaged { .. } => ToolbarMetrics::COMPACT,
     };
 
+    let ctx = PinToolbarCtx { metrics: m, theme };
+
     let make_ocr = || {
         let c = ctrl.clone();
-        pin_toolbar_button(
+        ctx.button(
             "pin-btn-ocr",
             ICON_OCR,
             t.tip_ocr,
             ocr_active,
             ocr_loading,
-            m,
-            theme,
             move || c.toggle_ocr(),
         )
     };
     let make_copy = || {
         let c = ctrl.clone();
-        pin_toolbar_button(
+        ctx.button(
             "pin-btn-copy",
             ICON_COPY,
             t.tip_copy,
             false,
             false,
-            m,
-            theme,
             move || c.copy_action(),
         )
     };
     let make_save = || {
         let c = ctrl.clone();
-        pin_toolbar_button(
+        ctx.button(
             "pin-btn-save",
             ICON_SAVE,
             t.tip_save,
             false,
             false,
-            m,
-            theme,
             move || c.save_png_action(),
         )
     };
     let make_reset_icon = || {
         let c = ctrl.clone();
-        pin_toolbar_button(
+        ctx.button(
             "pin-opacity-indicator",
             ICON_ROTATE_CCW,
             t.sc_pin_reset,
             true,
             false,
-            m,
-            theme,
             move || c.reset_transform(),
         )
     };
     let make_close = || {
         let c = ctrl.clone();
-        pin_toolbar_button(
+        ctx.button(
             "pin-btn-close",
             ICON_CLOSE,
             t.sc_exit,
             false,
             false,
-            m,
-            theme,
             move || c.close_with_reason("close_button"),
         )
     };
     let make_more = |page_count: u8| {
         let c = ctrl.clone();
-        pin_toolbar_button(
+        ctx.button(
             "pin-btn-more",
             ICON_ELLIPSIS,
             t.sc_pin_menu,
             false,
             false,
-            m,
-            theme,
             move || c.cycle_toolbar_page(page_count),
         )
     };
@@ -419,60 +394,69 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
         .into_element()
 }
 
-/// Renders a single square icon button inside the Smart Pin micro-toolbar.
-#[allow(clippy::too_many_arguments)]
-fn pin_toolbar_button(
-    test_id: &'static str,
-    icon_body: IconMask,
-    tooltip_text: &'static str,
-    active: bool,
-    disabled: bool,
-    m: ToolbarMetrics,
+/// Shared styling and sizing context for buttons inside a Smart Pin micro-toolbar.
+#[derive(Clone, Copy)]
+struct PinToolbarCtx {
+    metrics: ToolbarMetrics,
     theme: SurfaceTheme,
-    on_press: impl Fn() + 'static,
-) -> AnyElement {
-    let bg = if active { theme.active_bg } else { 0x0000_0000 };
-    let border = if active {
-        theme.hairline_active
-    } else {
-        0x0000_0000
-    };
-    let ink = if disabled {
-        theme.ink_disabled
-    } else if active {
-        theme.ink_strong
-    } else {
-        theme.ink_primary
-    };
+}
 
-    let mut btn = view()
-        .test_id(test_id)
-        .window_drag(false)
-        .w(px(m.btn_size))
-        .h(px(m.btn_size))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(m.inner_radius))
-        .bg(rgba(bg))
-        .border_1()
-        .border_color(rgba(border))
-        .tooltip(tooltip_pill(tooltip_text, theme))
-        .on_press(move || {
-            if !disabled {
-                on_press();
-            }
-        })
-        .child(stroke_icon_sized(icon_body, m.icon_size, ink));
+impl PinToolbarCtx {
+    /// Renders a single square icon button inside the Smart Pin micro-toolbar.
+    fn button(
+        self,
+        test_id: &'static str,
+        icon_body: IconMask,
+        tooltip_text: &'static str,
+        active: bool,
+        disabled: bool,
+        on_press: impl Fn() + 'static,
+    ) -> AnyElement {
+        let m = self.metrics;
+        let theme = self.theme;
+        let bg = if active { theme.active_bg } else { 0x0000_0000 };
+        let border = if active {
+            theme.hairline_active
+        } else {
+            0x0000_0000
+        };
+        let ink = if disabled {
+            theme.ink_disabled
+        } else if active {
+            theme.ink_strong
+        } else {
+            theme.ink_primary
+        };
 
-    if !disabled {
-        btn = btn
-            .cursor(Cursor::Pointer)
-            .hover(move |s| s.bg(rgba(theme.hover_bg)))
-            .active(move |s| s.bg(rgba(theme.press_bg)));
+        let mut btn = view()
+            .test_id(test_id)
+            .window_drag(false)
+            .w(px(m.btn_size))
+            .h(px(m.btn_size))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(m.inner_radius))
+            .bg(rgba(bg))
+            .border_1()
+            .border_color(rgba(border))
+            .tooltip(tooltip_pill(tooltip_text, theme))
+            .on_press(move || {
+                if !disabled {
+                    on_press();
+                }
+            })
+            .child(stroke_icon_sized(icon_body, m.icon_size, ink));
+
+        if !disabled {
+            btn = btn
+                .cursor(Cursor::Pointer)
+                .hover(move |s| s.bg(rgba(theme.hover_bg)))
+                .active(move |s| s.bg(rgba(theme.press_bg)));
+        }
+
+        btn.into_element()
     }
-
-    btn.into_element()
 }
 
 /// Renders the conditional `Reset 100%` badge inside the micro-toolbar when
@@ -511,14 +495,12 @@ pub fn pin_toast_badge(message: String, theme: SurfaceTheme) -> AnyElement {
         .bottom(px(8.0))
         .left(px(8.0))
         .pointer_events(PointerEvents::None)
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(metrics::PIN_BAR_INNER_RADIUS))
-        .bg(rgba(theme.bg))
-        .border_1()
-        .border_color(rgba(theme.hairline))
-        .shadow(floating_capsule_shadow_for(theme.is_dark))
-        .child(text(message).text_xs().text_color(rgba(theme.ink_primary)))
+        .child(status_toast_pill(
+            message,
+            ToastTone::Status { dot_rgba: None },
+            true,
+            theme,
+        ))
         .into_element()
 }
 

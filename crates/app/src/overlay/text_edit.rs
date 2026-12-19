@@ -19,7 +19,7 @@ use crate::i18n::{resolve_language, strings};
 /// is active.
 pub fn inline_text_editor(ctrl: OverlayController) -> AnyElement {
     let text_sig = ctrl.text_edit;
-    let settings_sig = ctrl.bridge.settings;
+    let settings_sig = ctrl.bridge.settings_signal();
 
     when(
         move || text_sig.get().is_some(),

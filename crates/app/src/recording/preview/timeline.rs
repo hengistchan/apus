@@ -4,8 +4,8 @@ use apus_core::recording::{RecordingFormat, TrimRange, format_trim_time_ms};
 use nsh_base::button;
 use nsh_core::prelude::{
     AnyElement, Bounds, ComponentBuilder, Cursor, FontWeight, Interactive, IntoElement,
-    ParentElement, PointerEvents, Points, ResponderEvent, Signal, Styled, TouchClaim, image, px,
-    relative, rgba, text, view, when,
+    ParentElement, PointerEvents, Points, ReadSignal, ResponderEvent, Signal, Styled, TouchClaim,
+    image, px, relative, rgba, text, view, when,
 };
 
 use super::player::format_playback_rate;
@@ -32,7 +32,7 @@ pub(crate) fn ratio_to_ms(ratio: f32, total_ms: u64) -> u64 {
 /// trim scrubber track.
 pub(super) fn build_timeline_section(
     ctrl: &PreviewController,
-    settings_sig: Signal<apus_core::settings::AppSettings>,
+    settings_sig: ReadSignal<apus_core::settings::AppSettings>,
     track_width: Signal<f32>,
     drag_target: Signal<Option<TrimDragTarget>>,
     drag_initial_trim: Signal<Option<TrimRange>>,
@@ -53,7 +53,7 @@ pub(super) fn build_timeline_section(
     let c_down = ctrl.clone();
     let c_move = ctrl.clone();
     let c_up = ctrl.clone();
-    let theme_pref = ctrl.bridge.theme_pref;
+    let theme_pref = ctrl.bridge.theme_pref_signal();
 
     let apply_ratio = move |ctrl_ref: &PreviewController, target: TrimDragTarget, rel: f32| {
         let tot = ctrl_ref.total_ms.get_untracked();

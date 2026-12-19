@@ -13,9 +13,18 @@
 //! directly to [`AppBridge`]'s methods and signals without rewriting any
 //! capture, annotation, OCR, pin, scroll, recording, or settings logic.
 
+mod sessions;
+mod settings_store;
+mod shortcuts;
+
+pub use sessions::{CaptureSession, OverlayMode, PinEntry, RecordingSession, ScrollSession};
+pub use settings_store::SharedSettings;
+pub use shortcuts::{ShortcutSuspensionGuard, hotkey_to_nsh_keystroke};
+
+use shortcuts::tray_labels;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
@@ -24,11 +33,8 @@ use apus_core::pin::{
     PinState, StuckOverlayTracker, clamp_pin_origin_to_displays, classify_pin_display_placement,
 };
 use apus_core::recording::RecordingOptions;
-use apus_core::settings::{AppSettings, Hotkey, HotkeyKey, ResolvedLanguage, ThemePreference};
-use apus_core::window::WindowSnapshot;
-use apus_platform::{
-    CapturedFrame, PermissionStatus, PlatformError, PlatformServices, default_services,
-};
+use apus_core::settings::{AppSettings, Hotkey, ThemePreference};
+use apus_platform::{PermissionStatus, PlatformError, PlatformServices, default_services};
 use nsh_core::element::Answer;
 use nsh_core::element::desktop::{
     MenuItem, WindowRef, displays as desktop_displays, quit, register_global_shortcut, set_tray,
@@ -36,301 +42,16 @@ use nsh_core::element::desktop::{
 };
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::{
-    Owner, Signal, SignalEquals, blocking, pick_paths, pick_save_path, set_clipboard_text,
-    set_interval, signal, signal_with, spawn, try_os, untracked,
+    Owner, ReadSignal, Signal, SignalEquals, blocking, pick_paths, pick_save_path,
+    set_clipboard_text, set_interval, signal, signal_with, spawn, try_os, untracked,
 };
 
 use crate::diagnostics::{self, PinStuckOverlayReport};
 use crate::i18n::{resolve_language, strings};
 use crate::theme::{SurfaceTheme, apply_theme_preference};
+use apus_core::settings::ResolvedLanguage;
 
 /// Localized menu bar tray item labels matching the active UI language.
-#[must_use]
-fn tray_labels(
-    lang: ResolvedLanguage,
-    capture_hotkey: Hotkey,
-    record_hotkey: Hotkey,
-) -> (String, String, &'static str, &'static str, &'static str) {
-    match lang {
-        ResolvedLanguage::En => (
-            format!("Capture Area ({})", capture_hotkey.display_label()),
-            format!("Record Screen ({})", record_hotkey.display_label()),
-            "Preferences…",
-            "Check for Updates…",
-            "Quit Apus",
-        ),
-        ResolvedLanguage::ZhCn => (
-            format!("截取区域 ({})", capture_hotkey.display_label()),
-            format!("录制屏幕 ({})", record_hotkey.display_label()),
-            "偏好设置…",
-            "检查更新…",
-            "退出 Apus",
-        ),
-    }
-}
-
-/// Writes `contents` to `path` atomically (temp file in the same directory + rename).
-fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)
-}
-
-/// Thread-safe, disk-backed settings container shared across overlay, Smart Pin,
-/// scroll, recording, and Preferences views.
-#[derive(Clone)]
-pub struct SharedSettings {
-    inner: Arc<RwLock<AppSettings>>,
-    path: Option<PathBuf>,
-    /// Monotonic revision of the latest requested write (latest-wins).
-    revision: Arc<AtomicU64>,
-    /// Coalesces rapid bursts of setting mutations onto a single background writer.
-    writer_active: Arc<AtomicBool>,
-    /// Serializes background writers so the file is never written concurrently.
-    write_lock: Arc<Mutex<()>>,
-}
-
-impl Default for SharedSettings {
-    fn default() -> Self {
-        Self::in_memory(AppSettings::default())
-    }
-}
-
-impl SharedSettings {
-    /// Creates an in-memory settings store (ideal for headless tests).
-    #[must_use]
-    pub fn in_memory(settings: AppSettings) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(settings)),
-            path: None,
-            revision: Arc::default(),
-            writer_active: Arc::default(),
-            write_lock: Arc::default(),
-        }
-    }
-
-    /// Returns a cloned snapshot of the current settings from any thread.
-    #[must_use]
-    pub fn snapshot(&self) -> AppSettings {
-        self.inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Loads persisted settings from the default user config path, falling back
-    /// cleanly to [`AppSettings::default`] if the file does not exist yet.
-    #[must_use]
-    pub fn load_default() -> Self {
-        let path = default_config_path();
-        let loaded = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|raw| AppSettings::from_config_string(&raw))
-            .unwrap_or_default();
-        Self {
-            inner: Arc::new(RwLock::new(loaded)),
-            path,
-            revision: Arc::default(),
-            writer_active: Arc::default(),
-            write_lock: Arc::default(),
-        }
-    }
-
-    /// Returns a cloned snapshot of the current [`AppSettings`].
-    #[must_use]
-    pub fn get(&self) -> AppSettings {
-        self.inner.read().map(|g| g.clone()).unwrap_or_default()
-    }
-
-    /// Returns the monotonic revision incremented on every [`Self::update`].
-    #[must_use]
-    pub fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
-    }
-
-    /// Mutates settings and persists them to disk if backed by a file path.
-    pub fn update(&self, f: impl FnOnce(&mut AppSettings)) -> AppSettings {
-        let updated = match self.inner.write() {
-            Ok(mut guard) => {
-                f(&mut guard);
-                guard.clone()
-            }
-            Err(_) => return self.get(),
-        };
-        self.revision.fetch_add(1, Ordering::SeqCst);
-        if let Some(path) = &self.path
-            && self
-                .writer_active
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            let inner = Arc::clone(&self.inner);
-            let latest = Arc::clone(&self.revision);
-            let active = Arc::clone(&self.writer_active);
-            let lock = Arc::clone(&self.write_lock);
-            let path = path.clone();
-            std::thread::spawn(move || {
-                let _guard = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                loop {
-                    let target_rev = latest.load(Ordering::SeqCst);
-                    let contents = inner
-                        .read()
-                        .map(|g| g.to_config_string())
-                        .unwrap_or_default();
-                    if !contents.is_empty()
-                        && let Err(err) = write_atomic(&path, &contents)
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            path = %path.display(),
-                            "failed to persist Apus settings"
-                        );
-                    }
-                    if latest.load(Ordering::SeqCst) == target_rev {
-                        active.store(false, Ordering::Release);
-                        if latest.load(Ordering::SeqCst) == target_rev
-                            || active
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-        updated
-    }
-
-    /// Resolves the active destination directory for saved screenshots and recordings.
-    #[must_use]
-    pub fn save_directory(&self) -> PathBuf {
-        let current = self.get();
-        if let Some(custom) = current.custom_save_dir {
-            let candidate = PathBuf::from(custom);
-            if candidate.is_dir() {
-                return candidate;
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let dir = PathBuf::from(home).join(current.save_location.home_subdir());
-            if dir.is_dir() {
-                return dir;
-            }
-        }
-        PathBuf::from(".")
-    }
-}
-
-fn default_config_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    #[cfg(target_os = "macos")]
-    {
-        Some(
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("Apus")
-                .join("settings.conf"),
-        )
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("apus")
-                .join("settings.conf"),
-        )
-    }
-}
-
-/// Active mode for a capture overlay session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OverlayMode {
-    /// Interactive screenshot capture, Smart Snap, annotations, OCR, scroll, and pin.
-    #[default]
-    Screenshot,
-    /// Interactive screen recording region selection and setup.
-    Record,
-}
-
-/// Frozen per-display snapshot passed into the NSH overlay host.
-#[derive(Clone)]
-pub struct CaptureSession {
-    /// Monotonic session identifier (changes on every fresh capture).
-    pub id: u64,
-    /// Screenshot vs. Recording region selection mode.
-    pub mode: OverlayMode,
-    /// Captured native frames (one per active display).
-    pub frames: Arc<Vec<CapturedFrame>>,
-    /// Z-order window snapshot captured before showing any overlay window.
-    pub windows: Arc<WindowSnapshot>,
-}
-
-impl PartialEq for CaptureSession {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.mode == other.mode
-    }
-}
-
-/// State for a single floating Smart Pin window (`WindowKind::Panel`).
-#[derive(Clone)]
-pub struct PinEntry {
-    /// Unique pin identifier used as the NSH window id (`pin-<id>`).
-    pub id: u64,
-    /// Raw straight RGBA8 image bytes for the pinned screenshot.
-    pub rgba: Arc<[u8]>,
-    /// Physical pixel dimensions of `rgba`.
-    pub pixel_size: PhysicalSize,
-    /// Initial logical origin in primary-top-left display coordinates.
-    pub origin: LogicalPoint,
-    /// Backing display scale factor (`2.0` on Retina, `1.0` on standard DPI).
-    pub scale_factor: f64,
-    /// Pure-Rust Smart Pin transform / opacity / OCR state.
-    pub state: PinState,
-}
-
-impl PartialEq for PinEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.pixel_size == other.pixel_size
-    }
-}
-
-/// Active Scroll Capture session state.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScrollSession {
-    /// Monotonic session identifier.
-    pub id: u64,
-    /// Originating display metadata.
-    pub display: DisplayInfo,
-    /// Selected capture region in display-local logical coordinates.
-    pub region: LogicalRect,
-    /// Optional frozen crop seeded immediately at t=0 from the overlay frame.
-    pub seed_frame: Option<RgbaImageData>,
-}
-
-/// Active Screen Recording session state (live HUD or post-recording preview).
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecordingSession {
-    /// Monotonic session identifier.
-    pub id: u64,
-    /// Originating display metadata.
-    pub display: DisplayInfo,
-    /// Selected recording region in display-local logical coordinates.
-    pub region: LogicalRect,
-    /// User-selected recording options (format, codec, FPS, audio, visual effects).
-    pub options: RecordingOptions,
-    /// Whether the recording is currently active (`true`) or in preview (`false`).
-    pub is_recording: bool,
-}
-
 /// Shared reactive application controller & native bridge.
 ///
 /// Cheap to clone (`Copy` signals + `Arc` handles) and safe to pass into
@@ -342,25 +63,25 @@ pub struct AppBridge {
     /// Disk-backed thread-safe settings store.
     pub shared_settings: SharedSettings,
     /// Reactive settings snapshot.
-    pub settings: Signal<AppSettings>,
+    settings: Signal<AppSettings>,
     /// Reactive theme preference.
-    pub theme_pref: Signal<ThemePreference>,
+    theme_pref: Signal<ThemePreference>,
     /// Active per-display capture overlay session, if any.
-    pub overlay_session: Signal<Option<CaptureSession>>,
+    overlay_session: Signal<Option<CaptureSession>>,
     /// Display id that currently owns an active drag/selection across multi-display overlays.
-    pub locked_display: Signal<Option<u32>>,
+    locked_display: Signal<Option<u32>>,
     /// Active floating Smart Pin windows.
-    pub pins: Signal<Vec<PinEntry>>,
+    pins: Signal<Vec<PinEntry>>,
     /// Active Scroll Capture session, if any.
-    pub scroll_session: Signal<Option<ScrollSession>>,
+    scroll_session: Signal<Option<ScrollSession>>,
     /// Active Screen Recording or Preview session, if any.
-    pub recording_session: Signal<Option<RecordingSession>>,
+    recording_session: Signal<Option<RecordingSession>>,
     /// Whether the Preferences window is open.
-    pub preferences_open: Signal<bool>,
+    preferences_open: Signal<bool>,
     /// Set to `true` when Preferences was opened via "Check for Updates".
-    pub preferences_check_updates: Signal<bool>,
+    preferences_check_updates: Signal<bool>,
     /// `true` if registering the global capture or record shortcut failed.
-    pub startup_hotkey_failed: Signal<bool>,
+    startup_hotkey_failed: Signal<bool>,
     /// Monotonic counter for session/window ids.
     next_id: Arc<AtomicU64>,
     /// Re-entrancy guard preventing overlapping `ScreenCaptureKit` snapshots.
@@ -368,7 +89,7 @@ pub struct AppBridge {
     /// Ensures the 5s Smart Pin stuck-overlay watchdog timer is started once.
     watchdog_started: Arc<AtomicBool>,
     /// Active RAII global-shortcut suspension count (e.g. while recording a hotkey).
-    shortcut_suspensions: Arc<AtomicUsize>,
+    pub(super) shortcut_suspensions: Arc<AtomicUsize>,
     /// Monotonic generation counter invalidating superseded async shortcut registrations.
     shortcut_generation: Arc<AtomicU64>,
     /// Live handle to the Preferences window so re-opening focuses it when already open.
@@ -383,41 +104,6 @@ struct CaptureInFlightGuard(Arc<AtomicBool>);
 impl Drop for CaptureInFlightGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
-    }
-}
-
-/// RAII guard that temporarily suspends global shortcuts while active (e.g.
-/// during live hotkey recording in Preferences) and restores them on drop.
-pub struct ShortcutSuspensionGuard {
-    bridge: AppBridge,
-    disarmed: bool,
-}
-
-impl ShortcutSuspensionGuard {
-    /// Releases the suspension count without re-syncing the old shortcuts
-    /// (used when the caller is immediately registering replacement shortcuts).
-    pub fn disarm(mut self) {
-        if !self.disarmed {
-            self.disarmed = true;
-            self.bridge
-                .shortcut_suspensions
-                .fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
-impl Drop for ShortcutSuspensionGuard {
-    fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        let prev = self
-            .bridge
-            .shortcut_suspensions
-            .fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            self.bridge.sync_global_shortcuts();
-        }
     }
 }
 
@@ -442,6 +128,118 @@ impl AppBridge {
     #[must_use]
     pub fn headless(initial_settings: AppSettings) -> Self {
         Self::with_parts(None, SharedSettings::in_memory(initial_settings))
+    }
+
+    /// Read-only reactive view of the current [`AppSettings`].
+    #[must_use]
+    pub fn settings_signal(&self) -> ReadSignal<AppSettings> {
+        self.settings.read_only()
+    }
+
+    /// Read-only reactive view of the active [`ThemePreference`].
+    #[must_use]
+    pub fn theme_pref_signal(&self) -> ReadSignal<ThemePreference> {
+        self.theme_pref.read_only()
+    }
+
+    /// Read-only reactive view of the active capture overlay session.
+    #[must_use]
+    pub fn overlay_session_signal(&self) -> ReadSignal<Option<CaptureSession>> {
+        self.overlay_session.read_only()
+    }
+
+    /// Read-only reactive view of the locked display id across multi-display overlays.
+    #[must_use]
+    pub fn locked_display_signal(&self) -> ReadSignal<Option<u32>> {
+        self.locked_display.read_only()
+    }
+
+    /// Read-only reactive view of the open Smart Pin entries.
+    #[must_use]
+    pub fn pins_signal(&self) -> ReadSignal<Vec<PinEntry>> {
+        self.pins.read_only()
+    }
+
+    /// Read-only reactive view of the active scroll capture session.
+    #[must_use]
+    pub fn scroll_session_signal(&self) -> ReadSignal<Option<ScrollSession>> {
+        self.scroll_session.read_only()
+    }
+
+    /// Read-only reactive view of the active recording or preview session.
+    #[must_use]
+    pub fn recording_session_signal(&self) -> ReadSignal<Option<RecordingSession>> {
+        self.recording_session.read_only()
+    }
+
+    /// Read-only reactive view of whether Preferences is open.
+    #[must_use]
+    pub fn preferences_open_signal(&self) -> ReadSignal<bool> {
+        self.preferences_open.read_only()
+    }
+
+    /// Read-only reactive view of whether Preferences should trigger an update check.
+    #[must_use]
+    pub fn preferences_check_updates_signal(&self) -> ReadSignal<bool> {
+        self.preferences_check_updates.read_only()
+    }
+
+    /// Read-only reactive view of whether startup hotkey registration failed.
+    #[must_use]
+    pub fn startup_hotkey_failed_signal(&self) -> ReadSignal<bool> {
+        self.startup_hotkey_failed.read_only()
+    }
+
+    /// Untracked snapshot of the current [`AppSettings`].
+    #[must_use]
+    pub fn settings_snapshot(&self) -> AppSettings {
+        self.settings.get_untracked()
+    }
+
+    /// Untracked resolved UI language for imperative handlers and status messages.
+    #[must_use]
+    pub fn current_language(&self) -> ResolvedLanguage {
+        resolve_language(self.settings.get_untracked().language)
+    }
+
+    /// Untracked display id that currently owns multi-display overlay interaction.
+    #[must_use]
+    pub fn locked_display(&self) -> Option<u32> {
+        self.locked_display.get_untracked()
+    }
+
+    /// Locks or unlocks multi-display overlay interaction to `display_id`.
+    pub fn set_locked_display(&self, display_id: Option<u32>) {
+        self.locked_display.set(display_id);
+    }
+
+    /// Releases the display lock only when it is currently held by `display_id`.
+    pub fn release_locked_display(&self, display_id: u32) {
+        if self.locked_display.get_untracked() == Some(display_id) {
+            self.locked_display.set(None);
+        }
+    }
+
+    /// Updates whether global hotkey registration failed.
+    pub fn set_startup_hotkey_failed(&self, failed: bool) {
+        self.startup_hotkey_failed.set(failed);
+    }
+
+    /// Clears the one-shot "Check for Updates" trigger once Preferences handles it.
+    pub fn clear_preferences_check_updates(&self) {
+        self.preferences_check_updates.set(false);
+    }
+
+    /// Replaces the active overlay session directly in headless tests.
+    #[cfg(test)]
+    pub(crate) fn set_overlay_session_for_test(&self, session: Option<CaptureSession>) {
+        self.overlay_session.set(session);
+    }
+
+    /// Replaces open Smart Pin entries directly in headless tests.
+    #[cfg(test)]
+    pub(crate) fn set_pins_for_test(&self, pins: Vec<PinEntry>) {
+        self.pins.set(pins);
     }
 
     fn with_parts(
@@ -1435,99 +1233,10 @@ impl Default for AppBridge {
     }
 }
 
-/// Converts a pure-Rust [`Hotkey`] into an NSH keystroke string accepted by
-/// `nsh_core::element::desktop::register_global_shortcut` (e.g. `"mod+shift+a"`).
-#[must_use]
-pub fn hotkey_to_nsh_keystroke(hotkey: Hotkey) -> String {
-    let mut parts: Vec<&str> = Vec::with_capacity(5);
-    if hotkey.modifiers.cmd {
-        parts.push("mod");
-    }
-    if hotkey.modifiers.ctrl {
-        parts.push("ctrl");
-    }
-    if hotkey.modifiers.alt {
-        parts.push("alt");
-    }
-    if hotkey.modifiers.shift {
-        parts.push("shift");
-    }
-    let key = match hotkey.key {
-        HotkeyKey::A => "a",
-        HotkeyKey::B => "b",
-        HotkeyKey::C => "c",
-        HotkeyKey::D => "d",
-        HotkeyKey::E => "e",
-        HotkeyKey::F => "f",
-        HotkeyKey::G => "g",
-        HotkeyKey::H => "h",
-        HotkeyKey::I => "i",
-        HotkeyKey::J => "j",
-        HotkeyKey::K => "k",
-        HotkeyKey::L => "l",
-        HotkeyKey::M => "m",
-        HotkeyKey::N => "n",
-        HotkeyKey::O => "o",
-        HotkeyKey::P => "p",
-        HotkeyKey::Q => "q",
-        HotkeyKey::R => "r",
-        HotkeyKey::S => "s",
-        HotkeyKey::T => "t",
-        HotkeyKey::U => "u",
-        HotkeyKey::V => "v",
-        HotkeyKey::W => "w",
-        HotkeyKey::X => "x",
-        HotkeyKey::Y => "y",
-        HotkeyKey::Z => "z",
-        HotkeyKey::Digit0 => "0",
-        HotkeyKey::Digit1 => "1",
-        HotkeyKey::Digit2 => "2",
-        HotkeyKey::Digit3 => "3",
-        HotkeyKey::Digit4 => "4",
-        HotkeyKey::Digit5 => "5",
-        HotkeyKey::Digit6 => "6",
-        HotkeyKey::Digit7 => "7",
-        HotkeyKey::Digit8 => "8",
-        HotkeyKey::Digit9 => "9",
-        HotkeyKey::F1 => "f1",
-        HotkeyKey::F2 => "f2",
-        HotkeyKey::F3 => "f3",
-        HotkeyKey::F4 => "f4",
-        HotkeyKey::F5 => "f5",
-        HotkeyKey::F6 => "f6",
-        HotkeyKey::F7 => "f7",
-        HotkeyKey::F8 => "f8",
-        HotkeyKey::F9 => "f9",
-        HotkeyKey::F10 => "f10",
-        HotkeyKey::F11 => "f11",
-        HotkeyKey::F12 => "f12",
-        HotkeyKey::Space => "space",
-        HotkeyKey::Tab => "tab",
-        HotkeyKey::Enter => "enter",
-        HotkeyKey::Backspace => "backspace",
-        HotkeyKey::Delete => "delete",
-        HotkeyKey::Minus => "-",
-        HotkeyKey::Equal => "=",
-        HotkeyKey::BracketLeft => "[",
-        HotkeyKey::BracketRight => "]",
-        HotkeyKey::Backslash => "\\",
-        HotkeyKey::Semicolon => ";",
-        HotkeyKey::Quote => "'",
-        HotkeyKey::Comma => ",",
-        HotkeyKey::Period => ".",
-        HotkeyKey::Slash => "/",
-        HotkeyKey::Backquote => "`",
-        HotkeyKey::Up => "up",
-        HotkeyKey::Down => "down",
-        HotkeyKey::Left => "left",
-        HotkeyKey::Right => "right",
-    };
-    parts.push(key);
-    parts.join("+")
-}
-
 #[cfg(test)]
 mod tests {
+    use apus_core::settings::{HotkeyKey, ResolvedLanguage};
+
     use super::*;
     use apus_core::settings::HotkeyModifiers;
 

@@ -67,7 +67,7 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
     let editing_text_idx = ctrl.text_edit.get().and_then(|t| t.editing_index);
     let locked_elsewhere = ctrl
         .bridge
-        .locked_display
+        .locked_display_signal()
         .get()
         .is_some_and(|id| id != ctrl.display.id);
     let active_spotlight_dim =

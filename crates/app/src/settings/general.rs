@@ -25,8 +25,8 @@ use super::ui::{
 
 /// Renders the General Preferences tab reactively.
 pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
-    let settings_sig = state.bridge.settings;
-    let theme_sig = state.bridge.theme_pref;
+    let settings_sig = state.bridge.settings_signal();
+    let theme_sig = state.bridge.theme_pref_signal();
     let rec_sig = state.recording_target;
     let login_sig = state.launch_at_login_enabled;
 
@@ -151,7 +151,7 @@ fn render_hotkey_recorder(
     rec_sig: Signal<Option<HotkeyTarget>>,
     t: &'static Strings,
 ) -> AnyElement {
-    let theme_sig = state.bridge.theme_pref;
+    let theme_sig = state.bridge.theme_pref_signal();
     let is_custom = hotkey != default_hotkey;
     let (recorder_id, reset_id) = match target {
         HotkeyTarget::Capture => ("capture-hotkey-recorder", "capture-hotkey-reset"),
@@ -271,7 +271,7 @@ fn render_save_location_row(
     current: &apus_core::settings::AppSettings,
     t: &'static Strings,
 ) -> AnyElement {
-    let theme_sig = state.bridge.theme_pref;
+    let theme_sig = state.bridge.theme_pref_signal();
     let has_custom = current.custom_save_dir.is_some();
     let display_path = format_save_display(current);
 
@@ -345,7 +345,7 @@ fn render_color_profile_row(
     current_profile: CaptureColorProfile,
     t: &'static Strings,
 ) -> AnyElement {
-    let theme_sig = state.bridge.theme_pref;
+    let theme_sig = state.bridge.theme_pref_signal();
     let mut group = view().flex_row().items_center().gap(px(6.0));
     for &profile in CaptureColorProfile::all() {
         let state_p = state.clone();
@@ -371,7 +371,7 @@ fn render_theme_row(
     current_theme: ThemePreference,
     t: &'static Strings,
 ) -> AnyElement {
-    let theme_sig = state.bridge.theme_pref;
+    let theme_sig = state.bridge.theme_pref_signal();
     let mut group = view().flex_row().items_center().gap(px(6.0));
     for &pref in ThemePreference::all() {
         let state_pref = state.clone();
@@ -397,7 +397,7 @@ fn render_language_row(
     current_lang: LanguagePreference,
     t: &'static Strings,
 ) -> AnyElement {
-    let theme_sig = state.bridge.theme_pref;
+    let theme_sig = state.bridge.theme_pref_signal();
     let mut group = view().flex_row().items_center().gap(px(6.0));
     for &pref in LanguagePreference::all() {
         let state_lang = state.clone();
@@ -423,7 +423,7 @@ fn render_diagnostics_row(
     diagnostics_enabled: bool,
     t: &'static Strings,
 ) -> AnyElement {
-    let theme_sig = state.bridge.theme_pref;
+    let theme_sig = state.bridge.theme_pref_signal();
     let state_toggle = state.clone();
     let state_export = state.clone();
     let state_copy = state.clone();
@@ -471,7 +471,7 @@ fn render_diagnostics_row(
 }
 
 fn render_updates_row(state: PrefsState, t: &'static Strings) -> AnyElement {
-    let theme_sig = state.bridge.theme_pref;
+    let theme_sig = state.bridge.theme_pref_signal();
     let update_sig = state.update_state;
     let progress_sig = state.update_progress;
 

@@ -13,8 +13,8 @@ use super::ui::{PrefsPalette, caption_text, icon_button, outline_button, styled_
 
 /// Renders the Toolbar Preferences tab reactively.
 pub(crate) fn render_toolbar_tab(state: PrefsState) -> AnyElement {
-    let settings_sig = state.bridge.settings;
-    let theme_sig = state.bridge.theme_pref;
+    let settings_sig = state.bridge.settings_signal();
+    let theme_sig = state.bridge.theme_pref_signal();
 
     dynamic(move || {
         let current = settings_sig.get();

@@ -70,20 +70,15 @@ impl MacPreviewAudioPlayer {
             // SAFETY: `AVURLAsset::URLAssetWithURL_options` is safe on any thread.
             let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
             let asset_ref: &AVAsset = &asset;
-            #[allow(deprecated)]
-            // SAFETY: `AVAsset::duration` is a read-only getter returning `CMTime`.
-            let duration_cm = unsafe { asset_ref.duration() };
+            let duration_cm = crate::macos::av_compat::asset_duration(asset_ref);
             let duration_ms = cmtime_to_ms(duration_cm);
 
-            // SAFETY: `AVMediaTypeAudio` is a static AVFoundation media-type constant
-            // and `tracksWithMediaType:` returns an `NSArray<AVAssetTrack>`.
-            let has_audio = unsafe {
-                AVMediaTypeAudio.is_some_and(|audio_type| {
-                    #[allow(deprecated)]
-                    let tracks = asset_ref.tracksWithMediaType(audio_type);
-                    tracks.count() > 0
-                })
-            };
+            // SAFETY: `AVMediaTypeAudio` is a static AVFoundation media-type constant.
+            let has_audio = unsafe { AVMediaTypeAudio }.is_some_and(|audio_type| {
+                let tracks =
+                    crate::macos::av_compat::asset_tracks_with_media_type(asset_ref, audio_type);
+                tracks.count() > 0
+            });
 
             if !has_audio {
                 return Ok(Self {
