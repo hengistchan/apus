@@ -1048,15 +1048,17 @@ mod tests {
                 let state_step = state.clone();
 
                 view()
+                    .relative()
                     .size_full()
-                    .flex()
-                    .flex_col()
                     .child(scroll_hud_content(bridge, state))
                     .child(
                         view()
                             .test_id("scroll-test-next-frame")
-                            .w(px(1.0))
-                            .h(px(1.0))
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .w(px(40.0))
+                            .h(px(24.0))
                             .on_press(move || {
                                 let next = step.get().saturating_add(1);
                                 step.set(next);
@@ -1075,7 +1077,8 @@ mod tests {
                                     mismatch: false,
                                     preview: Some(frame),
                                 });
-                            }),
+                            })
+                            .child(text("Step")),
                     )
             }
         }
