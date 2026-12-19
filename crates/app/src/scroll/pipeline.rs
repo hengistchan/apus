@@ -29,10 +29,10 @@ const MAX_PREVIEW_TEX_HEIGHT: u32 = 2400;
 /// Minimum comfortable preview width (logical points) before switching the
 /// Scroll HUD preview well to vertical scrolling instead of squeezing text
 /// into a narrow vertical sliver.
-const MIN_READABLE_PREVIEW_W: f64 = 168.0;
+const MIN_READABLE_PREVIEW_W: f64 = 140.0;
 
-/// Logical width of the floating Scroll HUD panel.
-pub const HUD_WIDTH: f64 = 440.0;
+/// Logical width of the floating vertical Scroll HUD side-pane.
+pub const HUD_WIDTH: f64 = 300.0;
 /// Minimum margin from display edges when placing the Scroll HUD.
 pub const HUD_MARGIN: f64 = 8.0;
 /// Gap between the capture region and the floating Scroll HUD.
@@ -44,7 +44,7 @@ pub const HUD_OUTER_RADIUS: f32 = metrics::CAPSULE_INNER_RADIUS + HUD_CHROME_PAD
 /// Vertical gap between the preview well and controls row.
 pub const CARD_GAP: f64 = 6.0;
 /// Logical height of the live stitched preview well.
-pub const PREVIEW_WELL_H: f64 = 200.0;
+pub const PREVIEW_WELL_H: f64 = 380.0;
 /// Logical height of the status/controls row.
 pub const CONTROLS_H: f64 = 42.0;
 /// Total logical height of the floating Scroll HUD panel.
@@ -237,7 +237,7 @@ fn run_scroll_worker(
     stitcher: Arc<Mutex<Option<ScrollStitcher>>>,
     latest_progress: Arc<Mutex<Option<ScrollProgress>>>,
 ) {
-    let (max_preview_w, max_preview_h) = preview_budget;
+    let (max_preview_w, _max_preview_h) = preview_budget;
     let capturer = Arc::clone(&services.capturer);
     let own_pid = i32::try_from(std::process::id()).ok();
 
@@ -312,7 +312,7 @@ fn run_scroll_worker(
                         size: st.size(),
                         frames: st.frame_count(),
                         mismatch: false,
-                        preview: Some(st.preview_for_viewport(max_preview_w, max_preview_h)),
+                        preview: Some(live_tail_preview(&st, max_preview_w)),
                     };
                     *guard = Some(st);
                     preview_dirty = false;
@@ -347,8 +347,7 @@ fn run_scroll_worker(
                     if !stitched && !mismatch && !flush_preview {
                         None
                     } else {
-                        let preview = flush_preview
-                            .then(|| st.preview_for_viewport(max_preview_w, max_preview_h));
+                        let preview = flush_preview.then(|| live_tail_preview(st, max_preview_w));
                         if preview.is_some() {
                             last_preview_at = Some(Instant::now());
                             preview_dirty = false;
@@ -370,7 +369,7 @@ fn run_scroll_worker(
                             size: st.size(),
                             frames: st.frame_count(),
                             mismatch: false,
-                            preview: Some(st.preview_for_viewport(max_preview_w, max_preview_h)),
+                            preview: Some(live_tail_preview(st, max_preview_w)),
                         })
                     } else {
                         None
@@ -401,19 +400,27 @@ fn run_scroll_worker(
     }
 }
 
+fn live_tail_preview(st: &ScrollStitcher, max_preview_w: u32) -> RgbaImageData {
+    let tail_src_h = ((f64::from(st.size().width)
+        * (PREVIEW_WELL_H / (HUD_WIDTH - HUD_CHROME_PAD * 2.0)))
+        .round() as u32)
+        .max(1_200);
+    st.tail_preview_for_viewport(max_preview_w, tail_src_h)
+}
+
 fn seed_stitcher(
     stitcher: &Arc<Mutex<Option<ScrollStitcher>>>,
     latest_progress: &Arc<Mutex<Option<ScrollProgress>>>,
     first: RgbaImageData,
     preview_budget: (u32, u32),
 ) {
-    let (max_w, max_h) = preview_budget;
+    let (max_w, _max_h) = preview_budget;
     let st = ScrollStitcher::new(&first);
     let progress = ScrollProgress {
         size: st.size(),
         frames: st.frame_count(),
         mismatch: false,
-        preview: Some(st.preview_for_viewport(max_w, max_h)),
+        preview: Some(live_tail_preview(&st, max_w)),
     };
     if let Ok(mut guard) = stitcher.lock() {
         *guard = Some(st);
@@ -439,11 +446,11 @@ pub fn compute_scroll_guide_bounds(
     )
 }
 
-/// Computes a HUD position outside `sel_rect` on `display_bounds`.
+/// Computes a HUD side-pane position outside `sel_rect` on `display_bounds`.
 ///
-/// `sel_rect` is in display-local coordinates. Preference order is below the
-/// selection, above it, then to the right, then to the left. The card is
-/// clamped inside the display if none of those spots are free.
+/// `sel_rect` is in display-local coordinates. Preference order is to the right
+/// of the selection, to the left, below it, then above it (matching Xnip/PixPin).
+/// The card is clamped inside the display if none of those spots are free.
 #[must_use]
 pub fn compute_scroll_hud_bounds(
     display_bounds: LogicalRect,
@@ -462,16 +469,16 @@ pub fn compute_scroll_hud_bounds(
     let x_center = (sel.x + (sel.width - HUD_WIDTH) * 0.5).clamp(min_x, max_x);
     let y_center = (sel.y + (sel.height - HUD_HEIGHT) * 0.5).clamp(min_y, max_y);
     let candidates = [
-        LogicalPoint::new(x_center, sel.max_y() + HUD_GAP),
-        LogicalPoint::new(x_center, sel.y - HUD_HEIGHT - HUD_GAP),
         LogicalPoint::new(sel.max_x() + HUD_GAP, y_center),
         LogicalPoint::new(sel.x - HUD_WIDTH - HUD_GAP, y_center),
+        LogicalPoint::new(x_center, sel.max_y() + HUD_GAP),
+        LogicalPoint::new(x_center, sel.y - HUD_HEIGHT - HUD_GAP),
     ];
     let origin = candidates
         .into_iter()
         .find(|origin| hud_fits(*origin, min_x, min_y, max_x, max_y, sel))
         .unwrap_or_else(|| {
-            LogicalPoint::new(x_center, (sel.max_y() + HUD_GAP).clamp(min_y, max_y))
+            LogicalPoint::new((sel.max_x() + HUD_GAP).clamp(min_x, max_x), y_center)
         });
     LogicalRect::new(origin.x, origin.y, HUD_WIDTH, HUD_HEIGHT)
 }

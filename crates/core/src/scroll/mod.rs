@@ -147,6 +147,125 @@ impl ScrollStitcher {
         self.preview_with_filter(max_width, max_height, true)
     }
 
+    /// Generates a fast, `O(1)` live preview of only the bottom `tail_src_height`
+    /// physical rows of the stitched canvas scaled to fit `max_width`.
+    ///
+    /// Used during active Scroll Capture so preview updates stay constant-time
+    /// and constant-memory regardless of total stitched height.
+    #[must_use]
+    pub fn tail_preview_for_viewport(&self, max_width: u32, tail_src_height: u32) -> RgbaImageData {
+        let max_width = max_width.max(1);
+        let tail_src_height = tail_src_height.max(1);
+        let src_w = self.width;
+        let total_h = self.total_height;
+        if src_w == 0 || total_h == 0 {
+            return RgbaImageData {
+                size: PhysicalSize::new(0, 0),
+                rgba: Vec::new(),
+            };
+        }
+
+        let start_y = total_h.saturating_sub(tail_src_height);
+        let crop_h = total_h - start_y;
+        let scale = (f64::from(max_width) / f64::from(src_w)).min(1.0);
+        let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_width);
+        let dst_h = ((f64::from(crop_h) * scale).round() as u32).max(1);
+
+        let spans = self.strip_spans();
+        let row_bytes = src_w as usize * 4;
+        let mut rgba = vec![0_u8; dst_w as usize * dst_h as usize * 4];
+        if spans.is_empty() || row_bytes == 0 {
+            return RgbaImageData {
+                size: PhysicalSize::new(dst_w, dst_h),
+                rgba,
+            };
+        }
+
+        if dst_w == src_w && dst_h == crop_h {
+            for dy in 0..dst_h {
+                let src_y = start_y + dy;
+                let Some((span_start, bytes)) = span_at(&spans, src_y) else {
+                    continue;
+                };
+                let local = (src_y - span_start) as usize;
+                let rows = bytes.len() / row_bytes;
+                if local >= rows {
+                    continue;
+                }
+                let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
+                let dst_off = dy as usize * row_bytes;
+                rgba[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
+            }
+            return RgbaImageData {
+                size: PhysicalSize::new(dst_w, dst_h),
+                rgba,
+            };
+        }
+
+        let taps_x = ((src_w / dst_w).clamp(1, 4)) as usize;
+        let taps_y = ((crop_h / dst_h).clamp(1, 4)) as usize;
+        let x_step = f64::from(src_w) / f64::from(dst_w);
+        let y_step = f64::from(crop_h) / f64::from(dst_h);
+
+        for dy in 0..dst_h {
+            let y0 = f64::from(dy) * y_step;
+            let sy_start = start_y + (y0.floor() as u32).min(crop_h - 1);
+            let sy_end = start_y + ((y0 + y_step).ceil() as u32).clamp(1, crop_h);
+            let sy_count = (sy_end - sy_start).max(1);
+            let sy_stride = (sy_count as usize / taps_y).max(1);
+
+            let dst_row = dy as usize * dst_w as usize * 4;
+            for dx in 0..dst_w {
+                let x0 = f64::from(dx) * x_step;
+                let sx_start = (x0.floor() as u32).min(src_w - 1);
+                let sx_end = ((x0 + x_step).ceil() as u32).clamp(1, src_w);
+                let sx_count = (sx_end - sx_start).max(1);
+                let sx_stride = (sx_count as usize / taps_x).max(1);
+
+                let (mut r_sum, mut g_sum, mut b_sum, mut a_sum, mut n) =
+                    (0_u32, 0_u32, 0_u32, 0_u32, 0_u32);
+                let mut sy = sy_start;
+                while sy < sy_end {
+                    if let Some((span_start, bytes)) = span_at(&spans, sy) {
+                        let local = (sy - span_start) as usize;
+                        let rows = bytes.len() / row_bytes;
+                        if local < rows {
+                            let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
+                            let mut sx = sx_start;
+                            while sx < sx_end {
+                                let off = sx as usize * 4;
+                                r_sum += u32::from(src_row[off]);
+                                g_sum += u32::from(src_row[off + 1]);
+                                b_sum += u32::from(src_row[off + 2]);
+                                a_sum += u32::from(src_row[off + 3]);
+                                n += 1;
+                                sx += sx_stride as u32;
+                            }
+                        }
+                    }
+                    sy += sy_stride as u32;
+                }
+                let dst_off = dst_row + dx as usize * 4;
+                if let (Some(r), Some(g), Some(b), Some(a)) = (
+                    r_sum.checked_div(n),
+                    g_sum.checked_div(n),
+                    b_sum.checked_div(n),
+                    a_sum.checked_div(n),
+                ) {
+                    rgba[dst_off] = r as u8;
+                    rgba[dst_off + 1] = g as u8;
+                    rgba[dst_off + 2] = b as u8;
+                    rgba[dst_off + 3] = a as u8;
+                }
+            }
+        }
+
+        RgbaImageData {
+            size: PhysicalSize::new(dst_w, dst_h),
+            rgba,
+        }
+    }
+
     fn preview_with_filter(
         &self,
         max_width: u32,

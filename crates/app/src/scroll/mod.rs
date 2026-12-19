@@ -423,7 +423,7 @@ fn build_guide_window(session_id: u64, bounds: LogicalRect, state: ScrollHudStat
                         ScrollPhase::Paused => 0xF59E0BD9,
                         ScrollPhase::Capturing => {
                             if mismatch_sig.get() {
-                                0xF59E0BFF
+                                0xEF4444FF
                             } else if pulse_sig.get() {
                                 0x3898FFFF
                             } else {
@@ -594,7 +594,7 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                             image(move || {
                                 settled_preview_src
                                     .get()
-                                    .unwrap_or_else(|| ImageSrc::from(""))
+                                    .unwrap_or_else(transparent_1x1_src)
                             })
                             .absolute()
                             .inset_0()
@@ -603,7 +603,7 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                         )
                         .child(
                             image(move || {
-                                preview_src_sig.get().unwrap_or_else(|| ImageSrc::from(""))
+                                preview_src_sig.get().unwrap_or_else(transparent_1x1_src)
                             })
                             .test_id("scroll-hud-preview-image")
                             .size_full()
@@ -1081,6 +1081,10 @@ const fn waiting_label(lang: ResolvedLanguage) -> &'static str {
     }
 }
 
+fn transparent_1x1_src() -> ImageSrc {
+    ImageSrc::rgba(1, 1, Arc::from([0_u8, 0, 0, 0]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn hud_prefers_below_the_selection_when_it_fits() {
+    fn hud_prefers_right_side_pane_when_it_fits() {
         let display = LogicalRect::new(100.0, 40.0, 1440.0, 900.0);
         let sel = LogicalRect::new(100.0, 80.0, 500.0, 200.0);
         let hud = compute_scroll_hud_bounds(display, sel);
@@ -1102,27 +1106,27 @@ mod tests {
             LogicalRect::new(display.x + sel.x, display.y + sel.y, sel.width, sel.height);
         assert_eq!(hud.width, HUD_WIDTH);
         assert_eq!(hud.height, HUD_HEIGHT);
-        assert!(hud.y >= sel_global.max_y());
-        assert!(hud.x >= display.x);
+        assert!(hud.x >= sel_global.max_x());
+        assert!(hud.y >= display.y);
         assert!(hud.max_y() <= display.max_y());
         assert!(!rects_overlap(hud, sel_global));
     }
 
     #[test]
-    fn hud_moves_above_when_the_bottom_edge_is_blocked() {
-        let sel = LogicalRect::new(100.0, 700.0, 400.0, 180.0);
+    fn hud_moves_left_when_right_edge_is_blocked() {
+        let sel = LogicalRect::new(980.0, 100.0, 420.0, 400.0);
         let hud = compute_scroll_hud_bounds(display(), sel);
         let sel_global = LogicalRect::new(sel.x, sel.y, sel.width, sel.height);
-        assert!(hud.max_y() <= sel_global.y);
+        assert!(hud.max_x() <= sel_global.x);
         assert!(!rects_overlap(hud, sel_global));
     }
 
     #[test]
-    fn hud_moves_beside_a_full_height_selection() {
-        let sel = LogicalRect::new(400.0, 10.0, 400.0, 860.0);
+    fn hud_moves_below_when_sides_are_blocked() {
+        let sel = LogicalRect::new(100.0, 20.0, 1240.0, 350.0);
         let hud = compute_scroll_hud_bounds(display(), sel);
         let sel_global = LogicalRect::new(sel.x, sel.y, sel.width, sel.height);
-        assert!(hud.x >= sel_global.max_x());
+        assert!(hud.y >= sel_global.max_y());
         assert!(!rects_overlap(hud, sel_global));
         assert!(hud.x >= HUD_MARGIN);
         assert!(hud.max_x() <= display().max_x() - HUD_MARGIN + 0.5);
@@ -1154,7 +1158,7 @@ mod tests {
             compute_preview_presentation(PhysicalSize::new(600, 9000), well_w, PREVIEW_WELL_H)
                 .expect("tall presentation");
         assert!(tall.scrollable);
-        assert!(f64::from(tall.width) >= 168.0);
+        assert!(f64::from(tall.width) >= 140.0);
         assert!(f64::from(tall.height) > PREVIEW_WELL_H);
         let tall_aspect = f64::from(tall.width) / f64::from(tall.height);
         assert!((tall_aspect - 600.0 / 9000.0).abs() < 0.01);
@@ -1304,8 +1308,8 @@ mod tests {
                 };
                 let bridge = AppBridge::headless(settings);
                 let f1 = RgbaImageData {
-                    size: PhysicalSize::new(64, 128),
-                    rgba: vec![255_u8; 64 * 128 * 4],
+                    size: PhysicalSize::new(160, 128),
+                    rgba: vec![255_u8; 160 * 128 * 4],
                 };
                 let pipeline = ScrollPipeline::with_seed_frame(f1.clone());
                 let state = ScrollHudState::new(pipeline, 2.0, LogicalPoint::new(100.0, 100.0));
@@ -1319,8 +1323,8 @@ mod tests {
                 let s2 = state.clone();
                 drop(set_timeout(Duration::from_millis(80), move || {
                     let f2 = RgbaImageData {
-                        size: PhysicalSize::new(64, 220),
-                        rgba: vec![120_u8; 64 * 220 * 4],
+                        size: PhysicalSize::new(160, 220),
+                        rgba: vec![120_u8; 160 * 220 * 4],
                     };
                     s2.apply_progress(ScrollProgress {
                         size: f2.size,
@@ -1388,7 +1392,7 @@ mod tests {
             }
         });
 
-        app.wait_for("Scrolling · 64×220px · 2")?;
+        app.wait_for("Scrolling · 160×220px · 2")?;
         assert_eq!(
             app.screen().id("id:scroll-hud-preview-image")?,
             non_scroll_id,
