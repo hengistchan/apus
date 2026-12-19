@@ -1,859 +1,49 @@
-//! Floating borderless Screen Recording HUD and region guide frame.
+//! Screen Recording HUD, visual input effects overlay, and post-recording Preview modal.
 //!
-//! Spawns a lightweight red-accent region guide border + floating control
-//! capsule (live timer, format/audio indicators, Stop & Save, Cancel) while
-//! recording via `captr_platform::ScreenRecorder` (hardware MP4 or GIF).
-//! Both windows belong to Captr's PID and are automatically excluded from
-//! `SCStream` output.
+//! ## Module Contract
+//! - Entrypoint: [`recording_host`] mounted once inside [`crate::ApusApp`].
+//! - Subscribes to [`AppBridge::recording_session`].
+//! - When `session.is_recording == true`: starts `services.recorder` off-thread
+//!   and renders up to 3 borderless NSH windows:
+//!   1. **Region Guide** (`WindowKind::Overlay`, click-through, red 2px frame)
+//!   2. **Effects Overlay** (`WindowKind::Overlay`, click-through, animated
+//!      click ripples + live Keystroke HUD badges)
+//!   3. **Floating Control Capsule** (`WindowKind::Panel`, draggable, pulsing
+//!      recording dot, elapsed `MM:SS` timer, format/audio/effects indicators,
+//!      Stop and Cancel buttons)
+//! - When `session.is_recording == false`: finalizes the active recording off-thread
+//!   and renders the centered post-recording Preview modal ([`preview`]).
 
+pub mod effects;
 pub mod preview;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect};
-use captr_core::recording::{RecordingOptions, format_recording_duration};
-use captr_core::settings::ResolvedLanguage;
-use captr_platform::{
-    ActiveRecording, InputActivityEvent, InputMonitorGuard, OverlayWindowMode, PlatformServices,
-    RecordingRequest,
+use apus_core::coords::{LogicalRect, PhysicalRect, display_local_to_physical};
+use apus_core::recording::{RecordingOptions, format_recording_duration};
+use apus_platform::{ActiveRecording, PermissionStatus, RecordingRequest};
+use nsh_base::button;
+use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
+use nsh_core::element::ComponentBuilder;
+use nsh_core::element::desktop::window as desktop_window;
+use nsh_core::prelude::{
+    AnyElement, FontWeight, Interactive, IntoElement, ParentElement, Signal, Styled, blocking,
+    cleanup, effect, on_key, point, px, rgba, set_interval, signal, size, text, timer, view, when,
 };
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Context, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div, point, px, rgba, size, svg,
-};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use self::preview::open_recording_preview;
-use crate::i18n::strings;
-use crate::settings::SharedSettings;
-use crate::tokens::{SurfaceTheme, metrics};
+use self::effects::recording_effects_window;
+use self::preview::{CompletedRecording, recording_preview_window};
+use crate::bridge::{AppBridge, RecordingSession};
+use crate::i18n::{resolve_language, strings};
+use crate::icons::{ICON_CLICK, ICON_CLOSE, ICON_KEYBOARD, reactive_icon};
+use crate::theme::{SurfaceTheme, floating_capsule_shadow_for, metrics, reduced_motion_enabled};
 
-const HUD_WIDTH: f64 = 356.0;
-const HUD_HEIGHT: f64 = 42.0;
-
-static ACTIVE_RECORDING_HUD: OnceLock<Mutex<Option<AnyWindowHandle>>> = OnceLock::new();
-
-fn active_recording_slot() -> &'static Mutex<Option<AnyWindowHandle>> {
-    ACTIVE_RECORDING_HUD.get_or_init(|| Mutex::new(None))
-}
-
-fn register_active_recording_hud(handle: AnyWindowHandle) {
-    if let Ok(mut guard) = active_recording_slot().lock() {
-        *guard = Some(handle);
-    }
-}
-
-fn clear_active_recording_hud() {
-    if let Ok(mut guard) = active_recording_slot().lock() {
-        *guard = None;
-    }
-}
-
-/// If a screen recording session is currently active, stops it and opens the
-/// post-recording Preview modal, returning `true`.
-///
-/// Used to enforce single-session recording and provide a reliable global
-/// stop shortcut (`⌘⇧R` or tray "Record Screen") even while another app holds
-/// keyboard focus.
-pub fn stop_active_recording(cx: &mut App) -> bool {
-    let handle = active_recording_slot().lock().ok().and_then(|guard| *guard);
-    let Some(handle) = handle else {
-        return false;
-    };
-    let stopped = handle
-        .update(cx, |root, window, cx| {
-            if let Ok(hud) = root.downcast::<RecordingHudView>() {
-                hud.update(cx, |view, cx| view.stop_and_save(window, cx));
-                true
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
-    if !stopped {
-        clear_active_recording_hud();
-    }
-    stopped
-}
-
-struct RecordingGuideView;
-
-impl Render for RecordingGuideView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .border_2()
-            .border_color(rgba(0xEF4444FF))
-            .rounded(px(2.0))
-    }
-}
-
-struct ClickRipple {
-    local_x: f32,
-    local_y: f32,
-    is_right: bool,
-    created_at: Instant,
-}
-
-const RIPPLE_DURATION_MS: u128 = 420;
-const KEYSTROKE_DURATION_MS: u128 = 1_800;
-const KEYSTROKE_FADE_MS: f32 = 550.0;
-const KEYSTROKE_PILL_MAX_ABS_W: f32 = 560.0;
-const KEYSTROKE_PILL_REGION_RATIO: f32 = 0.80;
-const KEYSTROKE_PILL_MIN_W: f32 = 120.0;
-const KEYSTROKE_PILL_PAD_X: f32 = 14.0;
-const KEYSTROKE_PILL_GAP: f32 = 8.0;
-const MAX_KEYSTROKE_HISTORY: usize = 48;
-
-/// Computes the maximum logical width of the keystroke HUD pill:
-/// bounded by both 80% of the recording region width and a fixed absolute cap.
-fn max_keystroke_pill_width(region_width: f32) -> f32 {
-    let regional_cap = (region_width * KEYSTROKE_PILL_REGION_RATIO).max(0.0);
-    if regional_cap <= KEYSTROKE_PILL_MIN_W {
-        regional_cap.max(40.0)
-    } else {
-        regional_cap.min(KEYSTROKE_PILL_MAX_ABS_W)
-    }
-}
-
-/// Conservative logical-pixel width estimate for one keystroke label at `text_sm` semibold.
-fn estimate_keystroke_width(label: &str) -> f32 {
-    let chars = label.chars().count() as f32;
-    (chars * 9.0 + 4.0).max(12.0)
-}
-
-/// Trims the oldest keystrokes from `entries` so the remaining sequence fits
-/// inside the pill's available inner width (never exceeding `MAX_KEYSTROKE_HISTORY`).
-fn trim_keystrokes_to_width(entries: &mut Vec<(String, Instant)>, region_width: f32) {
-    if entries.len() > MAX_KEYSTROKE_HISTORY {
-        let drain = entries.len() - MAX_KEYSTROKE_HISTORY;
-        entries.drain(..drain);
-    }
-    let available = (max_keystroke_pill_width(region_width) - KEYSTROKE_PILL_PAD_X * 2.0).max(24.0);
-    let mut used = 0.0_f32;
-    let mut keep_from = entries.len();
-    for (idx, (label, _)) in entries.iter().enumerate().rev() {
-        let item_w = estimate_keystroke_width(label);
-        let gap = if keep_from < entries.len() {
-            KEYSTROKE_PILL_GAP
-        } else {
-            0.0
-        };
-        if keep_from < entries.len() && used + gap + item_w > available {
-            break;
-        }
-        used += gap + item_w;
-        keep_from = idx;
-    }
-    if keep_from > 0 {
-        entries.drain(..keep_from);
-    }
-}
-
-/// Smoothly maps a keystroke's elapsed time to a `[0.0, 1.0]` opacity factor.
-fn keystroke_opacity(elapsed_ms: f32, reduced_motion: bool) -> f32 {
-    let total = KEYSTROKE_DURATION_MS as f32;
-    if elapsed_ms >= total {
-        return 0.0;
-    }
-    if reduced_motion {
-        return 1.0;
-    }
-    let fade_start = total - KEYSTROKE_FADE_MS;
-    if elapsed_ms <= fade_start {
-        return 1.0;
-    }
-    let t = ((elapsed_ms - fade_start) / KEYSTROKE_FADE_MS).clamp(0.0, 1.0);
-    // Smooth quadratic ease-out fade to 0.
-    let inv = 1.0 - t;
-    inv * inv
-}
-
-/// Click-through transparent overlay aligned to the recording region that
-/// renders animated click highlight ripples and a floating Keystroke HUD pill.
-/// Intentionally **included** in `SCStream` capture via
-/// [`OverlayWindowMode::RecordingEffects`].
-struct RecordingEffectsView {
-    region_origin: LogicalPoint,
-    region_size: (f32, f32),
-    ripples: Vec<ClickRipple>,
-    keystrokes: Vec<(String, Instant)>,
-    animating: bool,
-    _monitor: Option<Box<dyn InputMonitorGuard>>,
-}
-
-impl RecordingEffectsView {
-    fn new(
-        region_bounds: LogicalRect,
-        capture_clicks: bool,
-        capture_keys: bool,
-        services: &PlatformServices,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let (tx, rx) = async_channel::unbounded::<InputActivityEvent>();
-        let monitor = services
-            .input_monitor
-            .start(
-                capture_clicks,
-                capture_keys,
-                Arc::new(move |ev| {
-                    let _ = tx.try_send(ev);
-                }),
-            )
-            .ok();
-
-        cx.spawn(async move |this, cx| {
-            while let Ok(ev) = rx.recv().await {
-                let alive = this
-                    .update(cx, |view, cx| {
-                        let now = Instant::now();
-                        match ev {
-                            InputActivityEvent::MouseDown {
-                                global_x,
-                                global_y,
-                                is_right,
-                            } => {
-                                let lx = (global_x - view.region_origin.x) as f32;
-                                let ly = (global_y - view.region_origin.y) as f32;
-                                if lx >= 0.0
-                                    && ly >= 0.0
-                                    && lx <= view.region_size.0
-                                    && ly <= view.region_size.1
-                                {
-                                    view.ripples.push(ClickRipple {
-                                        local_x: lx,
-                                        local_y: ly,
-                                        is_right,
-                                        created_at: now,
-                                    });
-                                }
-                            }
-                            InputActivityEvent::KeyDown { label } => {
-                                view.keystrokes.push((label, now));
-                                trim_keystrokes_to_width(&mut view.keystrokes, view.region_size.0);
-                            }
-                        }
-                        view.ensure_animation_loop(cx);
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        Self {
-            region_origin: LogicalPoint::new(region_bounds.x, region_bounds.y),
-            region_size: (region_bounds.width as f32, region_bounds.height as f32),
-            ripples: Vec::new(),
-            keystrokes: Vec::new(),
-            animating: false,
-            _monitor: monitor,
-        }
-    }
-
-    fn ensure_animation_loop(&mut self, cx: &mut Context<Self>) {
-        if self.animating {
-            return;
-        }
-        self.animating = true;
-        let tick_ms = if crate::tokens::reduced_motion_enabled() {
-            150
-        } else {
-            16
-        };
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(tick_ms))
-                    .await;
-                let keep_going = this
-                    .update(cx, |view, cx| {
-                        let now = Instant::now();
-                        view.ripples.retain(|r| {
-                            now.duration_since(r.created_at).as_millis() < RIPPLE_DURATION_MS
-                        });
-                        view.keystrokes.retain(|(_, t)| {
-                            now.duration_since(*t).as_millis() < KEYSTROKE_DURATION_MS
-                        });
-                        cx.notify();
-                        let active = !view.ripples.is_empty() || !view.keystrokes.is_empty();
-                        if !active {
-                            view.animating = false;
-                        }
-                        active
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-}
-
-impl Render for RecordingEffectsView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
-        let reduced_motion = crate::tokens::reduced_motion_enabled();
-        let mut root = div().relative().size_full().overflow_hidden();
-
-        for ripple in &self.ripples {
-            let elapsed = now.duration_since(ripple.created_at).as_millis() as f32;
-            let t = (elapsed / RIPPLE_DURATION_MS as f32).clamp(0.0, 1.0);
-            let (radius, alpha, fill_alpha) = if reduced_motion {
-                (24.0, 210u32, 48u32)
-            } else {
-                let eased = 1.0 - (1.0 - t).powi(3);
-                (
-                    10.0 + eased * 32.0,
-                    ((1.0 - t) * 235.0) as u32,
-                    ((1.0 - t) * 70.0) as u32,
-                )
-            };
-            let rgb_base: u32 = if ripple.is_right { 0xF43F5E } else { 0x38BDF8 };
-            let ring_color = (rgb_base << 8) | alpha;
-            let fill_color = (rgb_base << 8) | fill_alpha;
-            let diameter = radius * 2.0;
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(px(ripple.local_x - radius))
-                    .top(px(ripple.local_y - radius))
-                    .w(px(diameter))
-                    .h(px(diameter))
-                    .rounded(px(radius))
-                    .border_2()
-                    .border_color(rgba(ring_color))
-                    .bg(rgba(fill_color)),
-            );
-        }
-
-        if !self.keystrokes.is_empty() {
-            let max_pill_w = max_keystroke_pill_width(self.region_size.0);
-            let available_w = (max_pill_w - KEYSTROKE_PILL_PAD_X * 2.0).max(24.0);
-
-            // Fade the entire frosted pill smoothly with the newest keystroke so
-            // it never pops out abruptly when the last key expires.
-            let newest_alpha = self
-                .keystrokes
-                .last()
-                .map_or(0.0, |(_, ts)| {
-                    let elapsed = now.duration_since(*ts).as_millis() as f32;
-                    keystroke_opacity(elapsed, reduced_motion)
-                })
-                .clamp(0.0, 1.0);
-
-            let bg_alpha = (newest_alpha * 0xE8 as f32).round() as u32;
-            let border_alpha = (newest_alpha * 0x2E as f32).round() as u32;
-            let pill_bg = 0x18181B00 | bg_alpha;
-            let pill_border = 0xFFFFFF00 | border_alpha;
-
-            // Compute total estimated width to apply a gentle left-edge fade when
-            // rapid typing fills the pill close to its width budget.
-            let total_est_w: f32 = self
-                .keystrokes
-                .iter()
-                .enumerate()
-                .map(|(i, (label, _))| {
-                    estimate_keystroke_width(label) + if i > 0 { KEYSTROKE_PILL_GAP } else { 0.0 }
-                })
-                .sum();
-            let near_capacity = self.keystrokes.len() >= 5 && total_est_w > available_w * 0.72;
-
-            let mut pill = div()
-                .max_w(px(max_pill_w))
-                .overflow_hidden()
-                .px(px(KEYSTROKE_PILL_PAD_X))
-                .py(px(7.0))
-                .rounded(px(10.0))
-                .bg(rgba(pill_bg))
-                .border_1()
-                .border_color(rgba(pill_border))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(KEYSTROKE_PILL_GAP));
-
-            for (idx, (label, ts)) in self.keystrokes.iter().enumerate() {
-                let elapsed = now.duration_since(*ts).as_millis() as f32;
-                let time_alpha = keystroke_opacity(elapsed, reduced_motion);
-                let edge_factor = if near_capacity {
-                    match idx {
-                        0 => 0.42,
-                        1 => 0.72,
-                        _ => 1.0,
-                    }
-                } else {
-                    1.0
-                };
-                let ink_alpha = ((time_alpha * edge_factor).clamp(0.0, 1.0) * 255.0).round() as u32;
-                let ink = 0xFAFAFA00 | ink_alpha;
-                pill = pill.child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_sm()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(rgba(ink))
-                        .child(label.clone()),
-                );
-            }
-
-            root = root.child(
-                div()
-                    .absolute()
-                    .bottom(px(22.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(pill),
-            );
-        }
-
-        root
-    }
-}
-
-/// Floating borderless Screen Recording control HUD.
-pub struct RecordingHudView {
-    active_recording: Arc<Mutex<Option<Box<dyn ActiveRecording>>>>,
-    options: RecordingOptions,
-    scale_factor: f64,
-    services: PlatformServices,
-    settings: SharedSettings,
-    started_at: Instant,
-    elapsed_secs: u64,
-    finalizing: bool,
-    error_message: Option<String>,
-    lang: ResolvedLanguage,
-    surface_theme: SurfaceTheme,
-    focus_handle: FocusHandle,
-    guide_window: Option<AnyWindowHandle>,
-    effects_window: Option<AnyWindowHandle>,
-    active: Arc<AtomicBool>,
-    startup_done: Arc<AtomicBool>,
-}
-
-impl Drop for RecordingHudView {
-    fn drop(&mut self) {
-        clear_active_recording_hud();
-        self.active.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = self.active_recording.lock()
-            && let Some(rec) = guard.take()
-        {
-            rec.cancel();
-        }
-    }
-}
-
-impl RecordingHudView {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        display_id: u32,
-        phys_rect: PhysicalRect,
-        scale_factor: f64,
-        options: RecordingOptions,
-        output_path: PathBuf,
-        services: PlatformServices,
-        settings: SharedSettings,
-        lang: ResolvedLanguage,
-        guide_window: Option<AnyWindowHandle>,
-        effects_window: Option<AnyWindowHandle>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let surface_theme = SurfaceTheme::resolve(settings.get().theme);
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let weak_close = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = weak_close.update(cx, |hud, cx| {
-                hud.active.store(false, Ordering::SeqCst);
-                clear_active_recording_hud();
-                if let Some(guide) = hud.guide_window.take() {
-                    let _ = guide.update(cx, |_, win, _| win.remove_window());
-                }
-                if let Some(effects) = hud.effects_window.take() {
-                    let _ = effects.update(cx, |_, win, _| win.remove_window());
-                }
-            });
-            true
-        });
-
-        let active_recording = Arc::new(Mutex::new(None));
-        let active = Arc::new(AtomicBool::new(true));
-        let startup_done = Arc::new(AtomicBool::new(false));
-
-        let view = Self {
-            active_recording: Arc::clone(&active_recording),
-            options,
-            scale_factor,
-            services: services.clone(),
-            settings,
-            started_at: Instant::now(),
-            elapsed_secs: 0,
-            finalizing: false,
-            error_message: None,
-            lang,
-            surface_theme,
-            focus_handle,
-            guide_window,
-            effects_window,
-            active: Arc::clone(&active),
-            startup_done: Arc::clone(&startup_done),
-        };
-
-        // Start native recording off the main thread right after HUD + guide exist
-        // so `excluding_windows` reliably excludes both Captr windows.
-        let recorder = Arc::clone(&services.recorder);
-        let rec_slot = Arc::clone(&active_recording);
-        let active_bg = Arc::clone(&active);
-        let startup_done_bg = Arc::clone(&startup_done);
-        let request = RecordingRequest {
-            display_id,
-            phys_rect,
-            scale_factor,
-            options,
-            output_path,
-            exclude_pid: Some(std::process::id() as i32),
-        };
-        cx.spawn(async move |weak, cx| {
-            let started = cx
-                .background_executor()
-                .spawn(async move { recorder.start_recording(request) })
-                .await;
-            match started {
-                Ok(handle) => {
-                    if active_bg.load(Ordering::Relaxed) {
-                        if let Ok(mut guard) = rec_slot.lock() {
-                            *guard = Some(handle);
-                        }
-                    } else {
-                        handle.cancel();
-                    }
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to start screen recording");
-                    let msg = err.to_string();
-                    let _ = weak.update(cx, |hud, cx| {
-                        hud.error_message = Some(msg);
-                        cx.notify();
-                    });
-                }
-            }
-            startup_done_bg.store(true, Ordering::Release);
-        })
-        .detach();
-
-        // 1-second UI duration ticker (0% wasted redraws between seconds).
-        let active_timer = Arc::clone(&active);
-        cx.spawn(async move |weak, cx| {
-            while active_timer.load(Ordering::Relaxed) {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let keep_going = weak
-                    .update(cx, |hud, cx| {
-                        if !hud.active.load(Ordering::Relaxed) || hud.finalizing {
-                            return false;
-                        }
-                        hud.elapsed_secs = hud.started_at.elapsed().as_secs();
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        view
-    }
-
-    fn close_guide_and_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active.store(false, Ordering::SeqCst);
-        if let Some(guide) = self.guide_window.take() {
-            let _ = guide.update(cx, |_, win, _| win.remove_window());
-        }
-        if let Some(effects) = self.effects_window.take() {
-            let _ = effects.update(cx, |_, win, _| win.remove_window());
-        }
-        window.remove_window();
-    }
-
-    fn stop_and_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.finalizing {
-            return;
-        }
-        self.finalizing = true;
-        if let Some(guide) = self.guide_window.take() {
-            let _ = guide.update(cx, |_, win, _| win.remove_window());
-        }
-        if let Some(effects) = self.effects_window.take() {
-            let _ = effects.update(cx, |_, win, _| win.remove_window());
-        }
-        cx.notify();
-
-        let rec_slot = Arc::clone(&self.active_recording);
-        let startup_done = Arc::clone(&self.startup_done);
-        let active_flag = Arc::clone(&self.active);
-        let hud_window = Window::window_handle(window);
-        let format = self.options.format;
-        let scale_factor = self.scale_factor;
-        let duration_secs = self.started_at.elapsed().as_secs().max(1);
-        let services = self.services.clone();
-        let settings = self.settings.clone();
-        let lang = self.lang;
-        cx.spawn(async move |weak, cx| {
-            // Wait briefly if the user pressed Stop while `start_recording`
-            // was still completing async ScreenCaptureKit setup.
-            let wait_start = Instant::now();
-            while !startup_done.load(Ordering::Acquire)
-                && wait_start.elapsed() < Duration::from_secs(3)
-            {
-                cx.background_executor()
-                    .timer(Duration::from_millis(40))
-                    .await;
-            }
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    active_flag.store(false, Ordering::SeqCst);
-                    let handle = rec_slot.lock().ok().and_then(|mut g| g.take());
-                    match handle {
-                        Some(rec) => rec.stop(),
-                        None => Ok(PathBuf::new()),
-                    }
-                })
-                .await;
-            match result {
-                Ok(path) if !path.as_os_str().is_empty() => {
-                    clear_active_recording_hud();
-                    let _ = hud_window.update(cx, |_, win, _| win.remove_window());
-                    tracing::info!(path = %path.display(), "screen recording finalized, opening preview");
-                    open_recording_preview(
-                        path,
-                        format,
-                        duration_secs,
-                        scale_factor,
-                        services,
-                        settings,
-                        lang,
-                        cx,
-                    );
-                }
-                Ok(_) => {
-                    clear_active_recording_hud();
-                    let _ = hud_window.update(cx, |_, win, _| win.remove_window());
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to finalize screen recording");
-                    let msg = err.to_string();
-                    let _ = weak.update(cx, |hud, cx| {
-                        hud.finalizing = false;
-                        hud.error_message = Some(msg);
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn cancel_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rec_slot = Arc::clone(&self.active_recording);
-        self.close_guide_and_hud(window, cx);
-        cx.background_executor()
-            .spawn(async move {
-                if let Ok(mut guard) = rec_slot.lock()
-                    && let Some(rec) = guard.take()
-                {
-                    rec.cancel();
-                }
-            })
-            .detach();
-    }
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let cmd = event.keystroke.modifiers.platform;
-        match event.keystroke.key.as_str() {
-            "escape" => self.cancel_and_close(window, cx),
-            "enter" => self.stop_and_save(window, cx),
-            "s" if cmd => self.stop_and_save(window, cx),
-            _ => {}
-        }
-    }
-}
-
-impl Focusable for RecordingHudView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for RecordingHudView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = strings(self.lang);
-        let theme = self.surface_theme;
-        let audio = self.options.effective_audio();
-
-        let has_err = self.error_message.is_some();
-        let err_tooltip = self.error_message.clone();
-        let status_label = if self.finalizing {
-            t.rec_saving.to_string()
-        } else if let Some(err) = &self.error_message {
-            format!("{}: {err}", t.rec_error_prefix)
-        } else {
-            format!(
-                "{} · {} · {}fps",
-                format_recording_duration(self.elapsed_secs),
-                self.options.format.label(),
-                self.options.fps
-            )
-        };
-
-        let mut status_el = div()
-            .id("rec-hud-status")
-            .font_family("Menlo")
-            .text_xs()
-            .text_color(if has_err {
-                rgba(0xF87171FF)
-            } else {
-                rgba(theme.ink_primary)
-            })
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .child(status_label);
-        if let Some(tip) = err_tooltip {
-            status_el =
-                status_el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
-        }
-
-        let mut left = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(px(8.0))
-                    .h(px(8.0))
-                    .rounded_full()
-                    .bg(rgba(0xEF4444FF)),
-            )
-            .child(status_el);
-
-        if audio.capture_system_audio {
-            left = left.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(rgba(theme.hover_bg))
-                    .text_size(px(10.0))
-                    .text_color(rgba(theme.ink_muted))
-                    .child("SYS"),
-            );
-        }
-        if audio.capture_microphone {
-            left = left.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(rgba(theme.hover_bg))
-                    .text_size(px(10.0))
-                    .text_color(rgba(theme.ink_muted))
-                    .child("MIC"),
-            );
-        }
-
-        div()
-            .id("captr-recording-hud")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .w_full()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(10.0))
-            .gap(px(8.0))
-            .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
-            .overflow_hidden()
-            .bg(rgba(theme.bg))
-            .border_1()
-            .border_color(rgba(theme.hairline))
-            .child(left)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("rec-cancel")
-                            .w(px(metrics::CAPSULE_BTN_SIZE))
-                            .h(px(metrics::CAPSULE_BTN_SIZE))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-                            .hover(move |s| s.bg(rgba(theme.hover_bg)))
-                            .active(move |s| s.bg(rgba(theme.press_bg)))
-                            .tooltip(move |window, cx| Tooltip::new(t.rec_cancel).build(window, cx))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cancel_and_close(window, cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path("icons/x.svg")
-                                    .size(px(14.0))
-                                    .text_color(rgba(theme.ink_primary)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("rec-stop")
-                            .h(px(metrics::CAPSULE_BTN_SIZE))
-                            .px(px(10.0))
-                            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-                            .bg(rgba(0xDC2626FF))
-                            .hover(|s| s.bg(rgba(0xEF4444FF)))
-                            .active(|s| s.bg(rgba(0xB91C1CFF)))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_xs()
-                            .text_color(rgba(0xFFFFFFFF))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.stop_and_save(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded(px(1.5))
-                                    .bg(rgba(0xFFFFFFFF)),
-                            )
-                            .child(t.rec_stop),
-                    ),
-            )
-    }
-}
+const HUD_WIDTH: f64 = 460.0;
+const HUD_HEIGHT: f64 = 44.0;
+const GUIDE_OUTSET: f64 = 2.0;
 
 /// Computes the global top-left rectangle for the floating Recording HUD
 /// positioned cleanly beneath (or above) the recorded selection.
@@ -880,181 +70,808 @@ pub fn compute_recording_hud_bounds(
     )
 }
 
-/// Spawns the recording region guide border + floating Recording HUD and starts
-/// hardware-accelerated MP4 or GIF recording.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_recording_hud(
-    display_id: u32,
-    phys_rect: PhysicalRect,
-    scale_factor: f64,
-    global_origin: LogicalPoint,
-    hud_bounds: LogicalRect,
-    options: RecordingOptions,
-    services: PlatformServices,
-    settings: SharedSettings,
-    lang: ResolvedLanguage,
-    cx: &mut AsyncApp,
-) {
-    let scale = scale_factor.max(1.0);
-    let guide_bounds = LogicalRect::new(
-        global_origin.x - 2.0,
-        global_origin.y - 2.0,
-        f64::from(phys_rect.width) / scale + 4.0,
-        f64::from(phys_rect.height) / scale + 4.0,
+/// Computes the global logical bounds of a recording session's region.
+#[must_use]
+fn session_global_region(session: &RecordingSession) -> LogicalRect {
+    LogicalRect::new(
+        session.display.bounds.x + session.region.x,
+        session.display.bounds.y + session.region.y,
+        session.region.width,
+        session.region.height,
+    )
+}
+
+/// Reactive host for active Screen Recording HUD, Effects Overlay, Region Guide,
+/// and post-recording Preview modal windows.
+pub fn recording_host(bridge: AppBridge) -> AnyElement {
+    let session_sig = bridge.recording_session_signal();
+
+    let active_session_id: Signal<Option<u64>> = signal(None);
+    let elapsed_secs: Signal<u64> = signal(0);
+    let pulse_on: Signal<bool> = signal(true);
+    let recording_error: Signal<Option<String>> = signal(None);
+    let finalizing_error: Signal<Option<String>> = signal(None);
+    let completed_recording: Signal<Option<CompletedRecording>> = signal(None);
+
+    // Initialize recording options & interactive effect toggles from the active
+    // session when present, falling back to Accessibility-aware defaults.
+    let initial_keys_enabled = bridge
+        .services
+        .as_ref()
+        .is_some_and(|svc| svc.permissions.accessibility_status() == PermissionStatus::Granted);
+    let initial_options = session_sig.get_untracked().map_or_else(
+        || RecordingOptions {
+            show_click_highlight: true,
+            show_keystrokes: initial_keys_enabled,
+            ..RecordingOptions::default()
+        },
+        |s| s.options,
     );
-    let guide_opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(
-            point(px(0.0), px(0.0)),
-            size(
-                px(guide_bounds.width as f32),
-                px(guide_bounds.height as f32),
-            ),
-        ))),
-        titlebar: None,
-        focus: false,
-        show: false,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..WindowOptions::default()
-    };
-    let overlay_ext = Arc::clone(&services.overlay);
-    let mut guide_raw: Option<RawWindowHandle> = None;
-    let guide_window: Option<AnyWindowHandle> = cx
-        .open_window(guide_opts, |window, cx| {
-            if let Ok(handle) = HasWindowHandle::window_handle(window) {
-                guide_raw = Some(handle.as_raw());
+    let show_click_highlight: Signal<bool> = signal(initial_options.show_click_highlight);
+    let show_keystrokes: Signal<bool> = signal(initial_options.show_keystrokes);
+    let options_sig: Signal<RecordingOptions> = signal(initial_options);
+
+    let active_handle: Arc<Mutex<Option<Box<dyn ActiveRecording>>>> = Arc::new(Mutex::new(None));
+    let startup_done = Arc::new(AtomicBool::new(false));
+    let active_flag = Arc::new(AtomicBool::new(false));
+    let started_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+
+    // Synchronize platform `ScreenRecorder` lifecycle with `bridge.recording_session_signal()`.
+    {
+        let bridge_eff = bridge.clone();
+        let handle_eff = Arc::clone(&active_handle);
+        let startup_eff = Arc::clone(&startup_done);
+        let active_eff = Arc::clone(&active_flag);
+        let started_eff = Arc::clone(&started_at);
+
+        effect(move || {
+            let session_opt = session_sig.get();
+            match session_opt {
+                Some(session) if session.is_recording => {
+                    if active_session_id.get_untracked() == Some(session.id) {
+                        return;
+                    }
+
+                    // Cancel any stale handle before starting a fresh session.
+                    if let Ok(mut guard) = handle_eff.lock()
+                        && let Some(prev) = guard.take()
+                    {
+                        bridge_eff.spawn_detached(async move {
+                            let _ = blocking(move || prev.cancel()).await;
+                        });
+                    }
+
+                    active_session_id.set(Some(session.id));
+                    options_sig.set(session.options);
+                    show_click_highlight.set(session.options.show_click_highlight);
+                    show_keystrokes.set(session.options.show_keystrokes);
+                    elapsed_secs.set(0);
+                    recording_error.set(None);
+                    finalizing_error.set(None);
+                    completed_recording.set(None);
+                    startup_eff.store(false, Ordering::Release);
+                    active_eff.store(true, Ordering::SeqCst);
+                    if let Ok(mut slot) = started_eff.lock() {
+                        *slot = Some(Instant::now());
+                    }
+
+                    let Some(services) = bridge_eff.services.clone() else {
+                        startup_eff.store(true, Ordering::Release);
+                        recording_error.set(Some("platform services unavailable".to_string()));
+                        return;
+                    };
+
+                    let scale = session.display.scale_factor.max(1.0);
+                    let phys_rect =
+                        display_local_to_physical(session.region, scale).unwrap_or(PhysicalRect {
+                            x: 0,
+                            y: 0,
+                            width: (session.region.width.max(16.0) * scale).round() as u32,
+                            height: (session.region.height.max(16.0) * scale).round() as u32,
+                        });
+
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let output_path = std::env::temp_dir()
+                        .join(format!("apus-recording-{ts}-{}.mp4", session.id));
+                    let options = session.options;
+                    let request = RecordingRequest {
+                        display_id: session.display.id,
+                        phys_rect,
+                        scale_factor: scale,
+                        options,
+                        output_path,
+                        exclude_pid: Some(std::process::id() as i32),
+                    };
+
+                    let recorder = Arc::clone(&services.recorder);
+                    let rec_slot = Arc::clone(&handle_eff);
+                    let active_bg = Arc::clone(&active_eff);
+                    let startup_bg = Arc::clone(&startup_eff);
+                    let my_session_id = session.id;
+
+                    bridge_eff.spawn_detached(async move {
+                        let started = blocking(move || recorder.start_recording(request)).await;
+                        match started {
+                            Ok(Ok(handle)) => {
+                                if active_bg.load(Ordering::Acquire)
+                                    && active_session_id.get_untracked() == Some(my_session_id)
+                                {
+                                    if let Ok(mut guard) = rec_slot.lock() {
+                                        *guard = Some(handle);
+                                    }
+                                } else {
+                                    let _ = blocking(move || handle.cancel()).await;
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                tracing::error!(error = %err, "failed to start screen recording");
+                                if active_session_id.get_untracked() == Some(my_session_id) {
+                                    recording_error.set(Some(err.to_string()));
+                                }
+                            }
+                            Err(join_err) => {
+                                tracing::error!(error = %join_err, "recording startup task failed");
+                                if active_session_id.get_untracked() == Some(my_session_id) {
+                                    recording_error.set(Some(join_err.to_string()));
+                                }
+                            }
+                        }
+                        startup_bg.store(true, Ordering::Release);
+                    });
+                }
+                Some(session) => {
+                    // `is_recording == false`: transition from Active -> Preview.
+                    if active_session_id.get_untracked() != Some(session.id) {
+                        return;
+                    }
+                    if !active_eff.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
+
+                    let rec_slot = Arc::clone(&handle_eff);
+                    let startup_wait = Arc::clone(&startup_eff);
+                    let duration_secs = started_eff
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .map_or(1, |t| t.elapsed().as_secs().max(1));
+                    let format = options_sig.get_untracked().format;
+                    let scale_factor = session.display.scale_factor.max(1.0);
+                    let my_session_id = session.id;
+                    let bridge_fin = bridge_eff.clone();
+
+                    bridge_eff.spawn_detached(async move {
+                        let wait_start = Instant::now();
+                        while !startup_wait.load(Ordering::Acquire)
+                            && wait_start.elapsed() < Duration::from_secs(3)
+                        {
+                            timer(Duration::from_millis(40)).await;
+                        }
+
+                        let result = blocking(move || {
+                            let handle = rec_slot.lock().ok().and_then(|mut g| g.take());
+                            match handle {
+                                Some(rec) => rec.stop(),
+                                None => Ok(PathBuf::new()),
+                            }
+                        })
+                        .await;
+
+                        if active_session_id.get_untracked() != Some(my_session_id) {
+                            if let Ok(Ok(orphan)) = result
+                                && !orphan.as_os_str().is_empty()
+                            {
+                                let _ = std::fs::remove_file(orphan);
+                            }
+                            return;
+                        }
+
+                        match result {
+                            Ok(Ok(path)) if !path.as_os_str().is_empty() => {
+                                tracing::info!(
+                                    path = %path.display(),
+                                    "screen recording finalized; opening NSH preview"
+                                );
+                                completed_recording.set(Some(CompletedRecording {
+                                    session_id: my_session_id,
+                                    temp_path: path,
+                                    format,
+                                    duration_secs,
+                                    scale_factor,
+                                }));
+                            }
+                            Ok(Ok(_)) => {
+                                bridge_fin.close_recording();
+                            }
+                            Ok(Err(err)) => {
+                                tracing::error!(error = %err, "failed to finalize screen recording");
+                                finalizing_error.set(Some(err.to_string()));
+                            }
+                            Err(join_err) => {
+                                tracing::error!(error = %join_err, "finalize recording task failed");
+                                finalizing_error.set(Some(join_err.to_string()));
+                            }
+                        }
+                    });
+                }
+                None => {
+                    if active_session_id.get_untracked().is_some() {
+                        active_session_id.set(None);
+                        active_eff.store(false, Ordering::SeqCst);
+                        completed_recording.set(None);
+                        recording_error.set(None);
+                        finalizing_error.set(None);
+                        if let Ok(mut guard) = handle_eff.lock()
+                            && let Some(rec) = guard.take()
+                        {
+                            bridge_eff.spawn_detached(async move {
+                                let _ = blocking(move || rec.cancel()).await;
+                            });
+                        }
+                    }
+                }
             }
-            cx.new(|_| RecordingGuideView)
-        })
-        .ok()
-        .map(Into::into);
-    if let Some(raw) = guide_raw {
-        let _ = overlay_ext.configure_window(
-            raw,
-            OverlayWindowMode::ScrollGuide {
-                bounds: guide_bounds,
-            },
-        );
+        });
     }
 
-    let effects_window: Option<AnyWindowHandle> =
-        if options.show_click_highlight || options.show_keystrokes {
-            let region_bounds = LogicalRect::new(
-                global_origin.x,
-                global_origin.y,
-                f64::from(phys_rect.width) / scale,
-                f64::from(phys_rect.height) / scale,
-            );
-            let effects_opts = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(
-                    point(px(0.0), px(0.0)),
-                    size(
-                        px(region_bounds.width as f32),
-                        px(region_bounds.height as f32),
-                    ),
-                ))),
-                titlebar: None,
-                focus: false,
-                show: false,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..WindowOptions::default()
-            };
-            let mut effects_raw: Option<RawWindowHandle> = None;
-            let svc_ref = services.clone();
-            let win: Option<AnyWindowHandle> = cx
-                .open_window(effects_opts, |window, cx| {
-                    if let Ok(handle) = HasWindowHandle::window_handle(window) {
-                        effects_raw = Some(handle.as_raw());
-                    }
-                    cx.new(|cx| {
-                        RecordingEffectsView::new(
-                            region_bounds,
-                            options.show_click_highlight,
-                            options.show_keystrokes,
-                            &svc_ref,
-                            cx,
-                        )
-                    })
-                })
-                .ok()
-                .map(Into::into);
-            if let Some(raw) = effects_raw {
-                let _ = overlay_ext.configure_window(
-                    raw,
-                    OverlayWindowMode::RecordingEffects {
-                        bounds: region_bounds,
-                    },
-                );
+    // 1-second timer updating elapsed duration & recording pulse dot while active.
+    {
+        let active_tick = Arc::clone(&active_flag);
+        let started_tick = Arc::clone(&started_at);
+        let tick_task = set_interval(Duration::from_millis(500), move || {
+            if !active_tick.load(Ordering::Acquire) {
+                return;
             }
-            win
-        } else {
-            None
-        };
+            if let Ok(guard) = started_tick.lock()
+                && let Some(start) = *guard
+            {
+                let secs = start.elapsed().as_secs();
+                if elapsed_secs.get_untracked() != secs {
+                    elapsed_secs.set(secs);
+                }
+            }
+            if !reduced_motion_enabled() {
+                pulse_on.update(|p| *p = !*p);
+            }
+        });
+        cleanup(move || tick_task.cancel());
+    }
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    // Always capture to a temporary hardware-encoded `.mp4`; when the user
-    // chose GIF (or switches to GIF in Preview), the preview window plays the
-    // MP4 natively at 60fps via `AVPlayerLayer` and pre-transcodes GIF off-thread.
-    let output_path = std::env::temp_dir().join(format!("captr-recording-{ts}.mp4"));
+    // Cancel any active recording handle if the host itself unmounts.
+    {
+        let handle_cleanup = Arc::clone(&active_handle);
+        let active_cleanup = Arc::clone(&active_flag);
+        cleanup(move || {
+            active_cleanup.store(false, Ordering::SeqCst);
+            if let Ok(mut guard) = handle_cleanup.lock()
+                && let Some(rec) = guard.take()
+            {
+                rec.cancel();
+            }
+        });
+    }
 
-    let hud_opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(
-            point(px(0.0), px(0.0)),
-            size(px(hud_bounds.width as f32), px(hud_bounds.height as f32)),
-        ))),
-        titlebar: None,
-        focus: true,
-        show: false,
-        kind: WindowKind::PopUp,
-        is_movable: true,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..WindowOptions::default()
-    };
-    let mut hud_raw: Option<RawWindowHandle> = None;
-    if let Ok(hud_handle) = cx.open_window(hud_opts, |window, cx| {
-        if let Ok(handle) = HasWindowHandle::window_handle(window) {
-            hud_raw = Some(handle.as_raw());
-        }
-        cx.new(|cx| {
-            RecordingHudView::new(
-                display_id,
-                phys_rect,
-                scale_factor,
-                options,
-                output_path,
-                services,
-                settings,
-                lang,
-                guide_window,
-                effects_window,
-                window,
-                cx,
+    let bridge_guide = bridge.clone();
+    let bridge_effects = bridge.clone();
+    let bridge_hud = bridge.clone();
+    let bridge_preview = bridge.clone();
+
+    view()
+        // 1. Active Recording: Click-through Region Guide Border (`WindowKind::Overlay`)
+        .child(when(
+            move || session_sig.get().is_some_and(|s| s.is_recording),
+            move || {
+                let Some(session) = session_sig.get_untracked() else {
+                    return view().into_element();
+                };
+                let _ = &bridge_guide;
+                region_guide_window(session.id, session_global_region(&session))
+            },
+        ))
+        // 2. Active Recording: Click-through Effects Overlay (Ripples + Keystroke HUD)
+        .child(when(
+            move || {
+                session_sig.get().is_some_and(|s| s.is_recording)
+                    && (show_click_highlight.get() || show_keystrokes.get())
+            },
+            move || {
+                let Some(session) = session_sig.get_untracked() else {
+                    return view().into_element();
+                };
+                recording_effects_window(
+                    session.id,
+                    session_global_region(&session),
+                    show_click_highlight,
+                    show_keystrokes,
+                    bridge_effects.clone(),
+                )
+            },
+        ))
+        // 3. Active Recording: Draggable Floating Control Capsule (`WindowKind::Panel`)
+        .child(when(
+            move || session_sig.get().is_some_and(|s| s.is_recording),
+            move || {
+                let Some(session) = session_sig.get_untracked() else {
+                    return view().into_element();
+                };
+                floating_hud_window(
+                    &session,
+                    bridge_hud.clone(),
+                    elapsed_secs,
+                    pulse_on,
+                    recording_error,
+                    options_sig,
+                    show_click_highlight,
+                    show_keystrokes,
+                )
+            },
+        ))
+        // 4. Post-Recording Preview Modal (`WindowKind::Normal`)
+        .child(when(
+            move || session_sig.get().is_some_and(|s| !s.is_recording),
+            move || {
+                let Some(session) = session_sig.get_untracked() else {
+                    return view().into_element();
+                };
+                recording_preview_window(
+                    session.id,
+                    bridge_preview.clone(),
+                    completed_recording,
+                    finalizing_error,
+                )
+            },
+        ))
+        .into_element()
+}
+
+/// Renders the click-through red-accent recording region guide frame.
+fn region_guide_window(session_id: u64, global_region: LogicalRect) -> AnyElement {
+    let attrs = crate::window_presets::passive_hud_overlay(WindowLevel::Floating);
+
+    let x = (global_region.x - GUIDE_OUTSET) as f32;
+    let y = (global_region.y - GUIDE_OUTSET) as f32;
+    let w = (global_region.width + GUIDE_OUTSET * 2.0).max(4.0) as f32;
+    let h = (global_region.height + GUIDE_OUTSET * 2.0).max(4.0) as f32;
+
+    desktop_window()
+        .id(format!("apus-recording-guide-{session_id}"))
+        .kind(WindowKind::Overlay)
+        .default_position(WindowPosition::At(point(px(x), px(y))))
+        .default_size(size(px(w), px(h)))
+        .attributes(attrs)
+        .content(move || {
+            view()
+                .size_full()
+                .border_2()
+                .border_color(rgba(0xEF4444FF))
+                .rounded(px(2.0))
+        })
+        .into_element()
+}
+
+/// Renders the draggable borderless Floating Control Capsule (`WindowKind::Panel`).
+#[allow(clippy::too_many_arguments)]
+fn floating_hud_window(
+    session: &RecordingSession,
+    bridge: AppBridge,
+    elapsed_secs: Signal<u64>,
+    pulse_on: Signal<bool>,
+    recording_error: Signal<Option<String>>,
+    options_sig: Signal<RecordingOptions>,
+    show_click_highlight: Signal<bool>,
+    show_keystrokes: Signal<bool>,
+) -> AnyElement {
+    let hud_bounds = compute_recording_hud_bounds(session.display.bounds, session.region);
+
+    let attrs = crate::window_presets::floating_panel(false);
+
+    let initial_options = session.options;
+    let bridge_close = bridge.clone();
+    let bridge_content = bridge.clone();
+
+    desktop_window()
+        .id(format!("apus-recording-hud-{}", session.id))
+        .kind(WindowKind::Panel)
+        .default_position(WindowPosition::At(point(
+            px(hud_bounds.x as f32),
+            px(hud_bounds.y as f32),
+        )))
+        .default_size(size(
+            px(hud_bounds.width as f32),
+            px(hud_bounds.height as f32),
+        ))
+        .attributes(attrs)
+        .on_open_change(move |e| {
+            if !e.open {
+                bridge_close.close_recording();
+            }
+        })
+        .content(move || {
+            hud_capsule_content(
+                bridge_content.clone(),
+                initial_options,
+                elapsed_secs,
+                pulse_on,
+                recording_error,
+                options_sig,
+                show_click_highlight,
+                show_keystrokes,
             )
         })
-    }) {
-        register_active_recording_hud(hud_handle.into());
+        .into_element()
+}
+
+/// Renders the floating Recording HUD capsule content (directly mountable in headless tests).
+#[must_use]
+pub fn recording_hud_content(bridge: AppBridge, initial_options: RecordingOptions) -> AnyElement {
+    let elapsed_secs = signal(0u64);
+    let pulse_on = signal(true);
+    let recording_error: Signal<Option<String>> = signal(None);
+    let options_sig = signal(initial_options);
+    let show_click_highlight = signal(initial_options.show_click_highlight);
+    let show_keystrokes = signal(initial_options.show_keystrokes);
+    hud_capsule_content(
+        bridge,
+        initial_options,
+        elapsed_secs,
+        pulse_on,
+        recording_error,
+        options_sig,
+        show_click_highlight,
+        show_keystrokes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hud_capsule_content(
+    bridge: AppBridge,
+    initial_options: RecordingOptions,
+    elapsed_secs: Signal<u64>,
+    pulse_on: Signal<bool>,
+    recording_error: Signal<Option<String>>,
+    options_sig: Signal<RecordingOptions>,
+    show_click_highlight: Signal<bool>,
+    show_keystrokes: Signal<bool>,
+) -> AnyElement {
+    // Window-scoped keyboard shortcuts for the active HUD.
+    {
+        let b = bridge.clone();
+        on_key("escape", move |_| b.close_recording());
     }
-    if let Some(raw) = hud_raw {
-        let _ = overlay_ext.configure_window(
-            raw,
-            OverlayWindowMode::SmartPin {
-                bounds: Some(hud_bounds),
-                opacity: 1.0,
-                make_key: true,
-            },
+    {
+        let b = bridge.clone();
+        on_key("enter", move |_| b.stop_recording());
+    }
+    {
+        let b = bridge.clone();
+        on_key("mod+s", move |_| b.stop_recording());
+    }
+
+    let settings_sig = bridge.settings_signal();
+    let theme_pref = bridge.theme_pref_signal();
+    let hud_notice: Signal<Option<String>> = signal(None);
+    let b_keys = bridge.clone();
+    let b_cancel_btn = bridge.clone();
+    let b_stop = bridge.clone();
+    let owner = nsh_core::prelude::Owner::current();
+
+    let audio = initial_options.effective_audio();
+
+    // Left cluster: red pulse dot + elapsed MM:SS timer & format + audio badges.
+    let mut left_cluster = view()
+        .flex_1()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .min_w_0()
+        .overflow_hidden()
+        .child(view().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(move || {
+            if pulse_on.get() || reduced_motion_enabled() {
+                SurfaceTheme::hsla(0xEF4444FF)
+            } else {
+                SurfaceTheme::hsla(0xEF444466)
+            }
+        }))
+        .child(
+            text(move || {
+                let lang = resolve_language(settings_sig.get().language);
+                let t = strings(lang);
+                if let Some(err) = recording_error.get() {
+                    format!("{}: {err}", t.rec_error_prefix)
+                } else if let Some(note) = hud_notice.get() {
+                    note
+                } else {
+                    let opts = options_sig.get();
+                    format!(
+                        "{} · {} · {}fps",
+                        format_recording_duration(elapsed_secs.get()),
+                        opts.format.label(),
+                        opts.fps
+                    )
+                }
+            })
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || {
+                if recording_error.get().is_some() {
+                    SurfaceTheme::hsla(0xF87171FF)
+                } else if hud_notice.get().is_some() {
+                    SurfaceTheme::hsla(0xF59E0BFF)
+                } else {
+                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
+                }
+            })
+            .whitespace_nowrap(),
+        );
+
+    if audio.capture_system_audio {
+        left_cluster = left_cluster.child(
+            view()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hover_bg))
+                .child(text("SYS").text_xs().text_color(move || {
+                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_muted)
+                })),
         );
     }
+
+    if audio.capture_microphone {
+        left_cluster = left_cluster.child(
+            view()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hover_bg))
+                .child(text("MIC").text_xs().text_color(move || {
+                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_muted)
+                })),
+        );
+    }
+
+    // Effects quick-toggles (Click Ripples / Keystroke HUD)
+    let clicks_toggle = view().window_drag(false).child(
+        button()
+            .test_id("rec-hud-clicks")
+            .selected(show_click_highlight)
+            .tooltip(text(move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).rec_click_highlight
+            }))
+            .on_press(move || {
+                let next = !show_click_highlight.get_untracked();
+                show_click_highlight.set(next);
+                options_sig.update(|o| o.show_click_highlight = next);
+            })
+            .h(px(metrics::CAPSULE_BTN_SIZE))
+            .px(px(7.0))
+            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+            .bg(move || {
+                let t = SurfaceTheme::resolve(theme_pref.get());
+                if show_click_highlight.get() {
+                    SurfaceTheme::hsla(t.active_bg)
+                } else {
+                    SurfaceTheme::hsla(t.hover_bg)
+                }
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(reactive_icon(ICON_CLICK, 12.0, move || {
+                let t = SurfaceTheme::resolve(theme_pref.get());
+                if show_click_highlight.get() {
+                    SurfaceTheme::hsla(t.ink_strong)
+                } else {
+                    SurfaceTheme::hsla(t.ink_muted)
+                }
+            }))
+            .child(
+                text(move || {
+                    let lang = resolve_language(settings_sig.get().language);
+                    strings(lang).rec_click_highlight
+                })
+                .text_xs()
+                .text_color(move || {
+                    let t = SurfaceTheme::resolve(theme_pref.get());
+                    if show_click_highlight.get() {
+                        SurfaceTheme::hsla(t.ink_strong)
+                    } else {
+                        SurfaceTheme::hsla(t.ink_muted)
+                    }
+                }),
+            ),
+    );
+
+    let b_keys_tip = b_keys.clone();
+    let keys_toggle = view().window_drag(false).child(
+        button()
+            .test_id("rec-hud-keys")
+            .selected(show_keystrokes)
+            .tooltip(text(move || {
+                let lang = resolve_language(settings_sig.get().language);
+                let t = strings(lang);
+                let ax_ok = b_keys_tip.services.as_ref().is_none_or(|svc| {
+                    svc.permissions.accessibility_status() == PermissionStatus::Granted
+                });
+                if ax_ok {
+                    t.rec_keystrokes
+                } else {
+                    t.rec_keystrokes_denied
+                }
+            }))
+            .on_press(move || {
+                if show_keystrokes.get_untracked() {
+                    show_keystrokes.set(false);
+                    options_sig.update(|o| o.show_keystrokes = false);
+                    hud_notice.set(None);
+                    return;
+                }
+                if let Some(services) = b_keys.services.clone()
+                    && services.permissions.accessibility_status() != PermissionStatus::Granted
+                {
+                    let lang = resolve_language(settings_sig.get_untracked().language);
+                    hud_notice.set(Some(strings(lang).rec_keystrokes_denied.to_string()));
+                    let services_bg = Arc::clone(&services.permissions);
+                    b_keys.spawn_detached(async move {
+                        let res = blocking(move || services_bg.request_accessibility()).await;
+                        if owner.is_live() && matches!(res, Ok(Ok(()))) {
+                            show_keystrokes.set(true);
+                            options_sig.update(|o| o.show_keystrokes = true);
+                            hud_notice.set(None);
+                        } else {
+                            timer(Duration::from_secs(4)).await;
+                            if owner.is_live() {
+                                hud_notice.set(None);
+                            }
+                        }
+                    });
+                    return;
+                }
+                show_keystrokes.set(true);
+                options_sig.update(|o| o.show_keystrokes = true);
+                hud_notice.set(None);
+            })
+            .h(px(metrics::CAPSULE_BTN_SIZE))
+            .px(px(7.0))
+            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+            .bg(move || {
+                let t = SurfaceTheme::resolve(theme_pref.get());
+                if show_keystrokes.get() {
+                    SurfaceTheme::hsla(t.active_bg)
+                } else {
+                    SurfaceTheme::hsla(t.hover_bg)
+                }
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(reactive_icon(ICON_KEYBOARD, 12.0, move || {
+                let t = SurfaceTheme::resolve(theme_pref.get());
+                if show_keystrokes.get() {
+                    SurfaceTheme::hsla(t.ink_strong)
+                } else {
+                    SurfaceTheme::hsla(t.ink_muted)
+                }
+            }))
+            .child(
+                text(move || {
+                    let lang = resolve_language(settings_sig.get().language);
+                    strings(lang).rec_keystrokes
+                })
+                .text_xs()
+                .text_color(move || {
+                    let t = SurfaceTheme::resolve(theme_pref.get());
+                    if show_keystrokes.get() {
+                        SurfaceTheme::hsla(t.ink_strong)
+                    } else {
+                        SurfaceTheme::hsla(t.ink_muted)
+                    }
+                }),
+            ),
+    );
+
+    // Cancel & Stop action buttons
+    let cancel_btn = view().window_drag(false).child(
+        button()
+            .test_id("rec-hud-cancel")
+            .accessibility_label(move || {
+                let lang = resolve_language(settings_sig.get().language);
+                Some(nsh_core::prelude::SharedString::from(
+                    strings(lang).rec_cancel,
+                ))
+            })
+            .tooltip(text(move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).rec_cancel
+            }))
+            .on_press(move || b_cancel_btn.close_recording())
+            .w(px(metrics::CAPSULE_BTN_SIZE))
+            .h(px(metrics::CAPSULE_BTN_SIZE))
+            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+            .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hover_bg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(reactive_icon(ICON_CLOSE, 14.0, move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
+            })),
+    );
+
+    let stop_btn = view().window_drag(false).child(
+        button()
+            .test_id("rec-hud-stop")
+            .tooltip(text(move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).rec_stop
+            }))
+            .on_press(move || b_stop.stop_recording())
+            .h(px(metrics::CAPSULE_BTN_SIZE))
+            .px(px(10.0))
+            .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+            .bg(rgba(0xDC2626FF))
+            .hover(|s| s.bg(rgba(0xEF4444FF)))
+            .active(|s| s.bg(rgba(0xB91C1CFF)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                view()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded(px(1.5))
+                    .bg(rgba(0xFFFFFFFF)),
+            )
+            .child(
+                text(move || {
+                    let lang = resolve_language(settings_sig.get().language);
+                    strings(lang).rec_stop
+                })
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgba(0xFFFFFFFF)),
+            ),
+    );
+
+    view()
+        .size_full()
+        .window_drag(true)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(10.0))
+        .gap(px(8.0))
+        .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
+        .overflow_hidden()
+        .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).bg))
+        .border_1()
+        .border_color(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hairline))
+        .style_with(move |s| {
+            s.shadow(floating_capsule_shadow_for(
+                SurfaceTheme::resolve(theme_pref.get()).is_dark,
+            ))
+        })
+        .child(left_cluster)
+        .child(
+            view()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(clicks_toggle)
+                .child(keys_toggle)
+                .child(cancel_btn)
+                .child(stop_btn),
+        )
+        .into_element()
 }
 
 #[cfg(test)]
@@ -1062,36 +879,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keystroke_pill_width_respects_region_ratio_and_absolute_cap() {
-        assert!((max_keystroke_pill_width(1440.0) - KEYSTROKE_PILL_MAX_ABS_W).abs() < f32::EPSILON);
-        assert!((max_keystroke_pill_width(500.0) - 400.0).abs() < f32::EPSILON);
-        assert!((max_keystroke_pill_width(100.0) - 80.0).abs() < f32::EPSILON);
+    fn hud_bounds_prefer_below_selection_and_stay_within_display() {
+        let display = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
+        let sel = LogicalRect::new(200.0, 150.0, 600.0, 400.0);
+        let hud = compute_recording_hud_bounds(display, sel);
+        assert!((hud.width - HUD_WIDTH).abs() < f64::EPSILON);
+        assert!((hud.height - HUD_HEIGHT).abs() < f64::EPSILON);
+        assert!((hud.y - (sel.max_y() + 10.0)).abs() < f64::EPSILON);
+        assert!(hud.x >= 8.0 && hud.max_x() <= display.width - 8.0);
     }
 
     #[test]
-    fn trim_keystrokes_keeps_more_than_three_and_fits_width_budget() {
-        let now = Instant::now();
-        let mut keys: Vec<(String, Instant)> = (0..30).map(|i| (format!("K{i}"), now)).collect();
-        trim_keystrokes_to_width(&mut keys, 1280.0);
-        // Should retain significantly more than the old 3-key limit on a wide region.
-        assert!(keys.len() > 8);
-        assert_eq!(keys.last().map(|(s, _)| s.as_str()), Some("K29"));
-
-        // Narrower region trims to fewer keys while keeping the newest key.
-        let mut narrow_keys: Vec<(String, Instant)> =
-            (0..20).map(|i| (format!("⌘{i}"), now)).collect();
-        trim_keystrokes_to_width(&mut narrow_keys, 240.0);
-        assert!(narrow_keys.len() < keys.len());
-        assert_eq!(narrow_keys.last().map(|(s, _)| s.as_str()), Some("⌘19"));
-    }
-
-    #[test]
-    fn keystroke_opacity_fades_smoothly_to_zero() {
-        assert!((keystroke_opacity(0.0, false) - 1.0).abs() < f32::EPSILON);
-        assert!((keystroke_opacity(1_200.0, false) - 1.0).abs() < f32::EPSILON);
-        let mid = keystroke_opacity(1_525.0, false);
-        assert!(mid > 0.0 && mid < 1.0);
-        assert!((keystroke_opacity(1_800.0, false) - 0.0).abs() < f32::EPSILON);
-        assert!((keystroke_opacity(1_525.0, true) - 1.0).abs() < f32::EPSILON);
+    fn hud_bounds_flip_above_selection_when_near_bottom_edge() {
+        let display = LogicalRect::new(100.0, 50.0, 1440.0, 900.0);
+        let sel = LogicalRect::new(200.0, 600.0, 600.0, 280.0);
+        let hud = compute_recording_hud_bounds(display, sel);
+        assert!((hud.y - (display.y + sel.y - HUD_HEIGHT - 10.0)).abs() < f64::EPSILON);
     }
 }

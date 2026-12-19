@@ -3,8 +3,9 @@
 
 use std::sync::OnceLock;
 
-use captr_core::settings::{
-    LanguagePreference, ResolvedLanguage, SaveLocation, ThemePreference, ToolbarToolId,
+use apus_core::settings::{
+    CaptureColorProfile, LanguagePreference, ResolvedLanguage, SaveLocation, ThemePreference,
+    ToolbarToolId,
 };
 
 static SYSTEM_LOCALE: OnceLock<Option<String>> = OnceLock::new();
@@ -13,7 +14,7 @@ static SYSTEM_LOCALE: OnceLock<Option<String>> = OnceLock::new();
 /// language (`NSLocale::preferredLanguages` on macOS, falling back to `LC_ALL` / `LANG`).
 #[must_use]
 pub fn resolve_language(pref: LanguagePreference) -> ResolvedLanguage {
-    let locale = SYSTEM_LOCALE.get_or_init(captr_platform::system_locale);
+    let locale = SYSTEM_LOCALE.get_or_init(apus_platform::system_locale);
     pref.resolve_with_locale(locale.as_deref())
 }
 
@@ -129,6 +130,9 @@ pub struct Strings {
     pub pin_ocr_loading: &'static str,
     pub pin_no_text: &'static str,
     pub pin_copied_image: &'static str,
+    pub pin_reset_transform: &'static str,
+    pub tray_fix_pins: &'static str,
+    pub toast_pins_recovered: &'static str,
 
     // Screen Recording
     pub record_shortcut: &'static str,
@@ -191,10 +195,43 @@ pub struct Strings {
     pub tip_move_down: &'static str,
     pub rec_error_prefix: &'static str,
     pub scroll_export_failed: &'static str,
+    pub preview_reveal: &'static str,
+    pub preview_quality: &'static str,
+    pub preview_quality_orig: &'static str,
+    pub preview_save_as: &'static str,
+    pub prefs_copied_dir: &'static str,
+    pub color_profile_label: &'static str,
+    pub color_profile_desc: &'static str,
+    pub color_profile_srgb: &'static str,
+    pub color_profile_p3: &'static str,
+
+    // Tray menu
+    pub tray_capture_area: &'static str,
+    pub tray_record_screen: &'static str,
+    pub tray_preferences: &'static str,
+    pub tray_check_updates: &'static str,
+    pub tray_quit: &'static str,
+
+    // Scroll capture HUD
+    pub scroll_done: &'static str,
+    pub scroll_pause_tip: &'static str,
+    pub scroll_resume_tip: &'static str,
+    pub scroll_status_scrolling: &'static str,
+    pub scroll_status_paused: &'static str,
+    pub scroll_status_ready: &'static str,
+    pub scroll_waiting_hint: &'static str,
+
+    // Overlay toolbar OCR & close
+    pub ocr_select_all_short: &'static str,
+    pub ocr_deselect_short: &'static str,
+    pub ocr_select_all_tip: &'static str,
+    pub ocr_deselect_all_tip: &'static str,
+    pub close_overlay_tip: &'static str,
+    pub exit_ocr_tip: &'static str,
 }
 
 const EN: Strings = Strings {
-    prefs_window_title: "Captr Preferences",
+    prefs_window_title: "Apus Preferences",
     prefs_subtitle: "Fast desktop screenshot & OCR",
     nav_general: "General",
     nav_toolbar: "Toolbar",
@@ -227,7 +264,7 @@ const EN: Strings = Strings {
     save_pictures: "Pictures",
     save_downloads: "Downloads",
     screen_recording: "Screen Recording",
-    screen_recording_desc: "Required for ScreenCaptureKit & window snap (relaunch Captr after granting)",
+    screen_recording_desc: "Required for ScreenCaptureKit & window snap (relaunch Apus after granting)",
     ui_element_snap: "UI-Element Smart Snap",
     ui_element_snap_desc: "Optional AXUIElement control snap (degrades cleanly)",
     badge_granted: "Granted",
@@ -300,6 +337,9 @@ const EN: Strings = Strings {
     pin_ocr_loading: "OCR…",
     pin_no_text: "No text detected",
     pin_copied_image: "Copied image",
+    pin_reset_transform: "Reset 100%",
+    tray_fix_pins: "Fix Unresponsive Pins",
+    toast_pins_recovered: "Recovered unresponsive pins",
 
     record_shortcut: "Record shortcut",
     record_shortcut_desc: "Global hotkey to start screen recording",
@@ -326,26 +366,26 @@ const EN: Strings = Strings {
     rec_trim_reset: "Reset trim",
 
     launch_at_login: "Launch at login",
-    launch_at_login_desc: "Start Captr automatically in the menu bar when you log in",
+    launch_at_login_desc: "Start Apus automatically in the menu bar when you log in",
     updates_label: "Updates",
     btn_check_updates: "Check for updates",
     updates_checking: "Checking…",
     updates_up_to_date: "You're up to date",
     btn_copy_brew: "Copy brew upgrade",
     btn_open_release: "Release page",
-    updates_brew_copied: "Copied `brew upgrade --cask captr`",
+    updates_brew_copied: "Copied `brew upgrade --cask apus`",
     btn_update_now: "Download & install",
     btn_cancel_update: "Cancel",
     updates_downloading: "Downloading",
     updates_verifying: "Verifying…",
     updates_installing: "Installing and restarting…",
     updates_failed_hint: "Update failed. You can install manually from the release page.",
-    perm_stale_hint: "Enabled in System Settings but still not detected? The entry may belong to an older build. Reset it, grant again, then restart Captr.",
+    perm_stale_hint: "Enabled in System Settings but still not detected? The entry may belong to an older build. Reset it, grant again, then restart Apus.",
     btn_reset_permissions: "Reset permissions",
-    btn_restart_app: "Restart Captr",
-    perm_reset_done: "Permissions reset. Grant again, then restart Captr.",
+    btn_restart_app: "Restart Apus",
+    perm_reset_done: "Permissions reset. Grant again, then restart Apus.",
     perm_reset_failed: "Could not reset permissions",
-    restart_unavailable: "Restart is only available from the installed app. Please relaunch Captr manually.",
+    restart_unavailable: "Restart is only available from the installed app. Please relaunch Apus manually.",
     diagnostics_label: "Diagnostics",
     diagnostics_desc: "Send anonymous crash & error reports (never screenshots, OCR text, or paths)",
     btn_export_logs: "Export logs",
@@ -360,10 +400,40 @@ const EN: Strings = Strings {
     tip_move_down: "Move down",
     rec_error_prefix: "Recording failed",
     scroll_export_failed: "Export failed",
+    preview_reveal: "Reveal",
+    preview_quality: "Quality",
+    preview_quality_orig: "Orig",
+    preview_save_as: "Save As… (⇧⌘S)",
+    prefs_copied_dir: "Copied",
+    color_profile_label: "Color profile",
+    color_profile_desc: "Display P3 preserves wide-gamut colors with an embedded ICC profile",
+    color_profile_srgb: "sRGB",
+    color_profile_p3: "Display P3",
+
+    tray_capture_area: "Capture Area",
+    tray_record_screen: "Record Screen",
+    tray_preferences: "Preferences…",
+    tray_check_updates: "Check for Updates…",
+    tray_quit: "Quit Apus",
+
+    scroll_done: "Done",
+    scroll_pause_tip: "Pause (Space)",
+    scroll_resume_tip: "Resume (Space)",
+    scroll_status_scrolling: "Scrolling",
+    scroll_status_paused: "Paused",
+    scroll_status_ready: "Ready",
+    scroll_waiting_hint: "Scroll inside the blue frame…",
+
+    ocr_select_all_short: "All",
+    ocr_deselect_short: "Deselect",
+    ocr_select_all_tip: "Select All (Cmd+A)",
+    ocr_deselect_all_tip: "Deselect All",
+    close_overlay_tip: "Close (Esc)",
+    exit_ocr_tip: "Exit OCR (Esc)",
 };
 
 const ZH_CN: Strings = Strings {
-    prefs_window_title: "Captr 偏好设置",
+    prefs_window_title: "Apus 偏好设置",
     prefs_subtitle: "极速原生截图、OCR 与悬浮贴图",
     nav_general: "通用",
     nav_toolbar: "工具栏",
@@ -396,7 +466,7 @@ const ZH_CN: Strings = Strings {
     save_pictures: "图片",
     save_downloads: "下载",
     screen_recording: "屏幕录制权限",
-    screen_recording_desc: "ScreenCaptureKit 截屏与窗口吸附所需（授权后需重启 Captr 生效）",
+    screen_recording_desc: "ScreenCaptureKit 截屏与窗口吸附所需（授权后需重启 Apus 生效）",
     ui_element_snap: "控件级智能吸附",
     ui_element_snap_desc: "可选 AXUIElement 控件吸附（未授权自动降级）",
     badge_granted: "已授权",
@@ -469,6 +539,9 @@ const ZH_CN: Strings = Strings {
     pin_ocr_loading: "识别中…",
     pin_no_text: "未检测到文字",
     pin_copied_image: "已复制图片",
+    pin_reset_transform: "重置 100%",
+    tray_fix_pins: "修复无响应贴图",
+    toast_pins_recovered: "已修复无响应贴图",
 
     record_shortcut: "录屏快捷键",
     record_shortcut_desc: "随时唤起区域/窗口录屏的全局快捷键",
@@ -495,26 +568,26 @@ const ZH_CN: Strings = Strings {
     rec_trim_reset: "重置裁剪",
 
     launch_at_login: "登录时启动",
-    launch_at_login_desc: "开机登录后自动在菜单栏启动 Captr",
+    launch_at_login_desc: "开机登录后自动在菜单栏启动 Apus",
     updates_label: "软件更新",
     btn_check_updates: "检查更新",
     updates_checking: "正在检查…",
     updates_up_to_date: "已是最新版本",
     btn_copy_brew: "复制 brew 升级命令",
     btn_open_release: "打开发布页",
-    updates_brew_copied: "已复制 `brew upgrade --cask captr`",
+    updates_brew_copied: "已复制 `brew upgrade --cask apus`",
     btn_update_now: "下载并安装",
     btn_cancel_update: "取消",
     updates_downloading: "正在下载",
     updates_verifying: "正在校验…",
     updates_installing: "正在安装并重启…",
     updates_failed_hint: "更新失败，可前往发布页手动安装。",
-    perm_stale_hint: "系统设置里已开启却仍提示未授权？可能是旧版本留下的授权记录。请重置后重新授权，再重启 Captr。",
+    perm_stale_hint: "系统设置里已开启却仍提示未授权？可能是旧版本留下的授权记录。请重置后重新授权，再重启 Apus。",
     btn_reset_permissions: "重置授权",
-    btn_restart_app: "重启 Captr",
-    perm_reset_done: "已重置授权。请重新授权，然后重启 Captr。",
+    btn_restart_app: "重启 Apus",
+    perm_reset_done: "已重置授权。请重新授权，然后重启 Apus。",
     perm_reset_failed: "重置授权失败",
-    restart_unavailable: "仅已安装的应用支持自动重启，请手动重新打开 Captr。",
+    restart_unavailable: "仅已安装的应用支持自动重启，请手动重新打开 Apus。",
     diagnostics_label: "诊断与日志",
     diagnostics_desc: "发送匿名崩溃与错误日志（绝不上报截图、OCR 文字或个人路径）",
     btn_export_logs: "导出诊断日志",
@@ -529,6 +602,36 @@ const ZH_CN: Strings = Strings {
     tip_move_down: "下移",
     rec_error_prefix: "录制失败",
     scroll_export_failed: "保存失败",
+    preview_reveal: "在访达中显示",
+    preview_quality: "画质",
+    preview_quality_orig: "原画",
+    preview_save_as: "另存为… (⇧⌘S)",
+    prefs_copied_dir: "已复制",
+    color_profile_label: "色彩配置",
+    color_profile_desc: "Display P3 会嵌入广色域 ICC 配置文件（sRGB 跨设备兼容性最好）",
+    color_profile_srgb: "sRGB",
+    color_profile_p3: "Display P3",
+
+    tray_capture_area: "截取区域",
+    tray_record_screen: "录制屏幕",
+    tray_preferences: "偏好设置…",
+    tray_check_updates: "检查更新…",
+    tray_quit: "退出 Apus",
+
+    scroll_done: "完成",
+    scroll_pause_tip: "暂停 (空格)",
+    scroll_resume_tip: "继续 (空格)",
+    scroll_status_scrolling: "滚动中",
+    scroll_status_paused: "已暂停",
+    scroll_status_ready: "已完成",
+    scroll_waiting_hint: "请在蓝色框内滚动…",
+
+    ocr_select_all_short: "全选",
+    ocr_deselect_short: "取消全选",
+    ocr_select_all_tip: "全选 (Cmd+A)",
+    ocr_deselect_all_tip: "取消全选",
+    close_overlay_tip: "关闭 (Esc)",
+    exit_ocr_tip: "退出 OCR (Esc)",
 };
 
 /// Returns the static localized [`Strings`] table for `lang`.
@@ -568,6 +671,15 @@ impl Strings {
             SaveLocation::Desktop => self.save_desktop,
             SaveLocation::Pictures => self.save_pictures,
             SaveLocation::Downloads => self.save_downloads,
+        }
+    }
+
+    /// Localized label for a [`CaptureColorProfile`] option.
+    #[must_use]
+    pub const fn color_profile_label(&self, profile: CaptureColorProfile) -> &'static str {
+        match profile {
+            CaptureColorProfile::Srgb => self.color_profile_srgb,
+            CaptureColorProfile::DisplayP3 => self.color_profile_p3,
         }
     }
 }
@@ -705,7 +817,7 @@ impl Strings {
 mod tests {
     use super::*;
 
-    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 152] {
+    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 155] {
         [
             ("prefs_window_title", s.prefs_window_title),
             ("prefs_subtitle", s.prefs_subtitle),
@@ -811,6 +923,9 @@ mod tests {
             ("pin_ocr_loading", s.pin_ocr_loading),
             ("pin_no_text", s.pin_no_text),
             ("pin_copied_image", s.pin_copied_image),
+            ("pin_reset_transform", s.pin_reset_transform),
+            ("tray_fix_pins", s.tray_fix_pins),
+            ("toast_pins_recovered", s.toast_pins_recovered),
             ("record_shortcut", s.record_shortcut),
             ("record_shortcut_desc", s.record_shortcut_desc),
             ("rec_start", s.rec_start),
@@ -881,6 +996,33 @@ mod tests {
                 ("tip_move_down", catalog.tip_move_down),
                 ("rec_error_prefix", catalog.rec_error_prefix),
                 ("scroll_export_failed", catalog.scroll_export_failed),
+                ("preview_reveal", catalog.preview_reveal),
+                ("preview_quality", catalog.preview_quality),
+                ("preview_quality_orig", catalog.preview_quality_orig),
+                ("preview_save_as", catalog.preview_save_as),
+                ("prefs_copied_dir", catalog.prefs_copied_dir),
+                ("color_profile_label", catalog.color_profile_label),
+                ("color_profile_desc", catalog.color_profile_desc),
+                ("color_profile_srgb", catalog.color_profile_srgb),
+                ("color_profile_p3", catalog.color_profile_p3),
+                ("tray_capture_area", catalog.tray_capture_area),
+                ("tray_record_screen", catalog.tray_record_screen),
+                ("tray_preferences", catalog.tray_preferences),
+                ("tray_check_updates", catalog.tray_check_updates),
+                ("tray_quit", catalog.tray_quit),
+                ("scroll_done", catalog.scroll_done),
+                ("scroll_pause_tip", catalog.scroll_pause_tip),
+                ("scroll_resume_tip", catalog.scroll_resume_tip),
+                ("scroll_status_scrolling", catalog.scroll_status_scrolling),
+                ("scroll_status_paused", catalog.scroll_status_paused),
+                ("scroll_status_ready", catalog.scroll_status_ready),
+                ("scroll_waiting_hint", catalog.scroll_waiting_hint),
+                ("ocr_select_all_short", catalog.ocr_select_all_short),
+                ("ocr_deselect_short", catalog.ocr_deselect_short),
+                ("ocr_select_all_tip", catalog.ocr_select_all_tip),
+                ("ocr_deselect_all_tip", catalog.ocr_deselect_all_tip),
+                ("close_overlay_tip", catalog.close_overlay_tip),
+                ("exit_ocr_tip", catalog.exit_ocr_tip),
             ];
             for (key, val) in all_entries(catalog).into_iter().chain(extra) {
                 assert!(!val.is_empty(), "{locale}.{key} must not be empty");

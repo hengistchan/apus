@@ -7,16 +7,16 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use captr_core::update::{SemVer, UpdateArch, is_newer_version, update_package_urls};
+use apus_core::update::{SemVer, UpdateArch, is_newer_version, update_package_urls};
 
 use crate::error::PlatformError;
 use crate::update::{StagedUpdate, UPDATE_PUBLIC_KEY_HEX, UpdateProgress, verify_update_signature};
 
 /// Bundle identifier every published update must carry.
-pub const BUNDLE_ID: &str = "com.captr.app";
+pub const BUNDLE_ID: &str = "com.apus.app";
 
 /// Prefix for staging directories created under the system temp directory.
-const STAGING_DIR_PREFIX: &str = "captr-update-";
+const STAGING_DIR_PREFIX: &str = "apus-update-";
 
 /// Upper bound for a single package download.
 const DOWNLOAD_TIMEOUT_SECS: &str = "900";
@@ -33,7 +33,7 @@ if kill -0 "$pid" 2>/dev/null; then
   rm -rf "$work"
   exit 1
 fi
-bak="$target.captr-old"
+bak="$target.apus-old"
 rm -rf "$bak"
 if mv "$target" "$bak"; then
   if mv "$new" "$target"; then
@@ -85,7 +85,7 @@ fn cleanup_staging_dir(app_path: &Path) {
 
 fn curl_command(proxy: Option<&str>) -> Command {
     let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args(["-fsSL", "-A", "Captr"]);
+    cmd.args(["-fsSL", "-A", "Apus"]);
     if let Some(p) = proxy {
         cmd.args(["--proxy", p]);
     }
@@ -237,7 +237,7 @@ fn stage_update(
     if !ditto.success() {
         return Err(backend("cannot extract update package"));
     }
-    let app_path = extract_dir.join("Captr.app");
+    let app_path = extract_dir.join("Apus.app");
     verify_bundle(&app_path, tag, env!("CARGO_PKG_VERSION"))?;
     let _ = std::fs::remove_file(&zip_path);
 
@@ -253,7 +253,7 @@ fn verify_bundle(
     current_version: &str,
 ) -> Result<(), PlatformError> {
     if !app.is_dir() {
-        return Err(backend("update package does not contain Captr.app"));
+        return Err(backend("update package does not contain Apus.app"));
     }
     let plist = app.join("Contents/Info.plist");
     let id = Command::new("/usr/libexec/PlistBuddy")
@@ -301,7 +301,7 @@ fn verify_bundle(
 }
 
 fn ensure_writable(dir: &Path) -> Result<(), PlatformError> {
-    let probe = dir.join(format!(".captr-update-probe-{}", std::process::id()));
+    let probe = dir.join(format!(".apus-update-probe-{}", std::process::id()));
     std::fs::write(&probe, b"")
         .and_then(|()| std::fs::remove_file(&probe))
         .map_err(|_| backend("the application folder is not writable; install the update manually"))
@@ -311,7 +311,7 @@ fn spawn_detached(script: &str, args: &[&Path]) -> Result<(), PlatformError> {
     Command::new("/bin/sh")
         .arg("-c")
         .arg(script)
-        .arg("captr-helper")
+        .arg("apus-helper")
         .arg(std::process::id().to_string())
         .args(args)
         .stdin(Stdio::null())
@@ -368,14 +368,14 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Builds an ad-hoc signed `Captr.app`, zips it and writes a detached signature.
+    /// Builds an ad-hoc signed `Apus.app`, zips it and writes a detached signature.
     fn make_package(
         dir: &Path,
         bundle_id: &str,
         version: &str,
         key: &SigningKey,
     ) -> (String, String) {
-        let app = dir.join("src/Captr.app/Contents");
+        let app = dir.join("src/Apus.app/Contents");
         std::fs::create_dir_all(app.join("MacOS")).unwrap();
         std::fs::write(
             app.join("Info.plist"),
@@ -383,13 +383,13 @@ mod tests {
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
                  <key>CFBundleIdentifier</key><string>{bundle_id}</string>\
                  <key>CFBundleShortVersionString</key><string>{version}</string>\
-                 <key>CFBundleExecutable</key><string>Captr</string>\
+                 <key>CFBundleExecutable</key><string>Apus</string>\
                  <key>CFBundlePackageType</key><string>APPL</string></dict></plist>"
             ),
         )
         .unwrap();
-        std::fs::copy("/usr/bin/true", app.join("MacOS/Captr")).unwrap();
-        let bundle = dir.join("src/Captr.app");
+        std::fs::copy("/usr/bin/true", app.join("MacOS/Apus")).unwrap();
+        let bundle = dir.join("src/Apus.app");
         assert!(
             Command::new("/usr/bin/codesign")
                 .args(["--force", "--sign", "-"])
@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn stages_authentic_package_and_rejects_forgeries() {
-        let dir = std::env::temp_dir().join(format!("captr-updater-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("apus-updater-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let key = SigningKey::from_bytes(&[3_u8; 32]);
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn cancelled_download_is_reported() {
-        let dir = std::env::temp_dir().join(format!("captr-updater-cancel-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("apus-updater-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let err = stage_update(

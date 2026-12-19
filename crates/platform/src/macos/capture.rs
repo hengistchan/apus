@@ -5,29 +5,31 @@
 //! - Caches `SCShareableContent` keyed by active display IDs & physical sizes
 //!   so repeated captures skip the 30–80ms XPC enumeration round-trip.
 //! - Extracts native 32-bit BGRA8 pixels directly from `CGImage`'s
-//!   `CGDataProvider` (lossless, zero colorspace redraw, zero RGBA↔BGRA
-//!   double-conversion) and falls back cleanly to a BGRA8 `CGBitmapContext` for
-//!   exotic pixel formats (e.g. 10-bit/HDR).
+//!   `CGDataProvider` and swizzles to tightly packed RGBA8 in a single pass
+//!   (parallelized across row chunks for buffers >= 4 MiB; zero colorspace
+//!   redraw, zero intermediate duplicate buffer), falling back cleanly to a
+//!   `CGBitmapContext` render for exotic pixel formats (e.g. 10-bit/HDR).
 
-use std::ffi::c_void;
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+use apus_core::coords::{DisplayInfo, LogicalRect, PhysicalRect, PhysicalSize};
+use apus_core::image::RgbaImageData;
+use apus_core::settings::CaptureColorProfile;
 use block2::RcBlock;
-use captr_core::coords::{DisplayInfo, LogicalRect, PhysicalRect, PhysicalSize};
-use captr_core::image::{RgbaImageData, swap_red_blue_in_place};
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDirectDisplayID,
-    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGDisplayMode,
-    CGGetActiveDisplayList, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    CGColorSpace, CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain,
+    CGDisplayMode, CGGetActiveDisplayList, CGImage, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
 };
+use objc2_core_video::kCVPixelFormatType_32BGRA;
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent,
-    SCStreamConfiguration, SCWindow,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCRunningApplication, SCScreenshotManager,
+    SCShareableContent, SCStreamConfiguration, SCWindow,
 };
 
 use crate::error::PlatformError;
@@ -51,11 +53,26 @@ struct CachedShareableContent {
 // read-only `displays()` array while holding `MacScreenCapturer::cache`.
 unsafe impl Send for CachedShareableContent {}
 
+/// Returns the cached macOS Display P3 ICC profile bytes (`CGColorSpaceCopyICCData`).
+pub(crate) fn display_p3_icc_profile() -> Option<&'static [u8]> {
+    static ICC: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    ICC.get_or_init(|| {
+        // SAFETY: `kCGColorSpaceDisplayP3` is an immutable CoreGraphics global string constant.
+        let cs = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 }))?;
+        let cf_data = CGColorSpace::icc_data(Some(&cs))?;
+        // SAFETY: `cf_data` is an immutable `CFData` returned by `CGColorSpaceCopyICCData`.
+        let bytes = unsafe { cf_data.as_bytes_unchecked() };
+        (!bytes.is_empty()).then(|| bytes.to_vec())
+    })
+    .as_deref()
+}
+
 /// macOS 15+ [`ScreenCapturer`] backed by `ScreenCaptureKit` with
 /// display-signature caching and lossless native BGRA8 extraction.
 #[derive(Default)]
 pub struct MacScreenCapturer {
     cache: Mutex<Option<CachedShareableContent>>,
+    use_display_p3: AtomicBool,
 }
 
 impl std::fmt::Debug for MacScreenCapturer {
@@ -103,6 +120,7 @@ impl MacScreenCapturer {
     fn capture_with_shareable(
         display_infos: &[DisplayInfo],
         shareable: &SCShareableContent,
+        use_display_p3: bool,
     ) -> Result<Vec<(DisplayInfo, PhysicalSize, CFRetained<CGImage>)>, PlatformError> {
         // SAFETY: `SCShareableContent::displays` returns a retained `NSArray<SCDisplay>`.
         let sc_displays = unsafe { shareable.displays() };
@@ -123,7 +141,8 @@ impl MacScreenCapturer {
 
             // Dispatch all ScreenCaptureKit screenshot requests concurrently so
             // multi-monitor freeze latency is max(t_i) instead of sum(t_i).
-            let rx = dispatch_display_capture(&sc_display, &empty_windows, physical);
+            let rx =
+                dispatch_display_capture(&sc_display, &empty_windows, physical, use_display_p3);
             pending.push((*info, physical, rx));
         }
 
@@ -197,6 +216,11 @@ impl ScreenCapturer for MacScreenCapturer {
         });
     }
 
+    fn set_color_profile(&self, profile: CaptureColorProfile) {
+        self.use_display_p3
+            .store(profile == CaptureColorProfile::DisplayP3, Ordering::Relaxed);
+    }
+
     fn capture_all_displays(&self) -> Result<Vec<CapturedFrame>, PlatformError> {
         objc2::rc::autoreleasepool(|_| self.capture_all_displays_inner())
     }
@@ -232,62 +256,51 @@ impl MacScreenCapturer {
         let (shareable, mut cache_hit) = self.get_or_fetch_shareable(&signature, false)?;
         let mut shareable_ms = shareable_started.elapsed().as_millis();
 
-        let sc_started = Instant::now();
-        let captured_images = match Self::capture_with_shareable(&display_infos, &shareable) {
-            Ok(images) if !images.is_empty() => images,
-            Err(PlatformError::PermissionDenied(perm)) => {
-                self.invalidate_cache();
-                return Err(PlatformError::PermissionDenied(perm));
-            }
-            Ok(_) | Err(_) if cache_hit => {
-                // Self-heal if cached `SCDisplay` became stale (e.g. sleep/wake
-                // or monitor hot-plug between captures).
-                self.invalidate_cache();
-                let refresh_started = Instant::now();
-                let (fresh, _) = self.get_or_fetch_shareable(&signature, true)?;
-                shareable_ms += refresh_started.elapsed().as_millis();
-                cache_hit = false;
-                Self::capture_with_shareable(&display_infos, &fresh)?
-            }
-            Err(err) => return Err(err),
-            Ok(empty) => empty,
+        let use_display_p3 = self.use_display_p3.load(Ordering::Relaxed);
+        let profile = if use_display_p3 {
+            CaptureColorProfile::DisplayP3
+        } else {
+            CaptureColorProfile::Srgb
         };
+        let sc_started = Instant::now();
+        let captured_images =
+            match Self::capture_with_shareable(&display_infos, &shareable, use_display_p3) {
+                Ok(images) if !images.is_empty() => images,
+                Err(PlatformError::PermissionDenied(perm)) => {
+                    self.invalidate_cache();
+                    return Err(PlatformError::PermissionDenied(perm));
+                }
+                Ok(_) | Err(_) if cache_hit => {
+                    // Self-heal if cached `SCDisplay` became stale (e.g. sleep/wake
+                    // or monitor hot-plug between captures).
+                    self.invalidate_cache();
+                    let refresh_started = Instant::now();
+                    let (fresh, _) = self.get_or_fetch_shareable(&signature, true)?;
+                    shareable_ms += refresh_started.elapsed().as_millis();
+                    cache_hit = false;
+                    Self::capture_with_shareable(&display_infos, &fresh, use_display_p3)?
+                }
+                Err(err) => return Err(err),
+                Ok(empty) => empty,
+            };
         let sc_capture_ms = sc_started.elapsed().as_millis();
 
-        // Extract lossless native BGRA8 pixel buffers in parallel across cores.
+        // Extract lossless RGBA8 pixel buffers per display so each display's
+        // `CGImage` and `CFData` are dropped before the next display allocates,
+        // avoiding multi-monitor peak stacking while still parallelizing row
+        // swizzling across cores inside `cg_image_to_opaque_rgba`.
         let extract_started = Instant::now();
-        let (frames, all_fast_path): (Vec<CapturedFrame>, bool) = std::thread::scope(|scope| {
-            let handles: Vec<_> = captured_images
-                .into_iter()
-                .map(|(info, physical, cg_image)| {
-                    scope.spawn(move || {
-                        let (bgra, fast_path) = cg_image_to_bgra(&cg_image, physical)?;
-                        Ok::<(CapturedFrame, bool), PlatformError>((
-                            CapturedFrame::from_bgra(info, physical, bgra),
-                            fast_path,
-                        ))
-                    })
-                })
-                .collect();
-
-            let mut out = Vec::with_capacity(handles.len());
-            let mut fast = true;
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok((frame, used_fast))) => {
-                        fast &= used_fast;
-                        out.push(frame);
-                    }
-                    Ok(Err(err)) => return Err(err),
-                    Err(_) => {
-                        return Err(PlatformError::Backend(
-                            "display BGRA extraction thread panicked".to_string(),
-                        ));
-                    }
-                }
-            }
-            Ok((out, fast))
-        })?;
+        let mut frames = Vec::with_capacity(captured_images.len());
+        let mut all_fast_path = true;
+        for (info, physical, cg_image) in captured_images {
+            let (rgba, fast_path) = objc2::rc::autoreleasepool(|_| {
+                let res = cg_image_to_opaque_rgba(&cg_image, physical);
+                drop(cg_image);
+                res
+            })?;
+            all_fast_path &= fast_path;
+            frames.push(CapturedFrame::from_rgba(info, physical, rgba).with_color_profile(profile));
+        }
         let extract_ms = extract_started.elapsed().as_millis();
 
         if frames.is_empty() {
@@ -354,8 +367,18 @@ impl MacScreenCapturer {
                     .ok_or_else(|| {
                         PlatformError::Backend(format!("SCDisplay {display_id} not found"))
                     })?;
-                let excluding = excluding_windows_for_pid(content, Some(std::process::id() as i32));
-                let rx = dispatch_region_capture(&sc_display, &excluding, source_rect, region_size);
+                let filter = build_display_content_filter(
+                    &sc_display,
+                    content,
+                    Some(std::process::id() as i32),
+                    false,
+                );
+                let rx = dispatch_region_capture(
+                    &filter,
+                    source_rect,
+                    region_size,
+                    self.use_display_p3.load(Ordering::Relaxed),
+                );
                 rx.recv_timeout(CAPTURE_TIMEOUT)
                     .map_err(|_| PlatformError::Backend("region capture timed out".to_string()))?
             };
@@ -373,8 +396,7 @@ impl MacScreenCapturer {
             }
             Err(err) => return Err(err),
         };
-        let (mut pixels, _) = cg_image_to_bgra(&cg_image, region_size)?;
-        swap_red_blue_in_place(&mut pixels);
+        let (pixels, _) = cg_image_to_opaque_rgba(&cg_image, region_size)?;
         Ok(RgbaImageData {
             size: region_size,
             rgba: pixels,
@@ -406,13 +428,80 @@ impl MacScreenCapturer {
             .find(|d| unsafe { d.displayID() } == display_id)
             .ok_or_else(|| PlatformError::Backend(format!("SCDisplay {display_id} not found")))?;
 
-        let excluding = excluding_windows_for_pid(&shareable, exclude_pid);
-        let stream = MacRegionStream::start(&sc_display, &excluding, phys_rect, info.scale_factor)?;
+        let filter = build_display_content_filter(&sc_display, &shareable, exclude_pid, false);
+        let stream = MacRegionStream::start(&filter, phys_rect, info.scale_factor)?;
         Ok(Box::new(stream))
     }
 }
 
-pub(crate) fn excluding_windows_for_pid(
+/// Builds a display `SCContentFilter` excluding all windows owned by
+/// `exclude_pid` at the application level (so windows mounted *after* the
+/// stream starts, such as the Scroll Capture guide border and HUD, are also
+/// excluded by ScreenCaptureKit).
+pub(crate) fn build_display_content_filter(
+    display: &SCDisplay,
+    shareable: &SCShareableContent,
+    exclude_pid: Option<i32>,
+    keep_recording_effects: bool,
+) -> Retained<SCContentFilter> {
+    // SAFETY: `SCShareableContent` getters and `SCContentFilter` initializers
+    // operate on retained Objective-C objects from the shareable snapshot.
+    unsafe {
+        let Some(pid) = exclude_pid else {
+            let empty: Retained<NSArray<SCWindow>> = NSArray::new();
+            return SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                display,
+                &empty,
+            );
+        };
+
+        let apps = shareable.applications();
+        let mut excluded_apps: Vec<Retained<SCRunningApplication>> = Vec::new();
+        for app in apps.iter() {
+            if app.processID() == pid {
+                excluded_apps.push(app);
+            }
+        }
+
+        if !excluded_apps.is_empty() {
+            let mut excepting: Vec<Retained<SCWindow>> = Vec::new();
+            if keep_recording_effects {
+                let windows = shareable.windows();
+                for win in windows.iter() {
+                    if let Some(app) = win.owningApplication()
+                        && app.processID() == pid
+                        && win
+                            .title()
+                            .is_some_and(|t| t.to_string() == crate::RECORDING_EFFECTS_WINDOW_TITLE)
+                    {
+                        excepting.push(win);
+                    }
+                }
+            }
+            let app_refs: Vec<&SCRunningApplication> =
+                excluded_apps.iter().map(Retained::as_ref).collect();
+            let exc_refs: Vec<&SCWindow> = excepting.iter().map(Retained::as_ref).collect();
+            let ns_apps = NSArray::from_slice(&app_refs);
+            let ns_exc = NSArray::from_slice(&exc_refs);
+            return SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                SCContentFilter::alloc(),
+                display,
+                &ns_apps,
+                &ns_exc,
+            );
+        }
+
+        let excluding = excluding_windows_for_pid(shareable, Some(pid));
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &excluding,
+        )
+    }
+}
+
+fn excluding_windows_for_pid(
     shareable: &SCShareableContent,
     exclude_pid: Option<i32>,
 ) -> Retained<NSArray<SCWindow>> {
@@ -428,9 +517,9 @@ pub(crate) fn excluding_windows_for_pid(
             if let Some(app) = win.owningApplication()
                 && app.processID() == pid
             {
-                let is_recording_effects = win.title().is_some_and(|t| {
-                    t.to_string() == crate::macos::overlay::RECORDING_EFFECTS_WINDOW_TITLE
-                });
+                let is_recording_effects = win
+                    .title()
+                    .is_some_and(|t| t.to_string() == crate::RECORDING_EFFECTS_WINDOW_TITLE);
                 if !is_recording_effects {
                     excluded.push(win);
                 }
@@ -452,28 +541,27 @@ fn classify_sck_error(err: &NSError) -> PlatformError {
 }
 
 fn dispatch_region_capture(
-    display: &SCDisplay,
-    excluding_windows: &NSArray<SCWindow>,
+    filter: &SCContentFilter,
     source_rect: CGRect,
     physical: PhysicalSize,
+    use_display_p3: bool,
 ) -> mpsc::Receiver<Result<CFRetained<CGImage>, PlatformError>> {
-    // SAFETY: `SCContentFilter` and `SCStreamConfiguration` are initialized with
-    // valid Objective-C objects and positive pixel dimensions.
-    let (filter, config) = unsafe {
-        let filter = SCContentFilter::initWithDisplay_excludingWindows(
-            SCContentFilter::alloc(),
-            display,
-            excluding_windows,
-        );
+    // SAFETY: `SCStreamConfiguration` is initialized with positive pixel dimensions.
+    let config = unsafe {
         let config = SCStreamConfiguration::new();
         config.setSourceRect(source_rect);
         config.setWidth(physical.width as usize);
         config.setHeight(physical.height as usize);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
         config.setScalesToFit(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(false);
-        config.setColorSpaceName(kCGColorSpaceSRGB);
-        (filter, config)
+        config.setColorSpaceName(if use_display_p3 {
+            kCGColorSpaceDisplayP3
+        } else {
+            kCGColorSpaceSRGB
+        });
+        config
     };
 
     let (tx, rx) = mpsc::channel::<Result<CFRetained<CGImage>, PlatformError>>();
@@ -502,7 +590,7 @@ fn dispatch_region_capture(
     // SAFETY: `filter`, `config`, and `block` are valid for the async call.
     unsafe {
         SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-            &filter,
+            filter,
             &config,
             Some(&block),
         );
@@ -595,6 +683,7 @@ fn dispatch_display_capture(
     display: &SCDisplay,
     excluding_windows: &NSArray<SCWindow>,
     physical: PhysicalSize,
+    use_display_p3: bool,
 ) -> mpsc::Receiver<Result<CFRetained<CGImage>, PlatformError>> {
     // SAFETY: `SCContentFilter` and `SCStreamConfiguration` are initialized with
     // valid Objective-C objects and positive pixel dimensions.
@@ -607,13 +696,17 @@ fn dispatch_display_capture(
         let config = SCStreamConfiguration::new();
         config.setWidth(physical.width as usize);
         config.setHeight(physical.height as usize);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
         config.setScalesToFit(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(false);
-        // Request sRGB-converted pixels so the frozen backdrop matches the
-        // live screen and exported PNGs (tagged sRGB) render with correct colors
-        // on wide-gamut (Display P3) panels instead of looking washed out.
-        config.setColorSpaceName(kCGColorSpaceSRGB);
+        // Request sRGB or Display P3 pixels matching the user's color profile
+        // preference so exported PNGs render accurately across displays.
+        config.setColorSpaceName(if use_display_p3 {
+            kCGColorSpaceDisplayP3
+        } else {
+            kCGColorSpaceSRGB
+        });
         (filter, config)
     };
 
@@ -654,143 +747,51 @@ fn dispatch_display_capture(
     rx
 }
 
-/// Extracts lossless tightly packed 32-bit **BGRA8** pixels from `image`.
-///
-/// Returns `(pixels, used_fast_path)`. When the `CGImage` is already native
-/// 32-bit little-endian BGRA at the exact physical resolution (the standard
-/// macOS `SCScreenshotManager` format), copies raw pixel bytes directly from
-/// `CGDataProvider` with zero colorspace redraw. Otherwise falls back to a
-/// lossless BGRA8 `CGBitmapContext` render.
-pub(crate) fn cg_image_to_bgra(
-    image: &CGImage,
-    size: PhysicalSize,
-) -> Result<(Vec<u8>, bool), PlatformError> {
-    let width = size.width as usize;
-    let height = size.height as usize;
-    let row_bytes = width
-        .checked_mul(4)
-        .ok_or_else(|| PlatformError::Backend("image row stride overflow".to_string()))?;
-    let total_bytes = row_bytes
-        .checked_mul(height)
-        .ok_or_else(|| PlatformError::Backend("image buffer size overflow".to_string()))?;
-
-    if let Some(bgra) = try_extract_native_bgra_direct(image, width, height, row_bytes, total_bytes)
-    {
-        return Ok((bgra, true));
-    }
-
-    // Fallback for non-BGRA8 / 10-bit / mismatched-size images: render directly
-    // into a native BGRA8 CGBitmapContext (still avoids a second RGBA->BGRA pass).
-    let mut bgra = vec![0u8; total_bytes];
-    // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics global string constant.
-    let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-        .ok_or_else(|| PlatformError::Backend("failed to create sRGB CGColorSpace".to_string()))?;
-    let bitmap_info =
-        CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-
-    // SAFETY: `bgra` has exact capacity `row_bytes * height` and lives for the
-    // entire lifetime of `ctx`, which is dropped before returning `bgra`.
-    let ctx = unsafe {
-        CGBitmapContextCreate(
-            bgra.as_mut_ptr().cast::<c_void>(),
-            width,
-            height,
-            8,
-            row_bytes,
-            Some(&color_space),
-            bitmap_info,
-        )
-    }
-    .ok_or_else(|| PlatformError::Backend("CGBitmapContextCreate returned null".to_string()))?;
-
-    let rect = CGRect::new(
-        CGPoint::new(0.0, 0.0),
-        CGSize::new(size.width as f64, size.height as f64),
-    );
-    CGContext::draw_image(Some(&ctx), rect, Some(image));
-    drop(ctx);
-
-    Ok((bgra, false))
-}
-
-fn try_extract_native_bgra_direct(
-    image: &CGImage,
-    width: usize,
-    height: usize,
-    row_bytes: usize,
-    total_bytes: usize,
-) -> Option<Vec<u8>> {
-    if CGImage::width(Some(image)) != width
-        || CGImage::height(Some(image)) != height
-        || CGImage::bits_per_component(Some(image)) != 8
-        || CGImage::bits_per_pixel(Some(image)) != 32
-    {
-        return None;
-    }
-
-    let byte_order = CGImage::byte_order_info(Some(image));
-    if byte_order != CGImageByteOrderInfo::Order32Little {
-        return None;
-    }
-
-    let alpha_info = CGImage::alpha_info(Some(image));
-    let force_opaque_alpha = match alpha_info {
-        CGImageAlphaInfo::PremultipliedFirst | CGImageAlphaInfo::First => false,
-        CGImageAlphaInfo::NoneSkipFirst => true,
-        _ => return None,
-    };
-
-    let src_stride = CGImage::bytes_per_row(Some(image));
-    if src_stride < row_bytes {
-        return None;
-    }
-
-    let provider = CGImage::data_provider(Some(image))?;
-    let cf_data = CGDataProvider::data(Some(&provider))?;
-    let required_src_bytes = src_stride.checked_mul(height)?;
-
-    // Pre-allocate destination BEFORE borrowing `cf_data` bytes.
-    let mut bgra = Vec::with_capacity(total_bytes);
-
-    // SAFETY: `cf_data` is an immutable `CFData` returned by `CGDataProviderCopyData`
-    // and is not mutated while `src` is borrowed.
-    let src = unsafe { cf_data.as_bytes_unchecked() };
-    if src.len() < required_src_bytes {
-        return None;
-    }
-
-    if src_stride == row_bytes {
-        bgra.extend_from_slice(&src[..total_bytes]);
-    } else {
-        for row in 0..height {
-            let start = row * src_stride;
-            bgra.extend_from_slice(&src[start..start + row_bytes]);
-        }
-    }
-
-    if force_opaque_alpha {
-        for pixel in bgra.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
-        }
-    }
-
-    Some(bgra)
-}
+pub(crate) use super::pixel_convert::{cg_image_to_opaque_rgba, cg_image_to_rgba};
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::c_void;
+
+    use objc2_core_graphics::{CGBitmapContextCreate, CGImageAlphaInfo, CGImageByteOrderInfo};
+
     use super::*;
     use crate::macos::MacPermissionChecker;
     use crate::traits::{PermissionChecker, PermissionStatus};
 
+    fn can_capture_live_displays(capturer: &MacScreenCapturer, test_name: &str) -> bool {
+        if MacPermissionChecker.screen_recording_status() != PermissionStatus::Granted {
+            eprintln!("skipping {test_name} (Screen Recording not granted)");
+            return false;
+        }
+        if let Ok(displays) = capturer.list_displays()
+            && !displays.is_empty()
+            && displays
+                .iter()
+                .all(|d| objc2_core_graphics::CGDisplayIsAsleep(d.id))
+        {
+            eprintln!("skipping {test_name} (all active displays are asleep)");
+            return false;
+        }
+        if let Ok(shareable) = fetch_shareable_content() {
+            // SAFETY: `SCShareableContent::displays` returns a retained `NSArray<SCDisplay>`.
+            let sc_displays = unsafe { shareable.displays() };
+            if sc_displays.is_empty() {
+                eprintln!(
+                    "skipping {test_name} (ScreenCaptureKit returned zero active displays; display may be asleep or locked)"
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     #[test]
     fn screen_capture_cache_and_lossless_bgra_smoke() {
-        if MacPermissionChecker.screen_recording_status() != PermissionStatus::Granted {
-            eprintln!("skipping live ScreenCaptureKit test (Screen Recording not granted)");
+        let capturer = MacScreenCapturer::new();
+        if !can_capture_live_displays(&capturer, "screen_capture_cache_and_lossless_bgra_smoke") {
             return;
         }
-
-        let capturer = MacScreenCapturer::new();
 
         let cold_start = Instant::now();
         let cold_frames = capturer
@@ -807,10 +808,21 @@ mod tests {
         assert!(!cold_frames.is_empty());
         assert_eq!(cold_frames.len(), warm_frames.len());
         for frame in &warm_frames {
-            assert_eq!(frame.format, captr_core::image::PixelFormat::Bgra8);
+            assert_eq!(frame.format, apus_core::image::PixelFormat::Rgba8);
             assert_eq!(
                 frame.pixels.len(),
                 (frame.size.width as usize) * (frame.size.height as usize) * 4
+            );
+            // Display captures must strip corner-mask alpha=0 so NSH uses zero-copy CGImage.
+            assert!(
+                frame
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[3] == 255),
+                "display {} frame should be fully opaque",
+                frame.display.id
             );
         }
 
@@ -821,6 +833,120 @@ mod tests {
             warm_ms,
             warm_frames[0].size.width,
             warm_frames[0].size.height
+        );
+    }
+
+    fn make_bgra_cg_image(width: usize, height: usize, bgra: &mut [u8]) -> CFRetained<CGImage> {
+        use objc2_core_graphics::CGBitmapContextCreateImage;
+        // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics constant.
+        let cs =
+            CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).expect("sRGB colorspace");
+        let bitmap_info =
+            CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        // SAFETY: `bgra` has exact byte length `width * 4 * height` and remains valid for `ctx`.
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                bgra.as_mut_ptr().cast::<c_void>(),
+                width,
+                height,
+                8,
+                width * 4,
+                Some(&cs),
+                bitmap_info,
+            )
+        }
+        .expect("CGBitmapContextCreate");
+        CGBitmapContextCreateImage(Some(&ctx)).expect("CGBitmapContextCreateImage")
+    }
+
+    #[test]
+    fn cg_image_to_rgba_swizzles_small_and_parallel_4mib_buffers() {
+        // 1. Small buffer (< 4 MiB, sequential path): PremultipliedFirst un-premultiplies to straight RGBA8.
+        let mut small_bgra = vec![
+            10, 20, 30, 255, // B=10, G=20, R=30, A=255 -> RGBA [30, 20, 10, 255]
+            40, 50, 60,
+            128, // Premultiplied B=40, G=50, R=60, A=128 -> straight RGBA [120, 100, 80, 128]
+            0, 0, 0, 0, // Zero alpha -> [0, 0, 0, 0]
+            100, 110, 120, 200, // Premultiplied -> straight RGBA [153, 140, 128, 200]
+        ];
+        let small_img = make_bgra_cg_image(2, 2, &mut small_bgra);
+        let (small_rgba, small_fast) =
+            cg_image_to_rgba(&small_img, PhysicalSize::new(2, 2)).expect("small extract");
+        assert!(small_fast);
+        assert_eq!(
+            small_rgba,
+            vec![
+                30, 20, 10, 255, 120, 100, 80, 128, 0, 0, 0, 0, 153, 140, 128, 200
+            ]
+        );
+
+        // 1b. Desktop/region capture helper forces alpha=255 even on corner-mask alpha=0 pixels.
+        let (opaque_rgba, opaque_fast) =
+            cg_image_to_opaque_rgba(&small_img, PhysicalSize::new(2, 2)).expect("opaque extract");
+        assert!(opaque_fast);
+        assert_eq!(
+            opaque_rgba,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 255, 0, 0, 0, 255, 120, 110, 100, 255
+            ]
+        );
+
+        // 2. Large buffer (>= 4 MiB, parallel `std::thread::scope` path: 1600x800 = 5.12 MiB).
+        let w = 1600usize;
+        let h = 800usize;
+        let mut large_bgra = vec![0u8; w * h * 4];
+        for (i, px) in large_bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8; // B
+            px[1] = ((i * 3) % 251) as u8; // G
+            px[2] = ((i * 7) % 251) as u8; // R
+            px[3] = 255; // A
+        }
+        let large_img = make_bgra_cg_image(w, h, &mut large_bgra);
+        let (large_rgba, large_fast) =
+            cg_image_to_rgba(&large_img, PhysicalSize::new(w as u32, h as u32))
+                .expect("large extract");
+        assert!(large_fast);
+        assert_eq!(large_rgba.len(), w * h * 4);
+        for (i, px) in large_rgba.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(px[0], ((i * 7) % 251) as u8);
+            assert_eq!(px[1], ((i * 3) % 251) as u8);
+            assert_eq!(px[2], (i % 251) as u8);
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    #[test]
+    #[ignore = "run in --release with Screen Recording permission to benchmark live display capture"]
+    fn perf_capture_all_displays_cold_warm() {
+        let capturer = MacScreenCapturer::new();
+        if !can_capture_live_displays(&capturer, "perf_capture_all_displays_cold_warm") {
+            return;
+        }
+        let cold_t = Instant::now();
+        let cold_frames = capturer.capture_all_displays().expect("cold capture");
+        let cold_ms = cold_t.elapsed().as_secs_f64() * 1000.0;
+
+        let mut warm_ms_samples = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t = Instant::now();
+            let frames = capturer.capture_all_displays().expect("warm capture");
+            assert_eq!(frames.len(), cold_frames.len());
+            warm_ms_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let warm_avg_ms = warm_ms_samples.iter().sum::<f64>() / warm_ms_samples.len() as f64;
+        let warm_min_ms = warm_ms_samples
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let total_mp: f64 = cold_frames
+            .iter()
+            .map(|f| f64::from(f.size.width) * f64::from(f.size.height) / 1_000_000.0)
+            .sum();
+
+        eprintln!(
+            "[Perf] MacScreenCapturer::capture_all_displays (displays={}, total_mp={total_mp:.2} MP, format={:?}): cold={cold_ms:.2} ms, warm_avg={warm_avg_ms:.2} ms, warm_min={warm_min_ms:.2} ms",
+            cold_frames.len(),
+            cold_frames[0].format
         );
     }
 }

@@ -21,7 +21,7 @@ unsafe extern "C" {
 
 /// macOS implementation of [`PermissionChecker`].
 ///
-/// Follows Captr's progressive authorization policy:
+/// Follows Apus's progressive authorization policy:
 /// - Screen Recording is checked via `CGPreflightScreenCaptureAccess()` and
 ///   requested only when capture is triggered.
 /// - Accessibility (`AXUIElement`) is checked silently (`prompt = false`) and
@@ -75,7 +75,7 @@ impl PermissionChecker for MacPermissionChecker {
 
     fn reset_permission_records(&self) -> Result<(), PlatformError> {
         let mut failures = Vec::new();
-        for service in ["ScreenCapture", "Accessibility"] {
+        for service in ["ScreenCapture", "Accessibility", "Microphone"] {
             let out = Command::new("/usr/bin/tccutil")
                 .args(["reset", service, crate::macos::updater::BUNDLE_ID])
                 .output()

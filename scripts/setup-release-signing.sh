@@ -2,25 +2,25 @@
 set -euo pipefail
 
 # One-time setup for release signing. Creates (or reuses) under
-# ~/.captr-signing/:
+# ~/.apus-signing/:
 #   * a self-signed Code Signing certificate (stable identity across releases,
 #     so macOS Screen Recording / Accessibility grants survive updates), and
 #   * the Ed25519 private key that authenticates in-app update packages
 #     (the matching public key is committed in crates/platform/update_public_key.hex).
 #
 # Then uploads them as GitHub Actions secrets with the `gh` CLI:
-#   CAPTR_SIGN_CERT_P12_BASE64, CAPTR_SIGN_CERT_PASSWORD, CAPTR_UPDATE_PRIVATE_KEY
+#   APUS_SIGN_CERT_P12_BASE64, APUS_SIGN_CERT_PASSWORD, APUS_UPDATE_PRIVATE_KEY
 #
-# KEEP ~/.captr-signing BACKED UP. Losing the certificate resets users' macOS
+# KEEP ~/.apus-signing BACKED UP. Losing the certificate resets users' macOS
 # permissions once; losing the update key means existing installs can no longer
 # auto-update (they must reinstall manually).
 #
 # Usage: scripts/setup-release-signing.sh [--no-upload]
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-DIR="${CAPTR_SIGNING_DIR:-$HOME/.captr-signing}"
-CERT_CN="Captr Self-Signed Code Signing"
-REPO="${CAPTR_REPO:-hengistchan/captr}"
+DIR="${APUS_SIGNING_DIR:-$HOME/.apus-signing}"
+CERT_CN="Apus Self-Signed Code Signing"
+REPO="${APUS_REPO:-hengistchan/apus}"
 UPLOAD=1
 [ "${1:-}" = "--no-upload" ] && UPLOAD=0
 
@@ -58,7 +58,7 @@ fi
 
 if [ ! -f "$DIR/update_private_key.hex" ]; then
     echo "==> Generating Ed25519 update signing key..."
-    PUB="$(cargo run -q --manifest-path "$ROOT_DIR/Cargo.toml" -p captr-platform \
+    PUB="$(cargo run -q --manifest-path "$ROOT_DIR/Cargo.toml" -p apus-platform \
         --example update_sign -- keygen "$DIR/update_private_key.hex")"
     echo "$PUB" > "$ROOT_DIR/crates/platform/update_public_key.hex"
     echo "    New public key written to crates/platform/update_public_key.hex — commit it."
@@ -66,9 +66,9 @@ fi
 
 if [ "$UPLOAD" = "1" ]; then
     echo "==> Uploading GitHub Actions secrets to ${REPO}..."
-    base64 < "$DIR/signing.p12" | tr -d '\n' | gh secret set CAPTR_SIGN_CERT_P12_BASE64 --repo "$REPO"
-    gh secret set CAPTR_SIGN_CERT_PASSWORD --repo "$REPO" < "$DIR/signing.p12.password"
-    gh secret set CAPTR_UPDATE_PRIVATE_KEY --repo "$REPO" < "$DIR/update_private_key.hex"
+    base64 < "$DIR/signing.p12" | tr -d '\n' | gh secret set APUS_SIGN_CERT_P12_BASE64 --repo "$REPO"
+    gh secret set APUS_SIGN_CERT_PASSWORD --repo "$REPO" < "$DIR/signing.p12.password"
+    gh secret set APUS_UPDATE_PRIVATE_KEY --repo "$REPO" < "$DIR/update_private_key.hex"
     echo "==> Done."
 else
     echo "==> Skipped upload (--no-upload). Files are in $DIR"

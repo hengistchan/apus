@@ -1,208 +1,192 @@
-//! Native macOS `AVPlayer` + `AVPlayerLayer` video player attached directly to
-//! a GPUI preview window's `NSView` stage area.
-//!
-//! Provides native 60fps hardware-decoded MP4 playback with full audio support
-//! (system audio + microphone) and zero GPUI Metal Texture Atlas uploads.
+//! Lightweight macOS `AVPlayer` audio playback synchronized with the recording
+//! preview scrubber (no `NSView` or `AVPlayerLayer` required).
 
-use std::cell::Cell;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use captr_core::coords::LogicalRect;
-use objc2::MainThreadMarker;
-use objc2::rc::Retained;
-use objc2_app_kit::NSView;
+use block2::RcBlock;
+use objc2::runtime::Bool;
+use objc2::{ClassType, msg_send, rc::Retained};
 use objc2_av_foundation::{
-    AVAsset, AVLayerVideoGravityResizeAspect, AVPlayer, AVPlayerItem, AVPlayerLayer, AVURLAsset,
+    AVAsset, AVMediaTypeAudio, AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem, AVPlayerItemStatus,
+    AVPlayerStatus, AVPlayerTimeControlStatus, AVURLAsset,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_media::{CMTime, CMTimeFlags};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
-use objc2_quartz_core::CATransaction;
-use raw_window_handle::RawWindowHandle;
+use objc2_foundation::{NSString, NSURL};
 
 use crate::error::PlatformError;
-use crate::traits::NativeVideoPlayer;
 
-struct MainThreadPlayer {
-    host_view: Retained<NSView>,
-    container: Retained<NSView>,
-    player_layer: Retained<AVPlayerLayer>,
-    player: Retained<AVPlayer>,
-}
+struct SendAVPlayer(Retained<AVPlayer>);
 
-// SAFETY: `MainThreadPlayer` is constructed on the macOS main thread and only
-// ever accessed or dropped on the main thread (via `DispatchQueue::main()`).
-unsafe impl Send for MainThreadPlayer {}
+// SAFETY: Apple guarantees `AVPlayer` is safe for cross-thread access on
+// macOS 13+ (Apus targets macOS 15+), and all calls are serialized by `Mutex`.
+unsafe impl Send for SendAVPlayer {}
+// SAFETY: All accesses to `SendAVPlayer` go through `Mutex` serialization.
+unsafe impl Sync for SendAVPlayer {}
 
-impl MainThreadPlayer {
-    fn teardown(&self) {
-        // SAFETY: Tears down playback, releases media decoder resources, and
-        // detaches the native subview on the main thread.
-        unsafe {
-            self.player.pause();
-            self.player.replaceCurrentItemWithPlayerItem(None);
-            self.player_layer.removeFromSuperlayer();
-            self.container.removeFromSuperview();
-        }
-    }
-}
-
-/// macOS `AVPlayer` + `AVPlayerLayer` subview player.
-pub struct MacNativeVideoPlayer {
-    inner: std::sync::Mutex<Option<MainThreadPlayer>>,
+/// macOS `AVPlayer` audio-only player for synchronized preview playback.
+pub struct MacPreviewAudioPlayer {
+    player: Mutex<Option<SendAVPlayer>>,
     duration_ms: u64,
-    last_bounds: Cell<LogicalRect>,
-    detached: Cell<bool>,
+    has_audio: bool,
+    seek_seq: Arc<AtomicU64>,
+    seeking: Arc<AtomicBool>,
 }
 
-impl Drop for MacNativeVideoPlayer {
-    fn drop(&mut self) {
-        self.detach();
+impl std::fmt::Debug for MacPreviewAudioPlayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacPreviewAudioPlayer")
+            .field("duration_ms", &self.duration_ms)
+            .field("has_audio", &self.has_audio)
+            .finish_non_exhaustive()
     }
 }
 
-/// Attaches a hardware-accelerated `AVPlayer` + `AVPlayerLayer` subview to
-/// `raw_window`'s AppKit `NSView` at `initial_bounds` (top-left logical points).
-pub fn attach_native_video_player(
-    raw_window: RawWindowHandle,
-    path: &Path,
-    initial_bounds: LogicalRect,
-) -> Result<Box<dyn NativeVideoPlayer>, PlatformError> {
-    let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
-
-    let RawWindowHandle::AppKit(handle) = raw_window else {
-        return Err(PlatformError::Backend(
-            "expected AppKit RawWindowHandle for native video player".into(),
-        ));
-    };
-
-    // SAFETY: `handle.ns_view` is a valid non-null `NSView*` owned by GPUI's
-    // open preview window on the macOS main thread.
-    let host_view = unsafe {
-        Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()).ok_or_else(|| {
-            PlatformError::Backend("failed to retain AppKit NSView for video player".into())
-        })?
-    };
-
-    let ns_path = NSString::from_str(&path.to_string_lossy());
-    let url = NSURL::fileURLWithPath(&ns_path);
-
-    // SAFETY: `AVURLAsset`, `AVPlayerItem`, `AVPlayer`, `AVPlayerLayer`, and
-    // `NSView` are standard AppKit/AVFoundation classes invoked on the main thread.
-    unsafe {
-        let asset = AVURLAsset::assetWithURL(&url);
-        let asset_ref: &AVAsset = &asset;
-        #[allow(deprecated)]
-        let duration_cm = asset_ref.duration();
-        let duration_ms = cmtime_to_ms(duration_cm).max(200);
-
-        let item = AVPlayerItem::playerItemWithAsset(asset_ref, mtm);
-        let player = AVPlayer::playerWithPlayerItem(Some(&item), mtm);
-        let player_layer = AVPlayerLayer::playerLayerWithPlayer(Some(&player));
-        if let Some(gravity) = AVLayerVideoGravityResizeAspect {
-            player_layer.setVideoGravity(gravity);
+impl MacPreviewAudioPlayer {
+    /// Opens a local media file (e.g. `.mp4`) for synchronized audio playback.
+    ///
+    /// Video-only recordings (without an audio track) succeed cleanly without
+    /// spawning an `AVPlayer` so [`Self::current_time_ms`] returns `None` and
+    /// never stalls the preview playhead at `0`.
+    pub fn open(path: &Path) -> Result<Self, PlatformError> {
+        let meta = std::fs::metadata(path).map_err(|err| {
+            PlatformError::Backend(format!(
+                "cannot open preview audio '{}': {err}",
+                path.display()
+            ))
+        })?;
+        if meta.len() == 0 {
+            return Err(PlatformError::Backend(format!(
+                "preview audio file '{}' is empty",
+                path.display()
+            )));
         }
 
-        let frame = to_appkit_view_rect(&host_view, initial_bounds);
-        let container = NSView::initWithFrame(mtm.alloc(), frame);
-        container.setWantsLayer(true);
+        let ns_path = NSString::from_str(&path.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&ns_path);
 
-        if let Some(root_layer) = container.layer() {
-            root_layer.setCornerRadius(10.0);
-            root_layer.setMasksToBounds(true);
-            player_layer.setFrame(CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(frame.size.width.max(1.0), frame.size.height.max(1.0)),
-            ));
-            root_layer.addSublayer(&player_layer);
-        }
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `AVURLAsset::URLAssetWithURL_options` is safe on any thread.
+            let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
+            let asset_ref: &AVAsset = &asset;
+            let duration_cm = crate::macos::av_compat::asset_duration(asset_ref);
+            let duration_ms = cmtime_to_ms(duration_cm);
 
-        host_view.addSubview(&container);
-        player.play();
+            // SAFETY: `AVMediaTypeAudio` is a static AVFoundation media-type constant.
+            let has_audio = unsafe { AVMediaTypeAudio }.is_some_and(|audio_type| {
+                let tracks =
+                    crate::macos::av_compat::asset_tracks_with_media_type(asset_ref, audio_type);
+                tracks.count() > 0
+            });
 
-        Ok(Box::new(MacNativeVideoPlayer {
-            inner: std::sync::Mutex::new(Some(MainThreadPlayer {
-                host_view,
-                container,
-                player_layer,
-                player,
-            })),
-            duration_ms,
-            last_bounds: Cell::new(initial_bounds),
-            detached: Cell::new(false),
-        }))
+            if !has_audio {
+                return Ok(Self {
+                    player: Mutex::new(None),
+                    duration_ms,
+                    has_audio: false,
+                    seek_seq: Arc::new(AtomicU64::new(0)),
+                    seeking: Arc::new(AtomicBool::new(false)),
+                });
+            }
+
+            // SAFETY: On macOS 15+, `AVPlayerItem::playerItemWithAsset:` and
+            // `AVPlayer::playerWithPlayerItem:` are thread-safe; we check for
+            // null and failed status before returning.
+            let item: Option<Retained<AVPlayerItem>> =
+                unsafe { msg_send![AVPlayerItem::class(), playerItemWithAsset: asset_ref] };
+            let item = item.ok_or_else(|| {
+                PlatformError::Backend("failed to create AVPlayerItem for preview audio".into())
+            })?;
+
+            // SAFETY: `item` is a freshly created `AVPlayerItem`.
+            let player: Option<Retained<AVPlayer>> =
+                unsafe { msg_send![AVPlayer::class(), playerWithPlayerItem: &*item] };
+            let player = player.ok_or_else(|| {
+                PlatformError::Backend("failed to create AVPlayer for preview audio".into())
+            })?;
+
+            // SAFETY: `player` is a valid `AVPlayer` instance; `Pause` matches
+            // our scrubber model, disabling stall-waiting avoids unnecessary
+            // `WaitingToPlayAtSpecifiedRate` pauses on local files, and
+            // `status()` checks for immediate failures.
+            unsafe {
+                player.setActionAtItemEnd(AVPlayerActionAtItemEnd::Pause);
+                player.setAutomaticallyWaitsToMinimizeStalling(false);
+                if player.status() == AVPlayerStatus::Failed {
+                    let reason = player
+                        .error()
+                        .map_or_else(|| "unknown AVPlayer failure".to_string(), |e| e.to_string());
+                    return Err(PlatformError::Backend(format!(
+                        "AVPlayer failed to load '{}': {reason}",
+                        path.display()
+                    )));
+                }
+            }
+
+            Ok(Self {
+                player: Mutex::new(Some(SendAVPlayer(player))),
+                duration_ms,
+                has_audio: true,
+                seek_seq: Arc::new(AtomicU64::new(0)),
+                seeking: Arc::new(AtomicBool::new(false)),
+            })
+        })
     }
-}
 
-impl NativeVideoPlayer for MacNativeVideoPlayer {
-    fn set_stage_bounds(&self, bounds: LogicalRect) {
-        if self.detached.get() || bounds.width < 4.0 || bounds.height < 4.0 {
-            return;
-        }
-        let prev = self.last_bounds.get();
-        if (prev.x - bounds.x).abs() < 0.5
-            && (prev.y - bounds.y).abs() < 0.5
-            && (prev.width - bounds.width).abs() < 0.5
-            && (prev.height - bounds.height).abs() < 0.5
-        {
-            return;
-        }
-        self.last_bounds.set(bounds);
+    /// Returns whether the opened media contains at least one audio track.
+    #[must_use]
+    pub fn has_audio(&self) -> bool {
+        self.has_audio
+    }
 
-        if MainThreadMarker::new().is_none() {
-            return;
-        }
-        let Ok(guard) = self.inner.lock() else {
+    /// Starts or resumes playback at the configured rate.
+    pub fn play(&self) {
+        let Ok(guard) = self.player.lock() else {
             return;
         };
         let Some(inner) = guard.as_ref() else {
             return;
         };
-        let frame = to_appkit_view_rect(&inner.host_view, bounds);
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        inner.container.setFrame(frame);
-        inner.player_layer.setFrame(CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(frame.size.width.max(1.0), frame.size.height.max(1.0)),
-        ));
-        CATransaction::commit();
+        // SAFETY: `inner.0` is a valid `AVPlayer` protected by `Mutex`.
+        unsafe {
+            inner.0.play();
+        }
     }
 
-    fn play(&self) {
-        if self.detached.get() || MainThreadMarker::new().is_none() {
+    /// Pauses playback.
+    pub fn pause(&self) {
+        let Ok(guard) = self.player.lock() else {
             return;
+        };
+        let Some(inner) = guard.as_ref() else {
+            return;
+        };
+        // SAFETY: `inner.0` is a valid `AVPlayer` protected by `Mutex`.
+        unsafe {
+            inner.0.pause();
         }
-        if let Ok(guard) = self.inner.lock()
-            && let Some(inner) = guard.as_ref()
-        {
-            // SAFETY: `inner.player` is a live `AVPlayer` on the main thread.
-            unsafe {
-                inner.player.play();
+    }
+
+    /// Seeks playback to `ms` milliseconds with zero tolerance for scrubber sync.
+    pub fn seek_ms(&self, ms: u64) {
+        let Ok(guard) = self.player.lock() else {
+            return;
+        };
+        let Some(inner) = guard.as_ref() else {
+            return;
+        };
+        let seq = self.seek_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.seeking.store(true, Ordering::Release);
+        let seek_seq = Arc::clone(&self.seek_seq);
+        let seeking = Arc::clone(&self.seeking);
+        let completion = RcBlock::new(move |_finished: Bool| {
+            if seek_seq.load(Ordering::Acquire) == seq {
+                seeking.store(false, Ordering::Release);
             }
-        }
-    }
-
-    fn pause(&self) {
-        if self.detached.get() || MainThreadMarker::new().is_none() {
-            return;
-        }
-        if let Ok(guard) = self.inner.lock()
-            && let Some(inner) = guard.as_ref()
-        {
-            // SAFETY: `inner.player` is a live `AVPlayer` on the main thread.
-            unsafe {
-                inner.player.pause();
-            }
-        }
-    }
-
-    fn seek_ms(&self, position_ms: u64) {
-        if self.detached.get() || MainThreadMarker::new().is_none() {
-            return;
-        }
+        });
         let target = CMTime {
-            value: position_ms as i64,
+            value: ms.min(i64::MAX as u64) as i64,
             timescale: 1_000,
             flags: CMTimeFlags::Valid,
             epoch: 0,
@@ -213,73 +197,198 @@ impl NativeVideoPlayer for MacNativeVideoPlayer {
             flags: CMTimeFlags::Valid,
             epoch: 0,
         };
-        if let Ok(guard) = self.inner.lock()
-            && let Some(inner) = guard.as_ref()
-        {
-            // SAFETY: `seekToTime:toleranceBefore:toleranceAfter:` with zero
-            // tolerance gives frame-accurate scrubbing and trim-loop restarts.
-            unsafe {
-                inner
-                    .player
-                    .seekToTime_toleranceBefore_toleranceAfter(target, zero, zero);
-            }
+        // SAFETY: `seekToTime:toleranceBefore:toleranceAfter:completionHandler:`
+        // with zero tolerance aligns audio cleanly with the preview scrubber
+        // and clears `seeking` only when the latest seek settles.
+        unsafe {
+            inner
+                .0
+                .seekToTime_toleranceBefore_toleranceAfter_completionHandler(
+                    target,
+                    zero,
+                    zero,
+                    &completion,
+                );
         }
     }
 
-    fn current_time_ms(&self) -> u64 {
-        if self.detached.get() || MainThreadMarker::new().is_none() {
-            return 0;
-        }
-        let Ok(guard) = self.inner.lock() else {
-            return 0;
+    /// Mutes or unmutes audio output.
+    pub fn set_muted(&self, muted: bool) {
+        let Ok(guard) = self.player.lock() else {
+            return;
         };
         let Some(inner) = guard.as_ref() else {
-            return 0;
+            return;
         };
-        // SAFETY: `currentTime` is a safe read-only getter on `AVPlayer`.
-        let cm = unsafe { inner.player.currentTime() };
-        cmtime_to_ms(cm).min(self.duration_ms)
+        // SAFETY: `setMuted:` is a safe property setter on `AVPlayer`.
+        unsafe {
+            inner.0.setMuted(muted);
+        }
     }
 
-    fn duration_ms(&self) -> u64 {
-        self.duration_ms
-    }
-
-    fn detach(&self) {
-        if self.detached.replace(true) {
+    /// Updates playback rate (clamped to `[0.25, 4.0]`; `<= 0` pauses).
+    pub fn set_rate(&self, rate: f32) {
+        let Ok(guard) = self.player.lock() else {
+            return;
+        };
+        let Some(inner) = guard.as_ref() else {
+            return;
+        };
+        if !rate.is_finite() || rate <= 0.0 {
+            // SAFETY: `inner.0` is a valid `AVPlayer` protected by `Mutex`.
+            unsafe {
+                inner.0.pause();
+            }
             return;
         }
-        let taken = self.inner.lock().ok().and_then(|mut g| g.take());
-        if let Some(player) = taken {
-            if MainThreadMarker::new().is_some() {
-                player.teardown();
-                drop(player);
-            } else {
-                dispatch2::DispatchQueue::main().exec_async(move || {
-                    player.teardown();
-                    drop(player);
-                });
+        let clamped = rate.clamp(0.25, 4.0);
+        // SAFETY: Updates `defaultRate` for future `play()` calls and updates
+        // `rate` immediately when the player is currently active.
+        unsafe {
+            inner.0.setDefaultRate(clamped);
+            if inner.0.timeControlStatus() != AVPlayerTimeControlStatus::Paused
+                || inner.0.rate() > 0.0
+            {
+                inner.0.setRate(clamped);
             }
         }
+    }
+
+    /// Returns the current playback position in milliseconds when audio is
+    /// present, ready, actively playing, and not mid-seek; otherwise `None`.
+    #[must_use]
+    pub fn current_time_ms(&self) -> Option<u64> {
+        if !self.has_audio || self.seeking.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.player.lock().ok()?;
+        let inner = guard.as_ref()?;
+        // SAFETY: Read-only status, item, rate, and currentTime getters on a
+        // valid `Mutex`-protected `AVPlayer`.
+        let cm = unsafe {
+            if inner.0.status() != AVPlayerStatus::ReadyToPlay {
+                return None;
+            }
+            let item = inner.0.currentItem()?;
+            if item.status() != AVPlayerItemStatus::ReadyToPlay {
+                return None;
+            }
+            if inner.0.timeControlStatus() != AVPlayerTimeControlStatus::Playing
+                || inner.0.rate() <= 0.0
+            {
+                return None;
+            }
+            inner.0.currentTime()
+        };
+        if !cm.flags.contains(CMTimeFlags::Valid) || cm.timescale <= 0 || cm.value < 0 {
+            return None;
+        }
+        let ms = cmtime_to_ms(cm);
+        Some(if self.duration_ms > 0 {
+            ms.min(self.duration_ms)
+        } else {
+            ms
+        })
     }
 }
 
-fn to_appkit_view_rect(host_view: &NSView, bounds: LogicalRect) -> NSRect {
-    let y = if host_view.isFlipped() {
-        bounds.y
-    } else {
-        let host_h = host_view.bounds().size.height;
-        (host_h - (bounds.y + bounds.height)).max(0.0)
-    };
-    NSRect::new(
-        NSPoint::new(bounds.x, y),
-        NSSize::new(bounds.width.max(1.0), bounds.height.max(1.0)),
-    )
+impl Drop for MacPreviewAudioPlayer {
+    fn drop(&mut self) {
+        let taken = self.player.lock().ok().and_then(|mut g| g.take());
+        if let Some(inner) = taken {
+            // SAFETY: Pauses playback and clears the `AVPlayerItem` so audio
+            // stops immediately and decoder resources are released.
+            unsafe {
+                inner.0.pause();
+                inner.0.replaceCurrentItemWithPlayerItem(None);
+            }
+        }
+    }
 }
 
 fn cmtime_to_ms(t: CMTime) -> u64 {
-    if t.timescale <= 0 || t.value <= 0 {
+    if !t.flags.contains(CMTimeFlags::Valid) || t.timescale <= 0 || t.value <= 0 {
         return 0;
     }
     ((t.value as f64 / f64::from(t.timescale)) * 1_000.0).round() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_rejects_missing_or_empty_file() {
+        let missing = std::env::temp_dir().join("apus-nonexistent-preview-audio.mp4");
+        assert!(MacPreviewAudioPlayer::open(&missing).is_err());
+
+        let empty =
+            std::env::temp_dir().join(format!("apus-empty-audio-{}.mp4", std::process::id()));
+        std::fs::write(&empty, b"").expect("write empty file");
+        let res = MacPreviewAudioPlayer::open(&empty);
+        let _ = std::fs::remove_file(&empty);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn cmtime_to_ms_handles_invalid_and_valid_times() {
+        let invalid = CMTime {
+            value: 1000,
+            timescale: 1000,
+            flags: CMTimeFlags(0),
+            epoch: 0,
+        };
+        assert_eq!(cmtime_to_ms(invalid), 0);
+
+        let valid = CMTime {
+            value: 1500,
+            timescale: 600,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        };
+        assert_eq!(cmtime_to_ms(valid), 2500);
+    }
+
+    #[test]
+    fn preview_audio_player_returns_none_on_video_only_mp4_and_controls_do_not_panic() {
+        let mp4 =
+            std::env::temp_dir().join(format!("apus-player-smoke-{}.mp4", std::process::id()));
+        crate::macos::recorder::tests::write_synthetic_mp4(&mp4, 320, 240, 30, 15);
+
+        let mut frame_hashes = Vec::new();
+        let media_ms = crate::load_recording_preview_stream(&mp4, 640, 60, |pf| {
+            let hash = pf.rgba.iter().fold(0u64, |acc, &b| {
+                acc.wrapping_mul(131).wrapping_add(u64::from(b))
+            });
+            frame_hashes.push(hash);
+            true
+        })
+        .expect("decode preview stream");
+        assert!(media_ms >= 1_800, "unexpected media_ms: {media_ms}");
+        let unique_frames = frame_hashes
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        assert!(
+            unique_frames > 4,
+            "preview stream should decode distinct animated frames, got {unique_frames}"
+        );
+
+        let player = crate::PreviewAudioPlayer::open(&mp4).expect("open synthetic MP4");
+        assert!(!player.inner.has_audio());
+        player.set_muted(true);
+        player.set_rate(1.5);
+        player.seek_ms(200);
+        player.play();
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        assert_eq!(
+            player.current_time_ms(),
+            None,
+            "video-only MP4 must not emit a stalled Some(0) audio clock"
+        );
+        player.pause();
+        drop(player);
+
+        let _ = std::fs::remove_file(&mp4);
+    }
 }

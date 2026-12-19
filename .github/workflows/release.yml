@@ -46,11 +46,18 @@ jobs:
 
       - name: Resolve release version
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid release tag format: ${TAG}"
+            exit 1
           fi
           VERSION="${TAG#v}"
           CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
@@ -63,54 +70,54 @@ jobs:
 
       - name: Import signing certificate
         env:
-          CAPTR_SIGN_CERT_P12_BASE64: ${{ secrets.CAPTR_SIGN_CERT_P12_BASE64 }}
-          CAPTR_SIGN_CERT_PASSWORD: ${{ secrets.CAPTR_SIGN_CERT_PASSWORD }}
+          APUS_SIGN_CERT_P12_BASE64: ${{ secrets.APUS_SIGN_CERT_P12_BASE64 }}
+          APUS_SIGN_CERT_PASSWORD: ${{ secrets.APUS_SIGN_CERT_PASSWORD }}
         run: ./scripts/ci-import-signing-cert.sh
 
-      - name: Build Captr.app bundle
+      - name: Build Apus.app bundle
         env:
-          CAPTR_VERSION: ${{ steps.meta.outputs.version }}
+          APUS_VERSION: ${{ steps.meta.outputs.version }}
           CARGO_BUILD_TARGET: ${{ matrix.target }}
-          CAPTR_SENTRY_DSN: ${{ secrets.CAPTR_SENTRY_DSN }}
+          APUS_SENTRY_DSN: ${{ secrets.APUS_SENTRY_DSN }}
         run: ./scripts/bundle-macos.sh
 
       - name: Package DMG and ZIP archives
         env:
-          CAPTR_UPDATE_PRIVATE_KEY: ${{ secrets.CAPTR_UPDATE_PRIVATE_KEY }}
+          APUS_UPDATE_PRIVATE_KEY: ${{ secrets.APUS_UPDATE_PRIVATE_KEY }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           ARCH="${{ matrix.arch }}"
           DIST_DIR="dist"
           DMG_STAGE="target/dmg-stage"
-          ZIP_NAME="Captr-${TAG}-macos-${ARCH}.zip"
-          DMG_NAME="Captr-${TAG}-macos-${ARCH}.dmg"
+          ZIP_NAME="Apus-${TAG}-macos-${ARCH}.zip"
+          DMG_NAME="Apus-${TAG}-macos-${ARCH}.dmg"
 
           mkdir -p "$DIST_DIR"
           rm -rf "$DMG_STAGE"
           mkdir -p "$DMG_STAGE"
 
           # 1. ZIP archive (preserves macOS bundle metadata & code signature)
-          ditto -c -k --sequesterRsrc --keepParent "target/bundle/Captr.app" "${DIST_DIR}/${ZIP_NAME}"
+          ditto -c -k --sequesterRsrc --keepParent "target/bundle/Apus.app" "${DIST_DIR}/${ZIP_NAME}"
 
           # 2. Drag-to-Applications DMG installer
-          cp -R "target/bundle/Captr.app" "${DMG_STAGE}/Captr.app"
+          cp -R "target/bundle/Apus.app" "${DMG_STAGE}/Apus.app"
           ln -s /Applications "${DMG_STAGE}/Applications"
           hdiutil create \
-            -volname "Captr ${TAG}" \
+            -volname "Apus ${TAG}" \
             -srcfolder "$DMG_STAGE" \
             -ov \
             -format UDZO \
             "${DIST_DIR}/${DMG_NAME}"
 
           # 3. Ed25519-sign the updater ZIP (<zip>.sig, hex) for in-app updates
-          if [ -n "${CAPTR_UPDATE_PRIVATE_KEY:-}" ]; then
-            cargo run -q --release -p captr-platform --example update_sign -- sign "${DIST_DIR}/${ZIP_NAME}"
+          if [ -n "${APUS_UPDATE_PRIVATE_KEY:-}" ]; then
+            cargo run -q --release -p apus-platform --example update_sign -- sign "${DIST_DIR}/${ZIP_NAME}"
           else
-            echo "::warning::CAPTR_UPDATE_PRIVATE_KEY is not set; in-app update signature skipped."
+            echo "::warning::APUS_UPDATE_PRIVATE_KEY is not set; in-app update signature skipped."
           fi
 
           # 4. Stable, version-less aliases for the website's permanent download links
-          cp "${DIST_DIR}/${DMG_NAME}" "${DIST_DIR}/Captr-macos-${ARCH}.dmg"
+          cp "${DIST_DIR}/${DMG_NAME}" "${DIST_DIR}/Apus-macos-${ARCH}.dmg"
 
           # 5. Generate per-arch SHA256 checksums
           (cd "$DIST_DIR" && shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > "SHA256SUMS-${ARCH}.txt")
@@ -119,7 +126,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: captr-macos-${{ matrix.arch }}
+          name: apus-macos-${{ matrix.arch }}
           path: dist/*
 
   publish-release:
@@ -143,11 +150,18 @@ jobs:
 
       - name: Resolve tag & prerelease flag
         id: release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid release tag format: ${TAG}"
+            exit 1
           fi
           PRERELEASE="false"
           if echo "$TAG" | grep -qE "-(alpha|beta|rc)"; then
@@ -160,24 +174,24 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release.outputs.tag }}
-          name: Captr ${{ steps.release.outputs.tag }}
+          name: Apus ${{ steps.release.outputs.tag }}
           prerelease: ${{ steps.release.outputs.prerelease }}
           generate_release_notes: true
           body: |
             ### Install via Homebrew (Recommended · macOS 15+)
             ```bash
-            brew tap hengistchan/captr https://github.com/hengistchan/captr
-            brew trust hengistchan/captr   # required on Homebrew 7+
-            brew install --cask captr
+            brew tap hengistchan/apus https://github.com/hengistchan/apus
+            brew trust hengistchan/apus   # required on Homebrew 7+
+            brew install --cask apus
             ```
-            To upgrade later: `brew upgrade --cask captr`
+            To upgrade later: `brew upgrade --cask apus`
 
             ### Manual Downloads (macOS 15+)
-            - **Apple Silicon (M1/M2/M3/M4)**: `Captr-${{ steps.release.outputs.tag }}-macos-arm64.dmg` (or `.zip`)
-            - **Intel Mac**: `Captr-${{ steps.release.outputs.tag }}-macos-x64.dmg` (or `.zip`)
+            - **Apple Silicon (M1/M2/M3/M4)**: `Apus-${{ steps.release.outputs.tag }}-macos-arm64.dmg` (or `.zip`)
+            - **Intel Mac**: `Apus-${{ steps.release.outputs.tag }}-macos-x64.dmg` (or `.zip`)
 
             > **Note on Gatekeeper (Manual Download)**
-            > Installing via Homebrew automatically handles quarantine attributes. If you download the DMG manually, run `xattr -cr /Applications/Captr.app` after dragging `Captr.app` into `/Applications`.
+            > Installing via Homebrew automatically handles quarantine attributes. If you download the DMG manually, run `xattr -cr /Applications/Apus.app` after dragging `Apus.app` into `/Applications`.
           files: |
             release-assets/*.dmg
             release-assets/*.zip
@@ -192,7 +206,7 @@ jobs:
           curl -fsSL -o SHA256SUMS.txt "${BASE}/SHA256SUMS.txt"
           for ARCH in arm64 x64; do
             for EXT in dmg zip; do
-              NAME="Captr-${TAG}-macos-${ARCH}.${EXT}"
+              NAME="Apus-${TAG}-macos-${ARCH}.${EXT}"
               curl -fsSL --retry 5 --retry-delay 5 -o "$NAME" "${BASE}/${NAME}"
               EXPECTED="$(awk -v f="$NAME" '$2 == f { print $1; exit }' SHA256SUMS.txt)"
               ACTUAL="$(sha256sum "$NAME" | awk '{print $1}')"
@@ -202,12 +216,14 @@ jobs:
               fi
             done
             # Updater signature must be published and be 64 bytes of hex.
-            SIG="$(curl -fsSL "${BASE}/Captr-${TAG}-macos-${ARCH}.zip.sig" || true)"
+            SIG="$(curl -fsSL "${BASE}/Apus-${TAG}-macos-${ARCH}.zip.sig" || true)"
             if ! echo "$SIG" | grep -Eq '^[0-9a-f]{128}$'; then
               echo "::warning::Updater signature missing or malformed for ${ARCH}; in-app update will be unavailable."
             fi
-            # Permanent version-less download link must resolve.
-            curl -fsSIL -o /dev/null "https://github.com/${{ github.repository }}/releases/latest/download/Captr-macos-${ARCH}.dmg"
+            # Permanent version-less download link must resolve for stable releases.
+            if [ "${{ steps.release.outputs.prerelease }}" = "false" ]; then
+              curl -fsSIL -o /dev/null "https://github.com/${{ github.repository }}/releases/latest/download/Apus-macos-${ARCH}.dmg"
+            fi
           done
           echo "All release assets verified."
 
@@ -222,8 +238,8 @@ jobs:
         run: |
           TAG="${{ steps.release.outputs.tag }}"
           VERSION="${TAG#v}"
-          ARM_SHA="$(awk -v f="Captr-${TAG}-macos-arm64.dmg" '$2 == f { print $1; exit }' "${RUNNER_TEMP}/SHA256SUMS.txt")"
-          X64_SHA="$(awk -v f="Captr-${TAG}-macos-x64.dmg" '$2 == f { print $1; exit }' "${RUNNER_TEMP}/SHA256SUMS.txt")"
+          ARM_SHA="$(awk -v f="Apus-${TAG}-macos-arm64.dmg" '$2 == f { print $1; exit }' "${RUNNER_TEMP}/SHA256SUMS.txt")"
+          X64_SHA="$(awk -v f="Apus-${TAG}-macos-x64.dmg" '$2 == f { print $1; exit }' "${RUNNER_TEMP}/SHA256SUMS.txt")"
           if [ -z "$ARM_SHA" ] || [ -z "$X64_SHA" ]; then
             echo "Missing DMG SHA256 in SHA256SUMS.txt; skipping Cask update."
             exit 0
@@ -232,7 +248,7 @@ jobs:
           python3 - "$VERSION" "$ARM_SHA" "$X64_SHA" <<'PY'
           import pathlib, re, sys
           version, arm_sha, x64_sha = sys.argv[1:4]
-          p = pathlib.Path("Casks/captr.rb")
+          p = pathlib.Path("Casks/apus.rb")
           text = p.read_text(encoding="utf-8")
           text = re.sub(r'version "[^"]+"', f'version "{version}"', text, count=1)
           text = re.sub(
@@ -246,8 +262,8 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/captr.rb
+          git add Casks/apus.rb
           if ! git diff --cached --quiet; then
-            git commit -m "chore(cask): update captr to ${TAG}"
+            git commit -m "chore(cask): update apus to ${TAG}"
             git push origin main
           fi

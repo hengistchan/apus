@@ -28,16 +28,27 @@ jobs:
           key: ci-core-linux
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy captr-core and captr-platform (non-macOS)
-        run: cargo clippy -p captr-core -p captr-platform --all-targets -- -D warnings
-      - name: Test captr-core and captr-platform (non-macOS)
-        run: cargo test -p captr-core -p captr-platform
-      - name: Verify captr-core has zero GPUI or OS dependencies
+      - name: Clippy apus-core and apus-platform (non-macOS)
+        run: cargo clippy -p apus-core -p apus-platform --all-targets -- -D warnings
+      - name: Test apus-core and apus-platform (non-macOS)
+        run: cargo test -p apus-core -p apus-platform
+      - name: Check apus-core benchmark targets
+        run: cargo check -p apus-core --benches
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
+      - name: Verify apus-core has zero UI framework or OS dependencies
         run: |
-          TREE=$(cargo tree -p captr-core)
+          TREE=$(cargo tree -p apus-core)
           echo "$TREE"
-          if echo "$TREE" | grep -E "gpui|objc2|core-graphics|raw-window-handle"; then
-            echo "ERROR: captr-core must remain 100% pure Rust without GPUI or OS crates."
+          if echo "$TREE" | grep -E "nsh-|gpui|objc2|core-graphics|raw-window-handle"; then
+            echo "ERROR: apus-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
+            exit 1
+          fi
+      - name: Verify apus-platform has zero UI framework dependencies
+        run: |
+          TREE=$(cargo tree -p apus-platform)
+          if echo "$TREE" | grep -E "nsh-|gpui"; then
+            echo "ERROR: apus-platform must not depend on NSH or GPUI UI framework crates."
             exit 1
           fi
 
@@ -57,7 +68,48 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --workspace
-      - name: Check gpui-fast feature
+      - name: Check workspace benchmark targets
+        run: cargo check --workspace --benches
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
+      - name: Verify apus-core has zero UI framework or OS dependencies
         run: |
-          cargo check --workspace --features gpui-fast
-          cargo check -p captr-app --no-default-features --features gpui-fast
+          TREE=$(cargo tree -p apus-core)
+          echo "$TREE"
+          if echo "$TREE" | grep -E "nsh-|gpui|objc2|core-graphics|raw-window-handle"; then
+            echo "ERROR: apus-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
+            exit 1
+          fi
+      - name: Verify apus-platform has zero UI framework dependencies
+        run: |
+          TREE=$(cargo tree -p apus-platform)
+          if echo "$TREE" | grep -E "nsh-|gpui"; then
+            echo "ERROR: apus-platform must not depend on NSH or GPUI UI framework crates."
+            exit 1
+          fi
+      - name: Verify apus-app has zero unsafe and no hardcoded i18n branches outside i18n.rs
+        run: |
+          if grep -rnE '\bunsafe\b' crates/app/src/; then
+            echo "ERROR: apus-app must remain 100% safe Rust (keep FFI unsafe in apus-platform)."
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          bad = []
+          for p in Path("crates/app/src").rglob("*.rs"):
+              if p.name == "i18n.rs":
+                  continue
+              for idx, line in enumerate(p.read_text().splitlines(), 1):
+                  if line.strip().startswith("#[cfg(test)]"):
+                      break
+                  if "ResolvedLanguage::" in line:
+                      bad.append(f"{p}:{idx}: {line.strip()}")
+          if bad:
+              print("ERROR: Hardcoded ResolvedLanguage:: branches found outside i18n.rs:")
+              print("\n".join(bad))
+              sys.exit(1)
+          PY
+
+      - name: End-to-end release bundle, link, OCR worker, and memory verification
+        run: ./scripts/verify-macos-e2e.sh

@@ -1,4 +1,4 @@
-//! Pure domain models for Captr vector & pixel-redaction annotations.
+//! Pure domain models for Apus vector & pixel-redaction annotations.
 
 use crate::coords::{LogicalPoint, LogicalRect};
 use crate::image::RgbaColor;

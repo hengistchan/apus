@@ -2,7 +2,8 @@
 //! presentation overlays (click highlight ripples + Keystroke HUD).
 
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
 use objc2::MainThreadMarker;
@@ -13,41 +14,152 @@ use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSS
 use crate::error::PlatformError;
 use crate::traits::{InputActivityEvent, InputActivityMonitor, InputMonitorGuard};
 
-/// RAII guard that removes the registered AppKit `NSEvent` global monitor on drop.
-pub struct MacInputMonitorGuard {
+struct MonitorState {
+    cancelled: bool,
     monitor: Option<usize>,
 }
 
-// SAFETY: `monitor` stores the retained Objective-C token pointer address only
-// so `Drop` can release it back on the macOS main thread.
+/// RAII guard that removes the registered AppKit `NSEvent` global monitor on drop.
+///
+/// Safe to construct and drop from any thread (including NSH's `nsh-engine`
+/// thread): both registration and removal are marshalled onto the macOS main
+/// queue with a shared cancellation flag so rapid start/drop cycles never leak
+/// monitors or deadlock.
+pub struct MacInputMonitorGuard {
+    state: Arc<Mutex<MonitorState>>,
+    active: Arc<AtomicBool>,
+}
+
+// SAFETY: `MonitorState::monitor` stores the retained Objective-C token address
+// solely so main-thread removal can reclaim and unregister it exactly once.
 unsafe impl Send for MacInputMonitorGuard {}
 
 impl InputMonitorGuard for MacInputMonitorGuard {}
 
-impl Drop for MacInputMonitorGuard {
-    fn drop(&mut self) {
-        let Some(raw_addr) = self.monitor.take() else {
-            return;
-        };
-        let remove = move || {
-            if let Some(ptr) = NonNull::new(raw_addr as *mut AnyObject) {
-                // SAFETY: `ptr` was returned by `Retained::into_raw` from
-                // `NSEvent::addGlobalMonitorForEventsMatchingMask_handler` and
-                // is removed exactly once on the macOS main thread.
-                unsafe {
-                    let retained = Retained::from_raw(ptr.as_ptr());
-                    if let Some(obj) = retained {
-                        NSEvent::removeMonitor(&obj);
-                    }
+fn remove_monitor_on_main_thread(raw_addr: usize) {
+    let remove = move || {
+        if let Some(ptr) = NonNull::new(raw_addr as *mut AnyObject) {
+            // SAFETY: `ptr` was returned by `Retained::into_raw` from
+            // `NSEvent::addGlobalMonitorForEventsMatchingMask_handler` and
+            // is removed exactly once on the macOS main thread.
+            unsafe {
+                let retained = Retained::from_raw(ptr.as_ptr());
+                if let Some(obj) = retained {
+                    NSEvent::removeMonitor(&obj);
                 }
             }
+        }
+    };
+    if MainThreadMarker::new().is_some() {
+        remove();
+    } else {
+        dispatch2::DispatchQueue::main().exec_async(remove);
+    }
+}
+
+impl Drop for MacInputMonitorGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        let raw_addr = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.cancelled = true;
+            guard.monitor.take()
         };
-        if MainThreadMarker::new().is_some() {
-            remove();
-        } else {
-            dispatch2::DispatchQueue::main().exec_async(remove);
+        if let Some(addr) = raw_addr {
+            remove_monitor_on_main_thread(addr);
         }
     }
+}
+
+fn install_monitor_on_main_thread(
+    state: Arc<Mutex<MonitorState>>,
+    active: Arc<AtomicBool>,
+    capture_clicks: bool,
+    capture_keys: bool,
+    on_event: Arc<dyn Fn(InputActivityEvent) + Send + Sync>,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    {
+        let guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.cancelled {
+            return;
+        }
+    }
+
+    let mut mask = NSEventMask::empty();
+    if capture_clicks {
+        mask |= NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
+    }
+    if capture_keys {
+        mask |= NSEventMask::KeyDown;
+    }
+    if mask.is_empty() {
+        return;
+    }
+
+    let primary_height = NSScreen::screens(mtm)
+        .firstObject()
+        .map_or(0.0, |s| s.frame().size.height);
+
+    let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| {
+        if !active.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: AppKit guarantees `event_ptr` is a valid `NSEvent` for
+        // the duration of the monitor callback.
+        let event = unsafe { event_ptr.as_ref() };
+        let ev_type = event.r#type();
+        match ev_type {
+            NSEventType::LeftMouseDown | NSEventType::RightMouseDown if capture_clicks => {
+                let loc = NSEvent::mouseLocation();
+                let global_y = if primary_height > 0.0 {
+                    primary_height - loc.y
+                } else {
+                    loc.y
+                };
+                on_event(InputActivityEvent::MouseDown {
+                    global_x: loc.x,
+                    global_y,
+                    is_right: ev_type == NSEventType::RightMouseDown,
+                });
+            }
+            NSEventType::KeyDown if capture_keys => {
+                if event.isARepeat() {
+                    return;
+                }
+                if let Some(label) = format_key_event(event) {
+                    on_event(InputActivityEvent::KeyDown { label });
+                }
+            }
+            _ => {}
+        }
+    });
+
+    let Some(monitor_obj) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block)
+    else {
+        return;
+    };
+
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.cancelled {
+        drop(guard);
+        // SAFETY: `monitor_obj` was just returned on the main thread and has
+        // not been stored anywhere else.
+        unsafe {
+            NSEvent::removeMonitor(&monitor_obj);
+        }
+        return;
+    }
+    guard.monitor = Some(Retained::into_raw(monitor_obj) as usize);
 }
 
 /// macOS `NSEvent` global monitor implementation of [`InputActivityMonitor`].
@@ -61,56 +173,39 @@ impl InputActivityMonitor for MacInputActivityMonitor {
         capture_keys: bool,
         on_event: Arc<dyn Fn(InputActivityEvent) + Send + Sync>,
     ) -> Result<Box<dyn InputMonitorGuard>, PlatformError> {
-        let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread)?;
-        let mut mask = NSEventMask::empty();
-        if capture_clicks {
-            mask |= NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
-        }
-        if capture_keys {
-            mask |= NSEventMask::KeyDown;
-        }
-        if mask.is_empty() {
-            return Ok(Box::new(MacInputMonitorGuard { monitor: None }));
+        let state = Arc::new(Mutex::new(MonitorState {
+            cancelled: false,
+            monitor: None,
+        }));
+        let active = Arc::new(AtomicBool::new(true));
+
+        if !capture_clicks && !capture_keys {
+            return Ok(Box::new(MacInputMonitorGuard { state, active }));
         }
 
-        let primary_height = NSScreen::screens(mtm)
-            .firstObject()
-            .map_or(0.0, |s| s.frame().size.height);
+        let state_bg = Arc::clone(&state);
+        let active_bg = Arc::clone(&active);
+        if MainThreadMarker::new().is_some() {
+            install_monitor_on_main_thread(
+                state_bg,
+                active_bg,
+                capture_clicks,
+                capture_keys,
+                on_event,
+            );
+        } else {
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                install_monitor_on_main_thread(
+                    state_bg,
+                    active_bg,
+                    capture_clicks,
+                    capture_keys,
+                    on_event,
+                );
+            });
+        }
 
-        let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| {
-            // SAFETY: AppKit guarantees `event_ptr` is a valid `NSEvent` for
-            // the duration of the monitor callback.
-            let event = unsafe { event_ptr.as_ref() };
-            let ev_type = event.r#type();
-            match ev_type {
-                NSEventType::LeftMouseDown | NSEventType::RightMouseDown if capture_clicks => {
-                    let loc = NSEvent::mouseLocation();
-                    let global_y = if primary_height > 0.0 {
-                        primary_height - loc.y
-                    } else {
-                        loc.y
-                    };
-                    on_event(InputActivityEvent::MouseDown {
-                        global_x: loc.x,
-                        global_y,
-                        is_right: ev_type == NSEventType::RightMouseDown,
-                    });
-                }
-                NSEventType::KeyDown if capture_keys => {
-                    if event.isARepeat() {
-                        return;
-                    }
-                    if let Some(label) = format_key_event(event) {
-                        on_event(InputActivityEvent::KeyDown { label });
-                    }
-                }
-                _ => {}
-            }
-        });
-
-        let monitor_opt = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
-        let monitor = monitor_opt.map(|m| Retained::into_raw(m) as usize);
-        Ok(Box::new(MacInputMonitorGuard { monitor }))
+        Ok(Box::new(MacInputMonitorGuard { state, active }))
     }
 }
 

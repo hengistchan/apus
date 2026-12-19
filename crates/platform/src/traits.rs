@@ -3,13 +3,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use captr_core::annotation::AnnotationShape;
-use captr_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
-use captr_core::image::{PixelFormat, RgbaImageData, crop_to_rgba, swap_red_blue_in_place};
-use captr_core::recording::RecordingOptions;
-use captr_core::settings::{Hotkey, ResolvedLanguage, ThemePreference};
-use captr_core::window::WindowSnapshot;
-use raw_window_handle::RawWindowHandle;
+use apus_core::annotation::AnnotationShape;
+use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
+use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba, swap_red_blue_in_place};
+use apus_core::recording::RecordingOptions;
+use apus_core::settings::CaptureColorProfile;
+use apus_core::window::WindowSnapshot;
 
 use crate::error::PlatformError;
 
@@ -22,8 +21,10 @@ pub struct CapturedFrame {
     pub size: PhysicalSize,
     /// Native pixel byte order (`Bgra8` on macOS for zero-copy Metal upload).
     pub format: PixelFormat,
+    /// Color profile of the captured pixel values (`Srgb` or `DisplayP3`).
+    pub color_profile: CaptureColorProfile,
     /// Tightly packed 32-bit pixel data (`size.width * size.height * 4` bytes).
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<[u8]>,
 }
 
 impl CapturedFrame {
@@ -34,7 +35,8 @@ impl CapturedFrame {
             display,
             size,
             format: PixelFormat::Rgba8,
-            pixels: rgba,
+            color_profile: CaptureColorProfile::Srgb,
+            pixels: Arc::from(rgba),
         }
     }
 
@@ -45,19 +47,28 @@ impl CapturedFrame {
             display,
             size,
             format: PixelFormat::Bgra8,
-            pixels: bgra,
+            color_profile: CaptureColorProfile::Srgb,
+            pixels: Arc::from(bgra),
         }
     }
 
-    /// Consumes this frame and returns tightly packed BGRA8 pixels without
-    /// allocating a second buffer (zero-copy when already `Bgra8`, in-place
-    /// lossless channel swap when `Rgba8`).
+    /// Tags this frame with an explicit [`CaptureColorProfile`].
     #[must_use]
-    pub fn into_bgra(mut self) -> Vec<u8> {
+    pub const fn with_color_profile(mut self, color_profile: CaptureColorProfile) -> Self {
+        self.color_profile = color_profile;
+        self
+    }
+
+    /// Consumes this frame and returns tightly packed BGRA8 pixels without
+    /// allocating a second buffer when uniquely owned (in-place lossless
+    /// channel swap when `Rgba8`).
+    #[must_use]
+    pub fn into_bgra(self) -> Vec<u8> {
+        let mut vec = self.pixels.to_vec();
         if self.format == PixelFormat::Rgba8 {
-            swap_red_blue_in_place(&mut self.pixels);
+            swap_red_blue_in_place(&mut vec);
         }
-        self.pixels
+        vec
     }
 }
 
@@ -79,6 +90,9 @@ pub trait ScreenCapturer: Send + Sync {
     /// Optionally warms up OS capture metadata (e.g. `SCShareableContent` on
     /// macOS) on a background thread after startup so the first capture is fast.
     fn prewarm(&self) {}
+
+    /// Configures the preferred capture color profile (`Srgb` vs `DisplayP3`).
+    fn set_color_profile(&self, _profile: CaptureColorProfile) {}
 
     /// Captures all active displays synchronously or via blocking bridge before
     /// overlay windows are displayed.
@@ -103,7 +117,7 @@ pub trait ScreenCapturer: Send + Sync {
 
     /// Starts a push-based live frame stream (e.g. `SCStream` on macOS 15+)
     /// scoped to `phys_rect` on `display_id`, optionally excluding windows owned
-    /// by `exclude_pid` (such as Captr's own Scroll HUD and guide border).
+    /// by `exclude_pid` (such as Apus's own Scroll HUD and guide border).
     fn start_region_stream(
         &self,
         _display_id: u32,
@@ -127,7 +141,7 @@ pub struct RecordingRequest {
     pub options: RecordingOptions,
     /// Destination file path (`.mp4` or `.gif`).
     pub output_path: PathBuf,
-    /// Optional PID whose windows (e.g. Captr's Recording HUD & border) should
+    /// Optional PID whose windows (e.g. Apus's Recording HUD & border) should
     /// be excluded from the recording.
     pub exclude_pid: Option<i32>,
 }
@@ -201,6 +215,10 @@ pub trait OcrEngine: Send + Sync {
         rgba: &[u8],
         size: PhysicalSize,
     ) -> Result<Vec<OcrBlock>, PlatformError>;
+
+    /// Optionally prewarms neural OCR models/lexicons in the background at
+    /// app startup so the first user OCR request avoids cold-start latency.
+    fn prewarm(&self) {}
 }
 
 /// Native OS text rasterizer for compositing [`AnnotationShape::Text`] into
@@ -221,6 +239,29 @@ pub trait ClipboardProvider: Send + Sync {
     /// Copies an RGBA8 image to the system clipboard.
     fn write_image_rgba(&self, rgba: &[u8], size: PhysicalSize) -> Result<(), PlatformError>;
 
+    /// Copies an RGBA8 image to the system clipboard with `pHYs` DPI metadata
+    /// matching `scale_factor` (e.g. 144 DPI at `2.0` Retina).
+    fn write_image_rgba_with_scale(
+        &self,
+        rgba: &[u8],
+        size: PhysicalSize,
+        _scale_factor: f64,
+    ) -> Result<(), PlatformError> {
+        self.write_image_rgba(rgba, size)
+    }
+
+    /// Copies an RGBA8 image to the system clipboard with `pHYs` DPI metadata
+    /// and an explicit [`CaptureColorProfile`] (`sRGB` or `Display P3` ICC).
+    fn write_image_rgba_with_profile(
+        &self,
+        rgba: &[u8],
+        size: PhysicalSize,
+        scale_factor: f64,
+        _color_profile: CaptureColorProfile,
+    ) -> Result<(), PlatformError> {
+        self.write_image_rgba_with_scale(rgba, size, scale_factor)
+    }
+
     /// Copies UTF-8 plain text to the system clipboard.
     fn write_text(&self, text: &str) -> Result<(), PlatformError>;
 
@@ -228,184 +269,6 @@ pub trait ClipboardProvider: Send + Sync {
     /// clipboard so it can be pasted directly into Finder, chat apps, or PRs.
     fn write_file_url(&self, _path: &std::path::Path) -> Result<(), PlatformError> {
         Err(PlatformError::Unimplemented("clipboard file URL"))
-    }
-}
-
-/// Platform-agnostic global hotkey specification.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HotkeySpec {
-    /// Human-readable accelerator label (e.g. `"Cmd+Shift+A"`).
-    pub label: String,
-}
-
-/// Registers and manages system-wide keyboard shortcuts.
-pub trait GlobalHotkeyManager {
-    /// Registers the primary capture hotkey and returns its opaque identifier.
-    fn register_capture_hotkey(&mut self) -> Result<u32, PlatformError>;
-
-    /// Non-blocking poll for whether the capture hotkey was triggered.
-    fn poll_capture_triggered(&self) -> bool;
-}
-
-/// Actions emitted by the system menu-bar / tray icon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayAction {
-    /// Trigger an immediate screenshot capture.
-    Capture,
-    /// Open the Preferences window.
-    OpenPreferences,
-    /// Quit Captr.
-    Quit,
-}
-
-/// Manages the menu-bar / system tray icon and its context menu.
-pub trait TrayManager {
-    /// Non-blocking poll for the next pending tray menu action.
-    fn poll_action(&self) -> Option<TrayAction>;
-}
-
-/// Window presentation modes applied through [`WindowOverlayExt`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum OverlayWindowMode {
-    /// Full-screen capture overlay above Dock, menu bar, and full-screen apps,
-    /// explicitly snapped to `display_bounds` (global top-left logical points)
-    /// so macOS never shifts the window below the menu bar or notch.
-    CaptureOverlay {
-        /// Target display bounds in global top-left logical coordinates.
-        display_bounds: LogicalRect,
-        /// Whether this display's overlay should become the key window on open.
-        make_key: bool,
-    },
-    /// Borderless always-on-top floating Smart Pin window.
-    SmartPin {
-        /// Optional target window bounds in global top-left logical coordinates.
-        /// When `Some`, repositions and resizes the native window cleanly.
-        bounds: Option<LogicalRect>,
-        /// Native window opacity in `[0.2, 1.0]`.
-        opacity: f64,
-        /// Whether the pin window should become key.
-        make_key: bool,
-    },
-    /// Borderless, click-through floating guide frame for Scroll Capture.
-    ScrollGuide {
-        /// Exact global logical bounds of the guide border window.
-        bounds: LogicalRect,
-    },
-    /// Borderless, click-through floating presentation overlay (click ripples +
-    /// Keystroke HUD) that is intentionally **included** in Screen Recording output.
-    RecordingEffects {
-        /// Exact global logical bounds of the recording region.
-        bounds: LogicalRect,
-    },
-}
-
-/// Configures native OS window attributes (window level, Spaces behavior,
-/// instant animation-free dismissal) without leaking OS types
-/// into `captr-app`.
-pub trait WindowOverlayExt: Send + Sync {
-    /// Applies overlay or Smart Pin behavior to an existing native window.
-    fn configure_window(
-        &self,
-        handle: RawWindowHandle,
-        mode: OverlayWindowMode,
-    ) -> Result<(), PlatformError>;
-
-    /// Fast-path resize for a Smart Pin window during live zoom (skips
-    /// shadow invalidation and synchronous redraws).
-    fn resize_pin_window(
-        &self,
-        _handle: RawWindowHandle,
-        _bounds: LogicalRect,
-    ) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Restores the Smart Pin window's native drop shadow after live zoom settles.
-    fn restore_pin_shadow(&self, _handle: RawWindowHandle) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Returns the native window's current frame in global top-left logical
-    /// coordinates, if supported on the host OS.
-    fn window_bounds(
-        &self,
-        _handle: RawWindowHandle,
-    ) -> Result<Option<LogicalRect>, PlatformError> {
-        Ok(None)
-    }
-
-    /// Immediately hides a native overlay window with zero OS animation
-    /// prior to tearing down the UI window, preventing cross-monitor flashes
-    /// during multi-display dismissal.
-    fn dismiss_window(&self, _handle: RawWindowHandle) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Hides a pooled native overlay window off-screen (`orderOut:` on macOS)
-    /// with zero animation while keeping the underlying UI window alive for
-    /// instant reuse on the next capture.
-    fn hide_window(&self, _handle: RawWindowHandle) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Enables or disables system-wide `Esc` capture cancellation while a
-    /// capture overlay session is active.
-    ///
-    /// On macOS, `NonactivatingPanel` overlays intentionally avoid stealing
-    /// app activation from underlying apps; temporarily registering `Esc`
-    /// ensures pressing `Esc` always cancels the capture session without
-    /// leaking the keystroke to the background app.
-    fn set_capture_escape_enabled(&self, _enabled: bool) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Toggles OS text-input (IME) mode on an active capture overlay window.
-    ///
-    /// On macOS, capture overlays normally use `NonactivatingPanel` and a high
-    /// window level so they never steal focus or jump Spaces. While inline text
-    /// annotation is active, enabling text-input mode activates the app,
-    /// temporarily clears `NonactivatingPanel` so macOS routes input-source
-    /// switches (`Caps Lock`, `Ctrl+Space`, `Globe`) to the overlay, and lowers
-    /// the window level below the system IME candidate bar while staying above
-    /// the menu bar, Dock, and fullscreen apps.
-    fn set_text_input_mode(
-        &self,
-        _handle: RawWindowHandle,
-        _enabled: bool,
-    ) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Re-registers the system-wide capture shortcut live (and updates the
-    /// menu-bar label) without restarting Captr.
-    fn set_capture_hotkey(&self, _hotkey: Hotkey) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Re-registers the system-wide screen-recording shortcut live (and updates
-    /// the menu-bar label) without restarting Captr.
-    fn set_record_hotkey(&self, _hotkey: Hotkey) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Temporarily suspends or resumes global capture/record hotkeys (used
-    /// while the user is recording a custom shortcut in Preferences so pressing
-    /// the existing hotkey does not fire an action).
-    fn set_hotkeys_suspended(&self, _suspended: bool) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Updates native OS shell labels (e.g. menu-bar dropdown items) live when
-    /// the user changes the display language.
-    fn set_shell_language(&self, _lang: ResolvedLanguage) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    /// Queries the top hardware safe-area inset (e.g. MacBook camera notch height
-    /// in logical points) for the display hosting `handle`. Must be called on
-    /// the main thread; returns `0.0` when unavailable or on non-notched displays.
-    fn window_safe_area_top(&self, _handle: RawWindowHandle) -> f64 {
-        0.0
     }
 }
 
@@ -433,9 +296,10 @@ pub trait PermissionChecker: Send + Sync {
     /// user enables UI-element Smart Snap in Preferences).
     fn request_accessibility(&self) -> Result<(), PlatformError>;
 
-    /// Clears this app's stale Screen Recording and Accessibility grants so the
-    /// system prompts again. Needed when a switch of code-signing identity left
-    /// an orphaned "enabled" entry that no longer matches the running binary.
+    /// Clears this app's stale Screen Recording, Accessibility, and Microphone
+    /// grants so the system prompts again. Needed when a switch of code-signing
+    /// identity left an orphaned "enabled" entry that no longer matches the
+    /// running binary.
     fn reset_permission_records(&self) -> Result<(), PlatformError> {
         Err(PlatformError::Unimplemented("permission reset"))
     }
@@ -459,7 +323,7 @@ pub trait PermissionChecker: Send + Sync {
 
 /// Manages OS "Launch at Login" registration (e.g. macOS `SMAppService`).
 pub trait LaunchAtLoginProvider: Send + Sync {
-    /// Returns `true` if Captr is currently registered to launch at login.
+    /// Returns `true` if Apus is currently registered to launch at login.
     fn is_enabled(&self) -> bool;
 
     /// Enables or disables Launch at Login registration.
@@ -509,119 +373,13 @@ pub trait ImageFilterBackend: Send + Sync {
     ///
     /// Returns `Ok(true)` if the GPU backend rendered the filters, or `Ok(false)`
     /// when there were no blur/mosaic shapes or the caller should fall back to
-    /// `captr_core::annotation::composite_annotations` on CPU.
+    /// `apus_core::annotation::composite_annotations` on CPU.
     fn apply_blur_mosaic(
         &self,
         image: &mut RgbaImageData,
-        format: captr_core::image::PixelFormat,
+        format: apus_core::image::PixelFormat,
         selection_origin: LogicalPoint,
         scale_factor: f64,
         annotations: &[AnnotationShape],
     ) -> Result<bool, PlatformError>;
-}
-
-/// Native hardware-accelerated video player attached to a preview window's
-/// stage region (e.g. macOS `AVPlayer` + `AVPlayerLayer` subview).
-///
-/// Delivers native 60fps hardware decoding with synchronized audio and zero
-/// GPUI Metal Texture Atlas uploads.
-pub trait NativeVideoPlayer {
-    /// Repositions and resizes the native player subview to match the painted
-    /// GPUI stage bounds (top-left logical coordinates relative to the window).
-    fn set_stage_bounds(&self, bounds: LogicalRect);
-
-    /// Starts or resumes video + audio playback.
-    fn play(&self);
-
-    /// Pauses playback.
-    fn pause(&self);
-
-    /// Seeks accurately to `position_ms`.
-    fn seek_ms(&self, position_ms: u64);
-
-    /// Returns the current playback timestamp in milliseconds.
-    fn current_time_ms(&self) -> u64;
-
-    /// Returns the exact total media duration in milliseconds.
-    fn duration_ms(&self) -> u64;
-
-    /// Stops playback and detaches the native subview/layer from the host window.
-    fn detach(&self);
-}
-
-/// RGBA (`0xRRGGBBAA`) color palette injected by the presentation layer for
-/// native floating Smart Pin micro-chrome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NativePinPalette {
-    /// Primary frosted capsule surface.
-    pub bg: u32,
-    /// Subtle hover trigger surface.
-    pub bg_subtle: u32,
-    /// 1px outer hairline border.
-    pub hairline: u32,
-    /// 1px active button border.
-    pub hairline_active: u32,
-    /// Primary icon & toast ink.
-    pub ink_primary: u32,
-    /// High-contrast active icon ink.
-    pub ink_strong: u32,
-    /// Button hover fill.
-    pub hover_bg: u32,
-    /// Button press fill.
-    pub press_bg: u32,
-    /// Active toggle fill.
-    pub active_bg: u32,
-    /// 1px outer pin window border.
-    pub pin_border: u32,
-}
-
-/// Localized toast strings injected by the presentation layer for native
-/// floating Smart Pin feedback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NativePinStrings {
-    /// Shown while offline OCR is running (e.g. `"OCR…"`).
-    pub ocr_loading: &'static str,
-    /// Shown when OCR detects zero text blocks (e.g. `"No text detected"`).
-    pub no_text: &'static str,
-    /// Shown when OCR fails with an error (e.g. `"OCR failed"`).
-    pub ocr_failed: &'static str,
-    /// Shown when the pinned image is copied (e.g. `"Copied image"`).
-    pub copied_image: &'static str,
-}
-
-/// Configuration for spawning a pure native floating Smart Pin window
-/// (`NSPanel` + `CALayer` on macOS, bypassing GPUI Metal swapchain overhead).
-pub struct NativePinConfig {
-    /// Unique identifier allocated by the app's pin registry.
-    pub pin_id: u64,
-    /// Lossless RGBA8 pixel buffer of the pinned image.
-    pub rgba: Arc<Vec<u8>>,
-    /// Physical pixel dimensions of `rgba`.
-    pub phys_size: PhysicalSize,
-    /// Initial global top-left logical screen rectangle for the floating pin.
-    pub global_bounds: LogicalRect,
-    /// Active UI language for formatted native toasts.
-    pub lang: ResolvedLanguage,
-    /// User's theme preference (`Dark`, `Light`, or `System`).
-    pub theme: ThemePreference,
-    /// Dark-mode floating chrome palette supplied by `captr-app`.
-    pub dark_palette: NativePinPalette,
-    /// Light-mode floating chrome palette supplied by `captr-app`.
-    pub light_palette: NativePinPalette,
-    /// Localized static feedback copy supplied by `captr-app`.
-    pub strings: NativePinStrings,
-    /// Default directory used when saving the pinned image via `⌘S`.
-    pub save_directory: PathBuf,
-    /// Clipboard provider for `⌘C` image copy and OCR text copy.
-    pub clipboard: Arc<dyn ClipboardProvider>,
-    /// Offline OCR engine for `O` / context-menu text extraction.
-    pub ocr: Arc<dyn OcrEngine>,
-    /// Callback invoked on the main thread when the user closes the native pin.
-    pub on_close: Arc<dyn Fn(u64) + Send + Sync>,
-}
-
-/// Live handle to a pure native floating Smart Pin window.
-pub trait NativePinWindow: Send {
-    /// Closes the native pin window and releases its backing image immediately.
-    fn close(&self);
 }

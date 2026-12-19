@@ -10,61 +10,44 @@ members = [
 version = "0.0.13"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/hengistchan/captr"
-authors = ["Captr Contributors"]
+repository = "https://github.com/hengistchan/apus"
+authors = ["Apus Contributors"]
 rust-version = "1.100"
 
 [workspace.dependencies]
-captr-core = { path = "crates/core" }
-captr-platform = { path = "crates/platform" }
+apus-core = { path = "crates/core" }
+apus-platform = { path = "crates/platform" }
 
-anyhow = "1.0"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-async-channel = "2.5"
 thiserror = "2.0"
-sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls", "tracing"] }
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "tracing"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-raw-window-handle = "0.6"
-gpui-kit = { version = "0.12.0", default-features = false, features = ["component", "assets"] }
+
+# NSH UI framework (v0.10.0 — Pure Rust native AppKit backend)
+nsh-core = { version = "0.10.0", default-features = false, features = ["svg"] }
+nsh-base = { version = "0.10.0", default-features = false }
+nsh-engine = { version = "0.10.0", default-features = false }
+nsh-macros = "0.10.0"
+nsh-platform-macos = { version = "0.10.0", default-features = false }
+nsh-testing = "0.10.0"
 
 # Platform integration crates
 block2 = "0.6"
 dispatch2 = "0.3"
 gif = "0.14"
-global-hotkey = "0.11"
-image = { version = "0.25", default-features = false }
 png = "0.18"
-smallvec = "1.15"
-tray-icon = "0.28"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
-    "NSApplication",
     "NSAttributedString",
-    "NSBezierPath",
-    "NSButton",
     "NSColor",
-    "NSControl",
-    "NSCursor",
     "NSEvent",
     "NSFont",
-    "NSGraphics",
     "NSGraphicsContext",
-    "NSImage",
-    "NSMenu",
-    "NSMenuItem",
-    "NSPanel",
     "NSPasteboard",
-    "NSResponder",
     "NSRunningApplication",
     "NSScreen",
-    "NSStatusBar",
-    "NSStatusBarButton",
-    "NSStatusItem",
     "NSStringDrawing",
-    "NSTrackingArea",
-    "NSView",
-    "NSWindow",
     "NSWorkspace",
 ] }
 objc2-core-foundation = { version = "0.3", features = [
@@ -111,28 +94,23 @@ objc2-core-image = { version = "0.3.2", default-features = false, features = [
     "objc2-core-graphics",
 ] }
 objc2-av-foundation = { version = "0.3.2", features = [
-    "AVAnimation",
     "AVAsset",
     "AVAssetExportSession",
     "AVAssetImageGenerator",
     "AVAssetReader",
     "AVAssetReaderOutput",
     "AVAssetTrack",
+    "AVAssetWriter",
+    "AVAssetWriterInput",
+    "AVAudioSettings",
     "AVCaptureDevice",
     "AVMediaFormat",
     "AVPlayer",
     "AVPlayerItem",
-    "AVPlayerLayer",
     "AVVideoSettings",
     "block2",
     "objc2-core-graphics",
     "objc2-core-media",
-    "objc2-quartz-core",
-] }
-objc2-quartz-core = { version = "0.3.2", features = [
-    "CALayer",
-    "CATransaction",
-    "objc2-core-foundation",
 ] }
 objc2-core-media = { version = "0.3.2", features = ["CMSampleBuffer", "CMTime", "CMTimeRange"] }
 objc2-core-video = { version = "0.3.2", features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
@@ -148,11 +126,36 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
 
-# Keep Captr workspace crates fast to compile in dev mode while optimizing
+# Keep hot pixel, quantizer, and PNG compression crates at opt-level = 3 while
+# shrinking UI and control-plane code with opt-level = "z" + fat LTO.
+[profile.release.package.apus-core]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+# Keep Apus workspace crates fast to compile in dev mode while optimizing
 # pixel/PNG codecs so `cargo run` feels near-release fast on Retina displays.
 [profile.dev.package.png]
 opt-level = 3
@@ -166,11 +169,14 @@ opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 
-[profile.dev.package.image]
+[profile.dev.package.zlib-rs]
 opt-level = 3
 
-[profile.dev.package.captr-core]
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.apus-core]
 opt-level = 2
 
-[profile.dev.package.captr-platform]
+[profile.dev.package.apus-platform]
 opt-level = 2

@@ -1,1018 +1,828 @@
-//! Floating Scroll Capture HUD window that samples incremental frames from
-//! the underlying scrolling app and stitches them via `captr_core::scroll`.
+//! Scroll Capture guide border and floating HUD module.
+//!
+//! ## Module Contract
+//! - Entrypoint: [`scroll_host`] mounted once inside [`crate::ApusApp`].
+//! - Subscribes to [`AppBridge::scroll_session`].
+//! - When active, renders two borderless NSH windows:
+//!   1. Click-through region guide border (`WindowKind::Overlay`,
+//!      `WindowLevel::AboveDock`, `Workspaces::All`, `WindowPointerEvents::None`).
+//!   2. Floating Scroll HUD (`WindowKind::Panel`, `WindowLevel::Floating`,
+//!      `Workspaces::All`, `.window_drag(true)`) with live stitched preview
+//!      (`ImageSrc::rgba`), metrics/state indicator, capture controls
+//!      (Pause/Resume, Done, Cancel), and post-capture review actions
+//!      (Copy, Save PNG, Pin, Close) wired to `apus_core::scroll` and [`AppBridge`].
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+pub mod pipeline;
+mod state;
 
-use captr_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
-use captr_core::image::RgbaImageData;
-use captr_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
-use captr_core::settings::ResolvedLanguage;
-use captr_platform::{OverlayWindowMode, PlatformServices, save_rgba_as_png};
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Context, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, RenderImage,
-    StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div, img, point, px, rgba, size, svg,
+pub use state::ScrollHudState;
+
+use std::time::Duration;
+
+use apus_core::coords::{
+    LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, display_local_to_physical,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use apus_core::settings::ResolvedLanguage;
+use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
+use nsh_core::element::ImageSrc;
+use nsh_core::element::desktop::{current_window, window as desktop_window};
+use nsh_core::prelude::{
+    AnyElement, Cursor, Element, Interactive, IntoElement, KeyEvent, MacOsBackdrop,
+    MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, ParentElement, ReadSignal,
+    ResizeMode, Signal, Styled, cleanup, computed, dynamic, each, effect, element_ref, image,
+    point, px, scroll, set_interval, signal, size, text, view,
+};
 
-use crate::i18n::strings;
-use crate::overlay::canvas::{MAX_GPU_ATLAS_DIM, build_render_image};
-use crate::overlay::default_save_path;
-use crate::pin::registry::PinWindowRegistry;
-use crate::pin::spawn_smart_pin;
-use crate::settings::SharedSettings;
-use crate::tokens::{SurfaceTheme, metrics};
+use crate::bridge::{AppBridge, ScrollSession};
+use crate::i18n::{resolve_language, strings};
+use crate::icons::{
+    ICON_CLOSE, ICON_DOWNLOAD, ICON_PAUSE, ICON_PIN, ICON_PLAY, IconMask, stroke_icon,
+};
+use crate::scroll::pipeline::{
+    CARD_GAP, CONTROLS_H, HUD_CHROME_PAD, HUD_OUTER_RADIUS, HUD_WIDTH, PREVIEW_WELL_H, ScrollPhase,
+    ScrollPipeline, compute_preview_presentation, compute_scroll_guide_bounds,
+    compute_scroll_hud_bounds,
+};
+use crate::theme::{SurfaceTheme, metrics, reduced_motion_enabled, reduced_transparency_enabled};
+use crate::ui::transparent_1x1_src;
 
-const SCROLL_POLL_INTERVAL_MS: u64 = 90;
-const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
-const HUD_WIDTH: f64 = 380.0;
-const HUD_MARGIN: f64 = 8.0;
-const HUD_GAP: f64 = 10.0;
-const HUD_CHROME_PAD: f64 = 8.0;
-/// Exact concentric outer radius (`inner_radius + padding = 6 + 8 = 14px`).
-const HUD_OUTER_RADIUS: f32 = metrics::CAPSULE_INNER_RADIUS + HUD_CHROME_PAD as f32;
-const CARD_GAP: f64 = 6.0;
-const PREVIEW_WELL_H: f64 = 200.0;
-const CONTROLS_H: f64 = 42.0;
-const HUD_HEIGHT: f64 = HUD_CHROME_PAD * 2.0 + PREVIEW_WELL_H + CARD_GAP + CONTROLS_H;
+/// Interval at which the UI thread drains coalesced stitcher progress updates.
+const UI_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
-/// Progress pushed from the stitcher thread to the HUD.
-struct ScrollProgress {
-    size: PhysicalSize,
-    frames: usize,
-    mismatch: bool,
-    /// Fresh downsampled preview. `None` when throttled or nothing new was stitched.
-    preview: Option<RgbaImageData>,
-}
+/// Number of UI poll ticks per guide-border accent pulse half-cycle (~600ms).
+const GUIDE_PULSE_TICKS: u32 = 10;
 
-/// Floating borderless Scroll Capture control HUD.
-pub struct ScrollHudView {
-    /// Stitcher owned by the background worker and consumed via `into_image()`
-    /// on Copy / Save / Pin so the main thread never stitches or clones frames.
-    stitcher: Arc<Mutex<Option<ScrollStitcher>>>,
-    display_id: u32,
-    phys_rect: PhysicalRect,
-    scale_factor: f64,
-    global_origin: LogicalPoint,
-    services: PlatformServices,
-    pin_registry: PinWindowRegistry,
-    settings: SharedSettings,
-    lang: ResolvedLanguage,
-    surface_theme: SurfaceTheme,
-    focus_handle: FocusHandle,
-    guide_window: Option<AnyWindowHandle>,
-    active: Arc<AtomicBool>,
-    /// Cached stitched dimensions & frame count for lock-free UI rendering.
-    stitched_size: PhysicalSize,
-    frame_count: usize,
-    /// `true` while the most recent frame could not be aligned.
-    last_mismatch: bool,
-    /// Downsampled stitched image shown in the preview well.
-    preview: Option<Arc<RenderImage>>,
-    preview_size: PhysicalSize,
-    /// Previous preview textures waiting for `window.drop_image`.
-    retired_previews: Vec<Arc<RenderImage>>,
-    /// True while background Copy or Save is writing the stitched image.
-    exporting: bool,
-    /// Recoverable error shown inline if Copy or Save fails (without losing the stitcher).
-    error_message: Option<String>,
-}
+/// Reactive host for the active Scroll Capture guide border and floating HUD.
+pub fn scroll_host(bridge: AppBridge) -> AnyElement {
+    let session_sig = bridge.scroll_session_signal();
+    let bridge_for_session = bridge.clone();
 
-static ACTIVE_SCROLL_HUD: OnceLock<Mutex<Option<AnyWindowHandle>>> = OnceLock::new();
-
-fn active_scroll_slot() -> &'static Mutex<Option<AnyWindowHandle>> {
-    ACTIVE_SCROLL_HUD.get_or_init(|| Mutex::new(None))
-}
-
-fn register_active_scroll_hud(handle: AnyWindowHandle) {
-    if let Ok(mut guard) = active_scroll_slot().lock() {
-        *guard = Some(handle);
-    }
-}
-
-fn clear_active_scroll_hud() {
-    if let Ok(mut guard) = active_scroll_slot().lock() {
-        *guard = None;
-    }
-}
-
-/// Closes any currently active Scroll Capture HUD + guide border so at most
-/// one scroll capture session can run at a time.
-pub fn cancel_active_scroll_capture(cx: &mut AsyncApp) {
-    let prev = active_scroll_slot().lock().ok().and_then(|mut g| g.take());
-    if let Some(handle) = prev {
-        let _ = handle.update(cx, |root, window, cx| {
-            if let Ok(hud) = root.downcast::<ScrollHudView>() {
-                hud.update(cx, |view, cx| view.close_guide_and_hud(window, cx));
-            } else {
-                window.remove_window();
-            }
-        });
-    }
-}
-
-impl Drop for ScrollHudView {
-    fn drop(&mut self) {
-        clear_active_scroll_hud();
-        self.active.store(false, Ordering::SeqCst);
-    }
-}
-
-struct ScrollGuideView;
-
-impl Render for ScrollGuideView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .border_2()
-            .border_color(rgba(0x0A84FFFF))
-            .rounded(px(2.0))
-    }
-}
-
-impl ScrollHudView {
-    /// Constructs a new Scroll Capture HUD view (starts live background sampling when `start_sampling` is `true`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        first_frame: RgbaImageData,
-        display_id: u32,
-        phys_rect: PhysicalRect,
-        scale_factor: f64,
-        global_origin: LogicalPoint,
-        services: PlatformServices,
-        pin_registry: PinWindowRegistry,
-        settings: SharedSettings,
-        lang: ResolvedLanguage,
-        guide_window: Option<AnyWindowHandle>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_with_sampling(
-            first_frame,
-            display_id,
-            phys_rect,
-            scale_factor,
-            global_origin,
-            services,
-            pin_registry,
-            settings,
-            lang,
-            guide_window,
-            true,
-            window,
-            cx,
-        )
-    }
-
-    /// Constructs a new Scroll Capture HUD view with explicit control over background sampling (useful for deterministic UI integration tests).
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_sampling(
-        first_frame: RgbaImageData,
-        display_id: u32,
-        phys_rect: PhysicalRect,
-        scale_factor: f64,
-        global_origin: LogicalPoint,
-        services: PlatformServices,
-        pin_registry: PinWindowRegistry,
-        settings: SharedSettings,
-        lang: ResolvedLanguage,
-        guide_window: Option<AnyWindowHandle>,
-        start_sampling: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let surface_theme = SurfaceTheme::resolve(settings.get().theme);
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let weak_close = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            let images = weak_close
-                .update(cx, |hud, cx| {
-                    hud.active.store(false, Ordering::SeqCst);
-                    clear_active_scroll_hud();
-                    if let Some(guide) = hud.guide_window.take() {
-                        let _ = guide.update(cx, |_, win, _| win.remove_window());
-                    }
-                    hud.take_preview_textures()
-                })
-                .unwrap_or_default();
-            for image in images {
-                let _ = window.drop_image(image);
-            }
-            true
-        });
-
-        let initial_size = first_frame.size;
-        let max_edge = preview_max_edge(scale_factor);
-        let stitcher = ScrollStitcher::new(&first_frame);
-        let initial_preview = stitcher.preview(max_edge);
-        let preview_size = initial_preview.size;
-        let preview = preview_render_image(&initial_preview);
-        let view = Self {
-            stitcher: Arc::new(Mutex::new(Some(stitcher))),
-            display_id,
-            phys_rect,
-            scale_factor,
-            global_origin,
-            services,
-            pin_registry,
-            settings,
-            lang,
-            surface_theme,
-            focus_handle,
-            guide_window,
-            active: Arc::new(AtomicBool::new(true)),
-            stitched_size: initial_size,
-            frame_count: 1,
-            last_mismatch: false,
-            preview,
-            preview_size,
-            retired_previews: Vec::new(),
-            exporting: false,
-            error_message: None,
-        };
-        if start_sampling {
-            view.start_sampling_loop(cx);
-        }
-        view
-    }
-
-    /// Returns any inline export failure message (for UI inspection & testing).
-    #[must_use]
-    pub fn error_message(&self) -> Option<&str> {
-        self.error_message.as_deref()
-    }
-
-    fn start_sampling_loop(&self, cx: &mut Context<Self>) {
-        let capturer = Arc::clone(&self.services.capturer);
-        let stitcher = Arc::clone(&self.stitcher);
-        let active = Arc::clone(&self.active);
-        let display_id = self.display_id;
-        let phys_rect = self.phys_rect;
-        let max_edge = preview_max_edge(self.scale_factor);
-        let (status_tx, status_rx) = async_channel::bounded::<ScrollProgress>(2);
-
-        // Background worker: prefers push-based `SCStream` (zero idle polling,
-        // ~30fps event-driven, excludes Captr's own HUD/guide windows), falling
-        // back to `capture_display_region` if streaming is unavailable. All
-        // `ScrollStitcher::append_frame` work runs off the main thread.
-        cx.background_executor()
-            .spawn(async move {
-                let own_pid = Some(std::process::id() as i32);
-                let stream = match capturer.start_region_stream(display_id, phys_rect, own_pid) {
-                    Ok(stream) => {
-                        tracing::info!(
-                            target: "captr::scroll",
-                            display_id,
-                            w = phys_rect.width,
-                            h = phys_rect.height,
-                            "scroll capture using SCStream push delivery"
-                        );
-                        Some(stream)
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "captr::scroll",
-                            error = %err,
-                            "SCStream unavailable, falling back to region polling"
-                        );
-                        None
-                    }
+    view()
+        .child(each(
+            move || {
+                session_sig
+                    .get()
+                    .map(|session| vec![session.id])
+                    .unwrap_or_default()
+            },
+            |id| *id,
+            move |id_sig, _idx| {
+                let session_id = id_sig.get_untracked();
+                let Some(session) = session_sig.get_untracked() else {
+                    return view().into_element();
                 };
-
-                let mut last_preview_at: Option<Instant> = None;
-                let mut preview_dirty = false;
-                while active.load(Ordering::Relaxed) {
-                    let frame = if let Some(ref s) = stream {
-                        s.recv_timeout(Duration::from_millis(80))
-                    } else {
-                        std::thread::sleep(Duration::from_millis(SCROLL_POLL_INTERVAL_MS));
-                        if !active.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        capturer.capture_display_region(display_id, phys_rect).ok()
-                    };
-
-                    if !active.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    let preview_ready =
-                        last_preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_MIN_INTERVAL);
-                    let update = {
-                        let Ok(mut guard) = stitcher.lock() else {
-                            break;
-                        };
-                        let Some(st) = guard.as_mut() else {
-                            break;
-                        };
-                        match frame {
-                            Some(frame) => {
-                                let outcome = st.append_frame(&frame);
-                                let mismatch = outcome == ScrollAppendOutcome::Mismatch;
-                                let stitched =
-                                    matches!(outcome, ScrollAppendOutcome::Stitched { .. });
-                                if stitched {
-                                    preview_dirty = true;
-                                }
-                                let flush_preview = preview_dirty && preview_ready;
-                                if !stitched && !mismatch && !flush_preview {
-                                    None
-                                } else {
-                                    let preview = flush_preview.then(|| st.preview(max_edge));
-                                    Some(ScrollProgress {
-                                        size: st.size(),
-                                        frames: st.frame_count(),
-                                        mismatch,
-                                        preview,
-                                    })
-                                }
-                            }
-                            None => {
-                                // Flush any trailing throttled stitch once scrolling pauses.
-                                if preview_dirty && preview_ready {
-                                    Some(ScrollProgress {
-                                        size: st.size(),
-                                        frames: st.frame_count(),
-                                        mismatch: false,
-                                        preview: Some(st.preview(max_edge)),
-                                    })
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    };
-                    if let Some(update) = update {
-                        let sent_preview = update.preview.is_some();
-                        if status_tx.try_send(update).is_ok() && sent_preview {
-                            last_preview_at = Some(Instant::now());
-                            preview_dirty = false;
-                        }
-                    }
+                if session.id != session_id {
+                    return view().into_element();
                 }
-
-                if let Some(s) = stream {
-                    s.stop();
-                }
-            })
-            .detach();
-
-        cx.spawn(async move |weak, cx| {
-            while let Ok(progress) = status_rx.recv().await {
-                let keep_going = weak
-                    .update(cx, |hud, cx| {
-                        if !hud.active.load(Ordering::Relaxed) {
-                            return false;
-                        }
-                        let mut changed = hud.stitched_size != progress.size
-                            || hud.frame_count != progress.frames
-                            || hud.last_mismatch != progress.mismatch;
-                        hud.stitched_size = progress.size;
-                        hud.frame_count = progress.frames;
-                        hud.last_mismatch = progress.mismatch;
-                        if let Some(preview) = progress.preview.as_ref() {
-                            hud.install_preview(preview);
-                            changed = true;
-                        }
-                        if changed {
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn install_preview(&mut self, preview: &RgbaImageData) {
-        let Some(image) = preview_render_image(preview) else {
-            return;
-        };
-        if let Some(old) = self.preview.replace(image) {
-            self.retired_previews.push(old);
-        }
-        self.preview_size = preview.size;
-    }
-
-    fn take_preview_textures(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut images = std::mem::take(&mut self.retired_previews);
-        if let Some(image) = self.preview.take() {
-            images.push(image);
-        }
-        images
-    }
-
-    fn drop_preview_textures(&mut self, window: &mut Window) {
-        for image in self.take_preview_textures() {
-            let _ = window.drop_image(image);
-        }
-    }
-
-    fn flush_retired_previews(&mut self, window: &mut Window) {
-        for image in self.retired_previews.drain(..) {
-            let _ = window.drop_image(image);
-        }
-    }
-
-    fn close_guide_and_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active.store(false, Ordering::SeqCst);
-        self.drop_preview_textures(window);
-        if let Some(guide) = self.guide_window.take() {
-            let _ = guide.update(cx, |_, win, _| win.remove_window());
-        }
-        window.remove_window();
-    }
-
-    fn copy_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exporting {
-            return;
-        }
-        self.active.store(false, Ordering::SeqCst);
-        self.exporting = true;
-        self.error_message = None;
-        cx.notify();
-
-        let stitcher = Arc::clone(&self.stitcher);
-        let clipboard = Arc::clone(&self.services.clipboard);
-        let win_handle = Window::window_handle(window);
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let Some(image) = stitcher
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.take())
-                        .map(ScrollStitcher::into_image)
-                    else {
-                        return Ok(());
-                    };
-                    if let Err(err) = clipboard.write_image_rgba(&image.rgba, image.size) {
-                        // Restore the stitched image into `stitcher` so the user can retry or Save!
-                        if let Ok(mut guard) = stitcher.lock() {
-                            *guard = Some(ScrollStitcher::new(&image));
-                        }
-                        return Err(err.to_string());
-                    }
-                    Ok(())
-                })
-                .await;
-            match res {
-                Ok(()) => {
-                    let _ = win_handle.update(cx, |_, win, cx| {
-                        let _ = weak.update(cx, |hud, cx| {
-                            hud.exporting = false;
-                            hud.close_guide_and_hud(win, cx);
-                        });
-                    });
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to copy scroll capture to clipboard");
-                    let _ = weak.update(cx, |hud, cx| {
-                        hud.exporting = false;
-                        hud.error_message =
-                            Some(format!("{}: {err}", strings(hud.lang).scroll_export_failed));
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exporting {
-            return;
-        }
-        self.active.store(false, Ordering::SeqCst);
-        self.exporting = true;
-        self.error_message = None;
-        cx.notify();
-
-        let stitcher = Arc::clone(&self.stitcher);
-        let path = default_save_path(&self.settings);
-        let win_handle = Window::window_handle(window);
-        cx.spawn(async move |weak, cx| {
-            let path_bg = path.clone();
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let Some(image) = stitcher
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.take())
-                        .map(ScrollStitcher::into_image)
-                    else {
-                        return Ok(());
-                    };
-                    if let Err(err) = save_rgba_as_png(&image.rgba, image.size, &path_bg) {
-                        // Restore the stitched image into `stitcher` so the capture is never lost!
-                        if let Ok(mut guard) = stitcher.lock() {
-                            *guard = Some(ScrollStitcher::new(&image));
-                        }
-                        return Err(err.to_string());
-                    }
-                    Ok(())
-                })
-                .await;
-            match res {
-                Ok(()) => {
-                    let _ = win_handle.update(cx, |_, win, cx| {
-                        let _ = weak.update(cx, |hud, cx| {
-                            hud.exporting = false;
-                            hud.close_guide_and_hud(win, cx);
-                        });
-                    });
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        path = %path.display(),
-                        "failed to save scroll capture PNG"
-                    );
-                    let _ = weak.update(cx, |hud, cx| {
-                        hud.exporting = false;
-                        hud.error_message =
-                            Some(format!("{}: {err}", strings(hud.lang).scroll_export_failed));
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn pin_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exporting {
-            return;
-        }
-        let stitcher = Arc::clone(&self.stitcher);
-        let display_id = self.display_id;
-        let scale = self.scale_factor.max(1.0);
-        let global_origin = self.global_origin;
-        let services = self.services.clone();
-        let pin_registry = self.pin_registry.clone();
-        let settings = self.settings.clone();
-        let lang = self.lang;
-        self.close_guide_and_hud(window, cx);
-
-        cx.spawn(async move |_, cx| {
-            let prepared = cx
-                .background_executor()
-                .spawn(async move {
-                    let image = stitcher
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.take())
-                        .map(ScrollStitcher::into_image)?;
-                    Some(image)
-                })
-                .await;
-            let Some(image) = prepared else {
-                return;
-            };
-            let logical_w = f64::from(image.size.width) / scale;
-            let logical_h = f64::from(image.size.height) / scale;
-            let fit_scale = if logical_h > 720.0 {
-                720.0 / logical_h
-            } else {
-                1.0
-            };
-            let bounds = LogicalRect::new(
-                global_origin.x,
-                global_origin.y,
-                (logical_w * fit_scale).max(48.0),
-                (logical_h * fit_scale).max(48.0),
-            );
-            spawn_smart_pin(
-                image.rgba,
-                image.size,
-                None,
-                display_id,
-                bounds,
-                services,
-                pin_registry,
-                settings,
-                lang,
-                cx,
-            );
-        })
-        .detach();
-    }
-
-    fn cancel_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_guide_and_hud(window, cx);
-    }
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let cmd = event.keystroke.modifiers.platform;
-        match event.keystroke.key.as_str() {
-            "escape" => self.cancel_and_close(window, cx),
-            "enter" => self.copy_and_close(window, cx),
-            "s" if cmd => self.save_and_close(window, cx),
-            "p" if !cmd => self.pin_and_close(window, cx),
-            _ => {}
-        }
-    }
+                mount_scroll_session(bridge_for_session.clone(), session)
+            },
+        ))
+        .into_element()
 }
 
-impl Focusable for ScrollHudView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+fn mount_scroll_session(bridge: AppBridge, session: ScrollSession) -> AnyElement {
+    let scale = session.display.scale_factor.max(1.0);
+    let phys_rect = display_local_to_physical(session.region, scale).unwrap_or_else(|_| {
+        PhysicalRect::new(
+            (session.region.x * scale).round() as i32,
+            (session.region.y * scale).round() as i32,
+            (session.region.width * scale).round().max(1.0) as u32,
+            (session.region.height * scale).round().max(1.0) as u32,
+        )
+    });
+    let global_origin = LogicalPoint::new(
+        session.display.bounds.x + session.region.x,
+        session.display.bounds.y + session.region.y,
+    );
+    let guide_bounds = compute_scroll_guide_bounds(session.display.bounds, session.region);
+    let hud_bounds = compute_scroll_hud_bounds(session.display.bounds, session.region);
+
+    let seed_frame = session.seed_frame;
+    let pipeline = match bridge.services.clone() {
+        Some(services) => ScrollPipeline::start_with_seed(
+            services,
+            session.display.id,
+            phys_rect,
+            scale,
+            seed_frame,
+        ),
+        None => match seed_frame {
+            Some(seed) => ScrollPipeline::with_seed_frame(seed),
+            None => ScrollPipeline::idle(),
+        },
+    };
+
+    let mut state = ScrollHudState::new(pipeline.clone(), scale, global_origin);
+    state.max_pin_height = (session.display.bounds.height * 0.85).clamp(720.0, 1080.0);
+    if let Some(progress) = state.pipeline.take_latest_progress() {
+        state.apply_progress(progress);
+    } else if let Some(snapshot) = state.pipeline.snapshot_preview(scale) {
+        state.apply_progress(snapshot);
     }
+
+    // Ensure the background capture stream always stops when this session unmounts.
+    let pipeline_cleanup = pipeline.clone();
+    cleanup(move || {
+        pipeline_cleanup.stop();
+    });
+
+    // Periodically drain coalesced progress updates from the background stitcher
+    // onto the NSH reactive graph and drive the subtle capturing border pulse.
+    let state_poll = state.clone();
+    let reduce_motion = reduced_motion_enabled();
+    let tick_counter = std::cell::Cell::new(0_u32);
+    drop(set_interval(UI_POLL_INTERVAL, move || {
+        if let Some(progress) = state_poll.pipeline.take_latest_progress() {
+            state_poll.apply_progress(progress);
+        }
+        if !reduce_motion && state_poll.phase.get_untracked() == ScrollPhase::Capturing {
+            let next = tick_counter.get().wrapping_add(1);
+            tick_counter.set(next);
+            if next.is_multiple_of(GUIDE_PULSE_TICKS) {
+                state_poll.guide_pulse.update(|v| *v = !*v);
+            }
+        }
+    }));
+
+    view()
+        .child(build_guide_window(session.id, guide_bounds, state.clone()))
+        .child(build_hud_window(session.id, hud_bounds, bridge, state))
+        .into_element()
 }
 
-impl Render for ScrollHudView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.flush_retired_previews(window);
-        let t = strings(self.lang);
-        let theme = self.surface_theme;
-        let sz = self.stitched_size;
-        let has_err = self.error_message.is_some();
-        let status = if let Some(err) = &self.error_message {
-            err.clone()
-        } else if self.exporting {
-            t.rec_saving.to_string()
-        } else {
-            let mut s = format!("{} × {} px · {}", sz.width, sz.height, self.frame_count);
-            if self.last_mismatch {
-                s.push_str(" · ");
-                s.push_str(t.scroll_too_fast);
-            }
-            s
-        };
-        let status_tooltip = self.error_message.clone();
-        let preview = self.preview.clone();
-        let fitted = fitted_logical_size(
-            self.preview_size,
-            HUD_WIDTH - HUD_CHROME_PAD * 2.0,
-            PREVIEW_WELL_H,
-        );
+/// Builds the click-through borderless overlay window framing the scroll region.
+fn build_guide_window(session_id: u64, bounds: LogicalRect, state: ScrollHudState) -> AnyElement {
+    let attrs = crate::window_presets::passive_hud_overlay(WindowLevel::AboveDock);
 
-        div()
-            .id("captr-scroll-hud")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .w_full()
-            .h_full()
-            .flex()
-            .flex_col()
-            .p(px(HUD_CHROME_PAD as f32))
-            .gap(px(CARD_GAP as f32))
-            .rounded(px(HUD_OUTER_RADIUS))
-            .overflow_hidden()
-            .bg(rgba(theme.bg))
-            .border_1()
-            .border_color(rgba(theme.hairline))
-            .child({
-                let mut well = div()
-                    .w_full()
-                    .h(px(PREVIEW_WELL_H as f32))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-                    .overflow_hidden()
-                    .bg(rgba(theme.bg_subtle));
-                if let (Some(image), Some((img_w, img_h))) = (preview, fitted) {
-                    well = well.child(img(image).w(px(img_w)).h(px(img_h)));
-                }
-                well
-            })
-            .child(
-                div()
-                    .h(px(CONTROLS_H as f32))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded_full()
-                                    .bg(rgba(0xEF4444FF)),
+    let phase_sig = state.phase;
+    let mismatch_sig = state.last_mismatch;
+    let pulse_sig = state.guide_pulse;
+
+    desktop_window()
+        .id(format!("apus-scroll-guide-{session_id}"))
+        .kind(WindowKind::Overlay)
+        .default_position(WindowPosition::At(point(
+            px(bounds.x as f32),
+            px(bounds.y as f32),
+        )))
+        .default_size(size(px(bounds.width as f32), px(bounds.height as f32)))
+        .attributes(attrs)
+        .content(move || {
+            view()
+                .size_full()
+                .border_2()
+                .rounded(px(2.0))
+                .border_color(move || {
+                    let color = match phase_sig.get() {
+                        ScrollPhase::Completed => 0x34C759D9,
+                        ScrollPhase::Paused => 0xF59E0BD9,
+                        ScrollPhase::Capturing => {
+                            if mismatch_sig.get() {
+                                0xEF4444FF
+                            } else if pulse_sig.get() {
+                                0x3898FFFF
+                            } else {
+                                0x0A84FFFF
+                            }
+                        }
+                    };
+                    SurfaceTheme::hsla(color)
+                })
+        })
+        .into_element()
+}
+
+/// Builds the floating draggable Scroll HUD panel window.
+fn build_hud_window(
+    session_id: u64,
+    bounds: LogicalRect,
+    bridge: AppBridge,
+    state: ScrollHudState,
+) -> AnyElement {
+    let mut attrs = crate::window_presets::floating_panel(false);
+    attrs.close_on_escape = Some(false);
+
+    let bridge_close = bridge.clone();
+    let state_close = state.clone();
+    let bridge_content = bridge;
+    let state_content = state;
+
+    desktop_window()
+        .id(format!("apus-scroll-hud-{session_id}"))
+        .kind(WindowKind::Panel)
+        .default_position(WindowPosition::At(point(
+            px(bounds.x as f32),
+            px(bounds.y as f32),
+        )))
+        .default_size(size(px(bounds.width as f32), px(bounds.height as f32)))
+        .attributes(attrs)
+        .on_open_change(move |e| {
+            if !e.open {
+                state_close.cancel_and_close(&bridge_close);
+            }
+        })
+        .content(move || scroll_hud_content(bridge_content.clone(), state_content.clone()))
+        .into_element()
+}
+
+/// Inner content of the floating Scroll HUD (also directly mountable in headless tests).
+pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElement {
+    current_window().focus();
+
+    let settings_sig = bridge.settings_signal();
+    let theme_pref_sig = bridge.theme_pref_signal();
+    let phase_sig = state.phase;
+    let size_sig = state.stitched_size;
+    let frames_sig = state.frame_count;
+    let mismatch_sig = state.last_mismatch;
+    let preview_src_sig = state.preview_src;
+    let preview_size_sig = state.preview_size;
+    let exporting_sig = state.exporting;
+    let error_sig = state.error_message;
+
+    let bridge_key = bridge.clone();
+    let state_key = state.clone();
+
+    let well_w = HUD_WIDTH - HUD_CHROME_PAD * 2.0;
+    let preview_scroll_ref = element_ref();
+    let settled_preview_src: Signal<Option<ImageSrc>> = signal(None);
+
+    let state_cleanup = state.clone();
+    cleanup(move || {
+        state_cleanup.pipeline.clear();
+    });
+    let has_preview_sig = computed(move || preview_src_sig.with(Option::is_some));
+    let is_scrollable_sig = computed(move || {
+        compute_preview_presentation(preview_size_sig.get(), well_w, PREVIEW_WELL_H)
+            .is_some_and(|p| p.scrollable)
+    });
+    effect(move || {
+        let _sz = preview_size_sig.get();
+        let phase = phase_sig.get_untracked();
+        if phase == ScrollPhase::Capturing && is_scrollable_sig.get_untracked() {
+            preview_scroll_ref.scroll_to_end(false);
+        }
+    });
+
+    let mut hud_view = view()
+        .size_full()
+        .window_drag(true)
+        .focusable(true)
+        .on_key_down(move |e: &KeyEvent| {
+            handle_hud_key_down(e, &bridge_key, &state_key);
+        })
+        .flex()
+        .flex_col()
+        .p(px(HUD_CHROME_PAD as f32))
+        .gap(px(CARD_GAP as f32))
+        .rounded(px(HUD_OUTER_RADIUS))
+        .overflow_hidden()
+        .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).bg))
+        .border_1()
+        .border_color(move || {
+            SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hairline)
+        });
+
+    if !reduced_transparency_enabled() {
+        let mut backdrop = MacOsBackdrop::default();
+        backdrop.material = MacOsBackdropMaterial::HudWindow;
+        backdrop.blending = MacOsBackdropBlending::WithinWindow;
+        backdrop.state = MacOsBackdropState::Active;
+        hud_view = hud_view.macos_backdrop(backdrop);
+    }
+
+    let scroll_ref_well = preview_scroll_ref;
+    hud_view
+        // 1. Live stitched preview well (auto-switches to vertical scroll for tall captures)
+        .child(
+            view()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(PREVIEW_WELL_H as f32))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+                .overflow_hidden()
+                .bg(move || {
+                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).bg_subtle)
+                })
+                .child(dynamic(move || {
+                    let has_preview = has_preview_sig.get();
+                    let scrollable = is_scrollable_sig.get();
+
+                    if !has_preview {
+                        return text(move || {
+                            let lang = resolve_language(settings_sig.get().language);
+                            waiting_label(lang)
+                        })
+                        .text_xs()
+                        .text_color(move || {
+                            SurfaceTheme::hsla(
+                                SurfaceTheme::resolve(theme_pref_sig.get()).ink_muted,
                             )
-                            .child({
-                                let mut label = div()
-                                    .id("scroll-status-label")
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(if has_err {
-                                        rgba(0xF87171FF)
-                                    } else {
-                                        rgba(theme.ink_primary)
-                                    })
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .child(status);
-                                if let Some(err_tip) = status_tooltip {
-                                    label = label.tooltip(move |window, cx| {
-                                        Tooltip::new(err_tip.clone()).build(window, cx)
-                                    });
-                                }
-                                label
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(hud_icon_btn(
-                                "scroll-pin",
-                                "icons/pin.svg",
-                                t.tip_pin,
-                                theme,
-                                cx.listener(|this, _, window, cx| this.pin_and_close(window, cx)),
-                            ))
-                            .child(hud_icon_btn(
-                                "scroll-save",
-                                "icons/download.svg",
-                                t.tip_save,
-                                theme,
-                                cx.listener(|this, _, window, cx| this.save_and_close(window, cx)),
-                            ))
-                            .child(hud_icon_btn(
-                                "scroll-cancel",
-                                "icons/x.svg",
-                                t.sc_exit,
-                                theme,
-                                cx.listener(|this, _, window, cx| {
-                                    this.cancel_and_close(window, cx);
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .id("scroll-copy")
-                                    .h(px(metrics::CAPSULE_BTN_SIZE))
-                                    .px(px(10.0))
-                                    .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-                                    .bg(rgba(theme.cta_bg))
-                                    .hover(move |s| s.bg(rgba(theme.cta_hover_bg)))
-                                    .active(move |s| s.bg(rgba(theme.cta_press_bg)))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_xs()
-                                    .text_color(rgba(theme.cta_ink))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.copy_and_close(window, cx);
-                                    }))
-                                    .child(t.tb_copy),
+                        })
+                        .into_element();
+                    }
+
+                    // Keep the previously decoded frame visible in a backing layer
+                    // while `image::set` decodes each new `ImageSrc::rgba` off-thread,
+                    // and only remount this subtree when `has_preview` or `scrollable`
+                    // flips so rapid progress ticks update the image in place.
+                    let scroll_ref_load = scroll_ref_well;
+                    let img_el = view()
+                        .relative()
+                        .w(move || {
+                            let w = compute_preview_presentation(
+                                preview_size_sig.get(),
+                                well_w,
+                                PREVIEW_WELL_H,
+                            )
+                            .map_or(well_w as f32, |p| p.width);
+                            px(w)
+                        })
+                        .h(move || {
+                            let h = compute_preview_presentation(
+                                preview_size_sig.get(),
+                                well_w,
+                                PREVIEW_WELL_H,
+                            )
+                            .map_or(PREVIEW_WELL_H as f32, |p| p.height);
+                            px(h)
+                        })
+                        .child(
+                            image(move || {
+                                settled_preview_src
+                                    .get()
+                                    .unwrap_or_else(transparent_1x1_src)
+                            })
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ResizeMode::Contain),
+                        )
+                        .child(
+                            image(move || {
+                                preview_src_sig.get().unwrap_or_else(transparent_1x1_src)
+                            })
+                            .test_id("scroll-hud-preview-image")
+                            .size_full()
+                            .object_fit(ResizeMode::Contain)
+                            .on_load(
+                                move |_: &nsh_core::geometry::Size<
+                                    nsh_core::geometry::DevicePixels,
+                                >| {
+                                    if let Some(cur) = preview_src_sig.get_untracked() {
+                                        settled_preview_src.set(Some(cur));
+                                    }
+                                    if phase_sig.get_untracked() == ScrollPhase::Capturing
+                                        && is_scrollable_sig.get_untracked()
+                                    {
+                                        scroll_ref_load.scroll_to_end(false);
+                                    }
+                                },
                             ),
-                    ),
-            )
-    }
+                        );
+
+                    if scrollable {
+                        scroll()
+                            .test_id("scroll-hud-preview-scroll")
+                            .window_drag(false)
+                            .element_ref(&scroll_ref_well)
+                            .size_full()
+                            .child(
+                                view()
+                                    .w_full()
+                                    .py(px(4.0))
+                                    .flex()
+                                    .flex_row()
+                                    .justify_center()
+                                    .child(img_el),
+                            )
+                            .into_element()
+                    } else {
+                        img_el.into_element()
+                    }
+                })),
+        )
+        // 2. Status / metrics + phase-aware controls row
+        .child(
+            view()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(CONTROLS_H as f32))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .overflow_hidden()
+                // Left: status dot + metrics / state label (shrinks gracefully without pushing buttons)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .bg(move || {
+                                    let dot_color = if error_sig.get().is_some() {
+                                        0xF87171FF
+                                    } else {
+                                        match phase_sig.get() {
+                                            ScrollPhase::Capturing => {
+                                                if mismatch_sig.get() {
+                                                    0xF59E0BFF
+                                                } else {
+                                                    0xEF4444FF
+                                                }
+                                            }
+                                            ScrollPhase::Paused => 0xF59E0BFF,
+                                            ScrollPhase::Completed => 0x34C759FF,
+                                        }
+                                    };
+                                    SurfaceTheme::hsla(dot_color)
+                                }),
+                        )
+                        .child(
+                            text(move || {
+                                let lang = resolve_language(settings_sig.get().language);
+                                format_status_line(
+                                    lang,
+                                    phase_sig.get(),
+                                    size_sig.get(),
+                                    frames_sig.get(),
+                                    mismatch_sig.get(),
+                                    exporting_sig.get(),
+                                    error_sig.get().as_deref(),
+                                )
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .font_family("Menlo")
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_color(move || {
+                                let theme = SurfaceTheme::resolve(theme_pref_sig.get());
+                                if error_sig.get().is_some() {
+                                    SurfaceTheme::hsla(0xF87171FF)
+                                } else {
+                                    SurfaceTheme::hsla(theme.ink_primary)
+                                }
+                            }),
+                        ),
+                )
+                // Right: phase-dependent action controls (never compressed or pushed off-screen)
+                .child(build_controls_cluster(bridge, state)),
+        )
+        .into_element()
+}
+
+fn build_controls_cluster(bridge: AppBridge, state: ScrollHudState) -> AnyElement {
+    let phase_sig = state.phase;
+    let bridge_dyn = bridge;
+    let state_dyn = state;
+
+    view()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(dynamic(move || {
+            if phase_sig.get() == ScrollPhase::Completed {
+                build_review_controls(bridge_dyn.clone(), state_dyn.clone())
+            } else {
+                build_capturing_controls(bridge_dyn.clone(), state_dyn.clone())
+            }
+        }))
+        .into_element()
+}
+
+fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement {
+    let settings_sig = bridge.settings_signal();
+    let theme_pref_sig = bridge.theme_pref_signal();
+    let phase_sig = state.phase;
+
+    let state_pause = state.clone();
+    let state_cancel = state.clone();
+    let bridge_cancel = bridge.clone();
+    let state_done = state;
+
+    view()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        // Pause / Resume icon button
+        .child(
+            view()
+                .flex_shrink_0()
+                .window_drag(false)
+                .cursor(Cursor::Pointer)
+                .w(px(metrics::CAPSULE_BTN_SIZE))
+                .h(px(metrics::CAPSULE_BTN_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+                .hover(move |s| {
+                    s.bg(move || {
+                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hover_bg)
+                    })
+                })
+                .active(move |s| {
+                    s.bg(move || {
+                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).press_bg)
+                    })
+                })
+                .tooltip(text(move || {
+                    let lang = resolve_language(settings_sig.get().language);
+                    if phase_sig.get() == ScrollPhase::Paused {
+                        resume_label(lang)
+                    } else {
+                        pause_label(lang)
+                    }
+                }))
+                .on_press(move || {
+                    state_pause.toggle_pause();
+                })
+                .child(
+                    image(move || {
+                        let theme = SurfaceTheme::resolve(theme_pref_sig.get());
+                        if phase_sig.get() == ScrollPhase::Paused {
+                            stroke_icon(ICON_PLAY, theme.ink_primary, 14)
+                        } else {
+                            stroke_icon(ICON_PAUSE, theme.ink_primary, 14)
+                        }
+                    })
+                    .w(px(14.0))
+                    .h(px(14.0)),
+                ),
+        )
+        // Cancel button (Esc)
+        .child(hud_icon_btn(
+            ICON_CLOSE,
+            theme_pref_sig,
+            move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).sc_exit
+            },
+            move || state_cancel.cancel_and_close(&bridge_cancel),
+        ))
+        // Primary CTA: Done (stops stream & enters review)
+        .child(hud_primary_btn(
+            theme_pref_sig,
+            move || {
+                let lang = resolve_language(settings_sig.get().language);
+                done_label(lang)
+            },
+            move || state_done.finish_capture(),
+        ))
+        .into_element()
+}
+
+fn build_review_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement {
+    let settings_sig = bridge.settings_signal();
+    let theme_pref_sig = bridge.theme_pref_signal();
+
+    let state_pin = state.clone();
+    let bridge_pin = bridge.clone();
+    let state_save = state.clone();
+    let bridge_save = bridge.clone();
+    let state_close = state.clone();
+    let bridge_close = bridge.clone();
+    let state_copy = state;
+    let bridge_copy = bridge;
+
+    view()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        // Pin to screen (P)
+        .child(hud_icon_btn(
+            ICON_PIN,
+            theme_pref_sig,
+            move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).tip_pin
+            },
+            move || state_pin.pin_and_close(bridge_pin.clone()),
+        ))
+        // Save PNG (Cmd+S)
+        .child(hud_icon_btn(
+            ICON_DOWNLOAD,
+            theme_pref_sig,
+            move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).tip_save
+            },
+            move || state_save.save_and_close(bridge_save.clone()),
+        ))
+        // Close (Esc)
+        .child(hud_icon_btn(
+            ICON_CLOSE,
+            theme_pref_sig,
+            move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).sc_exit
+            },
+            move || state_close.cancel_and_close(&bridge_close),
+        ))
+        // Primary CTA: Copy to Clipboard (Enter / Cmd+C)
+        .child(hud_primary_btn(
+            theme_pref_sig,
+            move || {
+                let lang = resolve_language(settings_sig.get().language);
+                strings(lang).tb_copy
+            },
+            move || state_copy.copy_and_close(bridge_copy.clone()),
+        ))
+        .into_element()
 }
 
 fn hud_icon_btn(
-    id: &'static str,
-    icon_path: &'static str,
-    tip: &'static str,
-    theme: SurfaceTheme,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
+    icon: IconMask,
+    theme_pref_sig: ReadSignal<apus_core::settings::ThemePreference>,
+    tip: impl Fn() -> &'static str + 'static,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    view()
+        .flex_shrink_0()
+        .window_drag(false)
+        .cursor(Cursor::Pointer)
         .w(px(metrics::CAPSULE_BTN_SIZE))
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-        .hover(move |s| s.bg(rgba(theme.hover_bg)))
-        .active(move |s| s.bg(rgba(theme.press_bg)))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-        .on_click(on_click)
+        .hover(move |s| {
+            s.bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hover_bg))
+        })
+        .active(move |s| {
+            s.bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).press_bg))
+        })
+        .tooltip(text(tip))
+        .on_press(on_press)
         .child(
-            svg()
-                .path(icon_path)
-                .size(px(14.0))
-                .text_color(rgba(theme.ink_primary)),
+            image(move || {
+                let theme = SurfaceTheme::resolve(theme_pref_sig.get());
+                stroke_icon(icon, theme.ink_primary, 14)
+            })
+            .w(px(14.0))
+            .h(px(14.0)),
         )
+        .into_element()
 }
 
-/// Computes a HUD position outside `sel_rect` on `display_bounds`.
-///
-/// `sel_rect` is in display-local coordinates. Preference order is below the
-/// selection, above it, then to the right, then to the left. The card is
-/// clamped inside the display if none of those spots are free.
-#[must_use]
-pub fn compute_scroll_hud_bounds(
-    display_bounds: LogicalRect,
-    sel_rect: LogicalRect,
-) -> LogicalRect {
-    let sel = LogicalRect::new(
-        display_bounds.x + sel_rect.x,
-        display_bounds.y + sel_rect.y,
-        sel_rect.width,
-        sel_rect.height,
-    );
-    let min_x = display_bounds.x + HUD_MARGIN;
-    let min_y = display_bounds.y + HUD_MARGIN;
-    let max_x = (display_bounds.max_x() - HUD_WIDTH - HUD_MARGIN).max(min_x);
-    let max_y = (display_bounds.max_y() - HUD_HEIGHT - HUD_MARGIN).max(min_y);
-    let x_center = (sel.x + (sel.width - HUD_WIDTH) * 0.5).clamp(min_x, max_x);
-    let y_center = (sel.y + (sel.height - HUD_HEIGHT) * 0.5).clamp(min_y, max_y);
-    let candidates = [
-        LogicalPoint::new(x_center, sel.max_y() + HUD_GAP),
-        LogicalPoint::new(x_center, sel.y - HUD_HEIGHT - HUD_GAP),
-        LogicalPoint::new(sel.max_x() + HUD_GAP, y_center),
-        LogicalPoint::new(sel.x - HUD_WIDTH - HUD_GAP, y_center),
-    ];
-    let origin = candidates
-        .into_iter()
-        .find(|origin| hud_fits(*origin, min_x, min_y, max_x, max_y, sel))
-        .unwrap_or_else(|| {
-            LogicalPoint::new(x_center, (sel.max_y() + HUD_GAP).clamp(min_y, max_y))
-        });
-    LogicalRect::new(origin.x, origin.y, HUD_WIDTH, HUD_HEIGHT)
-}
-
-fn hud_fits(
-    origin: LogicalPoint,
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    sel: LogicalRect,
-) -> bool {
-    if origin.x < min_x || origin.y < min_y || origin.x > max_x || origin.y > max_y {
-        return false;
-    }
-    let hud = LogicalRect::new(origin.x, origin.y, HUD_WIDTH, HUD_HEIGHT);
-    !rects_overlap(hud, sel)
-}
-
-fn rects_overlap(a: LogicalRect, b: LogicalRect) -> bool {
-    a.x < b.max_x() && b.x < a.max_x() && a.y < b.max_y() && b.y < a.max_y()
-}
-
-/// Longest physical edge for a retina-sharp preview that still fits the well
-/// and GPUI's texture atlas.
-fn preview_max_edge(scale_factor: f64) -> u32 {
-    let logical = (HUD_WIDTH - HUD_CHROME_PAD * 2.0).max(PREVIEW_WELL_H);
-    let edge = (logical * scale_factor.max(1.0)).round() as u32;
-    edge.clamp(64, MAX_GPU_ATLAS_DIM)
-}
-
-fn preview_render_image(preview: &RgbaImageData) -> Option<Arc<RenderImage>> {
-    if preview.size.width == 0 || preview.size.height == 0 || preview.rgba.is_empty() {
-        return None;
-    }
-    Some(build_render_image(&preview.rgba, preview.size))
-}
-
-/// Aspect-fit `phys` inside a logical well. Returns logical points.
-fn fitted_logical_size(phys: PhysicalSize, well_w: f64, well_h: f64) -> Option<(f32, f32)> {
-    if phys.width == 0 || phys.height == 0 || well_w <= 0.0 || well_h <= 0.0 {
-        return None;
-    }
-    let scale = (well_w / f64::from(phys.width)).min(well_h / f64::from(phys.height));
-    let w = (f64::from(phys.width) * scale).clamp(1.0, well_w);
-    let h = (f64::from(phys.height) * scale).clamp(1.0, well_h);
-    Some((w as f32, h as f32))
-}
-
-/// Spawns the floating borderless Scroll Capture HUD window.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_scroll_hud(
-    first_frame: RgbaImageData,
-    display_id: u32,
-    phys_rect: PhysicalRect,
-    scale_factor: f64,
-    global_origin: LogicalPoint,
-    hud_bounds: LogicalRect,
-    services: PlatformServices,
-    pin_registry: PinWindowRegistry,
-    settings: SharedSettings,
-    lang: ResolvedLanguage,
-    cx: &mut AsyncApp,
-) {
-    let scale = scale_factor.max(1.0);
-    cancel_active_scroll_capture(cx);
-    let guide_bounds = LogicalRect::new(
-        global_origin.x - 2.0,
-        global_origin.y - 2.0,
-        f64::from(phys_rect.width) / scale + 4.0,
-        f64::from(phys_rect.height) / scale + 4.0,
-    );
-    let guide_options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(
-            point(px(guide_bounds.x as f32), px(guide_bounds.y as f32)),
-            size(
-                px(guide_bounds.width as f32),
-                px(guide_bounds.height as f32),
-            ),
-        ))),
-        titlebar: None,
-        window_background: WindowBackgroundAppearance::Transparent,
-        focus: false,
-        show: false,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        ..Default::default()
-    };
-    let mut guide_raw: Option<RawWindowHandle> = None;
-    let guide_window: Option<AnyWindowHandle> = cx
-        .open_window(guide_options, |window, cx| {
-            if let Ok(handle) = HasWindowHandle::window_handle(window) {
-                guide_raw = Some(handle.as_raw());
-            }
-            cx.new(|_| ScrollGuideView)
+fn hud_primary_btn(
+    theme_pref_sig: ReadSignal<apus_core::settings::ThemePreference>,
+    label: impl Fn() -> &'static str + 'static,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    view()
+        .flex_shrink_0()
+        .window_drag(false)
+        .cursor(Cursor::Pointer)
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(10.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_bg))
+        .hover(move |s| {
+            s.bg(move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_hover_bg)
+            })
         })
-        .ok()
-        .map(Into::into);
-    // Configure native NSWindow OUTSIDE `cx.open_window` so synchronous AppKit
-    // resize/display callbacks never collide with GPUI's `App` RefCell borrow.
-    if let Some(raw) = guide_raw {
-        let _ = services.overlay.configure_window(
-            raw,
-            OverlayWindowMode::ScrollGuide {
-                bounds: guide_bounds,
-            },
-        );
-    }
+        .active(move |s| {
+            s.bg(move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_press_bg)
+            })
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_xs()
+                .whitespace_nowrap()
+                .text_color(move || {
+                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_ink)
+                }),
+        )
+        .into_element()
+}
 
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::new(
-            point(px(hud_bounds.x as f32), px(hud_bounds.y as f32)),
-            size(px(hud_bounds.width as f32), px(hud_bounds.height as f32)),
-        ))),
-        titlebar: None,
-        window_background: WindowBackgroundAppearance::Transparent,
-        focus: true,
-        show: false,
-        kind: WindowKind::PopUp,
-        is_movable: true,
-        is_resizable: false,
-        ..Default::default()
-    };
-
-    let overlay_ext = Arc::clone(&services.overlay);
-    let mut hud_raw: Option<RawWindowHandle> = None;
-    if let Ok(hud_handle) = cx.open_window(options, |window, cx| {
-        if let Ok(handle) = HasWindowHandle::window_handle(window) {
-            hud_raw = Some(handle.as_raw());
+fn handle_hud_key_down(event: &KeyEvent, bridge: &AppBridge, state: &ScrollHudState) {
+    let cmd = event.modifiers.cmd;
+    let phase = state.phase.get_untracked();
+    match event.key.as_str() {
+        "Escape" => state.cancel_and_close(bridge),
+        "Enter" => match phase {
+            ScrollPhase::Capturing | ScrollPhase::Paused => state.finish_capture(),
+            ScrollPhase::Completed => state.copy_and_close(bridge.clone()),
+        },
+        " " | "space" if phase != ScrollPhase::Completed => state.toggle_pause(),
+        "c" | "C" if cmd && phase == ScrollPhase::Completed => {
+            state.copy_and_close(bridge.clone());
         }
-        cx.new(|cx| {
-            ScrollHudView::new(
-                first_frame,
-                display_id,
-                phys_rect,
-                scale_factor,
-                global_origin,
-                services,
-                pin_registry,
-                settings,
-                lang,
-                guide_window,
-                window,
-                cx,
-            )
-        })
-    }) {
-        register_active_scroll_hud(hud_handle.into());
+        "s" | "S" if cmd && phase == ScrollPhase::Completed => {
+            state.save_and_close(bridge.clone());
+        }
+        "p" | "P" if !cmd && phase == ScrollPhase::Completed => {
+            state.pin_and_close(bridge.clone());
+        }
+        _ => {}
     }
-    if let Some(raw) = hud_raw {
-        let _ = overlay_ext.configure_window(
-            raw,
-            OverlayWindowMode::SmartPin {
-                bounds: Some(hud_bounds),
-                opacity: 1.0,
-                make_key: true,
-            },
-        );
+}
+
+fn format_status_line(
+    lang: ResolvedLanguage,
+    phase: ScrollPhase,
+    size: PhysicalSize,
+    frames: usize,
+    mismatch: bool,
+    exporting: bool,
+    error: Option<&str>,
+) -> String {
+    let t = strings(lang);
+    if let Some(err) = error {
+        return err.to_string();
     }
+    if exporting {
+        return t.rec_saving.to_string();
+    }
+    let state_tag = match phase {
+        ScrollPhase::Capturing => capturing_label(lang),
+        ScrollPhase::Paused => paused_label(lang),
+        ScrollPhase::Completed => completed_label(lang),
+    };
+    if size.width == 0 || size.height == 0 {
+        return state_tag.to_string();
+    }
+    let mut s = format!("{state_tag} · {}×{}px · {frames}", size.width, size.height);
+    if mismatch && phase == ScrollPhase::Capturing {
+        s.push_str(" · ");
+        s.push_str(t.scroll_too_fast);
+    }
+    s
+}
+
+const fn done_label(lang: ResolvedLanguage) -> &'static str {
+    strings(lang).scroll_done
+}
+
+const fn pause_label(lang: ResolvedLanguage) -> &'static str {
+    strings(lang).scroll_pause_tip
+}
+
+const fn resume_label(lang: ResolvedLanguage) -> &'static str {
+    strings(lang).scroll_resume_tip
+}
+
+const fn capturing_label(lang: ResolvedLanguage) -> &'static str {
+    strings(lang).scroll_status_scrolling
+}
+
+const fn paused_label(lang: ResolvedLanguage) -> &'static str {
+    strings(lang).scroll_status_paused
+}
+
+const fn completed_label(lang: ResolvedLanguage) -> &'static str {
+    strings(lang).scroll_status_ready
+}
+
+const fn waiting_label(lang: ResolvedLanguage) -> &'static str {
+    strings(lang).scroll_waiting_hint
 }
 
 #[cfg(test)]
 mod tests {
+    use apus_core::image::RgbaImageData;
+
     use super::*;
+    use crate::scroll::pipeline::ScrollProgress;
+    use crate::scroll::pipeline::{HUD_HEIGHT, HUD_MARGIN, fitted_logical_size, rects_overlap};
+    use apus_core::settings::{AppSettings, LanguagePreference};
+    use nsh_core::prelude::{Component, NoEvent, Scope};
+    use nsh_engine::EngineConfig;
 
     fn display() -> LogicalRect {
         LogicalRect::new(0.0, 0.0, 1440.0, 900.0)
     }
 
     #[test]
-    fn hud_prefers_below_the_selection_when_it_fits() {
+    fn hud_prefers_right_side_pane_when_it_fits() {
         let display = LogicalRect::new(100.0, 40.0, 1440.0, 900.0);
         let sel = LogicalRect::new(100.0, 80.0, 500.0, 200.0);
         let hud = compute_scroll_hud_bounds(display, sel);
@@ -1020,30 +830,41 @@ mod tests {
             LogicalRect::new(display.x + sel.x, display.y + sel.y, sel.width, sel.height);
         assert_eq!(hud.width, HUD_WIDTH);
         assert_eq!(hud.height, HUD_HEIGHT);
-        assert!(hud.y >= sel_global.max_y());
-        assert!(hud.x >= display.x);
+        assert!(hud.x >= sel_global.max_x());
+        assert!(hud.y >= display.y);
         assert!(hud.max_y() <= display.max_y());
         assert!(!rects_overlap(hud, sel_global));
     }
 
     #[test]
-    fn hud_moves_above_when_the_bottom_edge_is_blocked() {
-        let sel = LogicalRect::new(100.0, 700.0, 400.0, 180.0);
+    fn hud_moves_left_when_right_edge_is_blocked() {
+        let sel = LogicalRect::new(980.0, 100.0, 420.0, 400.0);
         let hud = compute_scroll_hud_bounds(display(), sel);
         let sel_global = LogicalRect::new(sel.x, sel.y, sel.width, sel.height);
-        assert!(hud.max_y() <= sel_global.y);
+        assert!(hud.max_x() <= sel_global.x);
         assert!(!rects_overlap(hud, sel_global));
     }
 
     #[test]
-    fn hud_moves_beside_a_full_height_selection() {
-        let sel = LogicalRect::new(400.0, 10.0, 400.0, 860.0);
+    fn hud_moves_below_when_sides_are_blocked() {
+        let sel = LogicalRect::new(100.0, 20.0, 1240.0, 350.0);
         let hud = compute_scroll_hud_bounds(display(), sel);
         let sel_global = LogicalRect::new(sel.x, sel.y, sel.width, sel.height);
-        assert!(hud.x >= sel_global.max_x());
+        assert!(hud.y >= sel_global.max_y());
         assert!(!rects_overlap(hud, sel_global));
         assert!(hud.x >= HUD_MARGIN);
         assert!(hud.max_x() <= display().max_x() - HUD_MARGIN + 0.5);
+    }
+
+    #[test]
+    fn guide_bounds_outset_by_two_points_on_each_side() {
+        let disp = LogicalRect::new(100.0, 50.0, 1440.0, 900.0);
+        let region = LogicalRect::new(20.0, 30.0, 300.0, 400.0);
+        let guide = compute_scroll_guide_bounds(disp, region);
+        assert_eq!(guide.x, 118.0);
+        assert_eq!(guide.y, 78.0);
+        assert_eq!(guide.width, 304.0);
+        assert_eq!(guide.height, 404.0);
     }
 
     #[test]
@@ -1055,5 +876,267 @@ mod tests {
         assert!(f64::from(w) <= well_w + 0.1);
         let aspect = f64::from(w) / f64::from(h);
         assert!((aspect - 100.0 / 800.0).abs() < 0.02);
+
+        // Tall scroll capture switches to readable width-fitted scrollable presentation.
+        let tall =
+            compute_preview_presentation(PhysicalSize::new(600, 9000), well_w, PREVIEW_WELL_H)
+                .expect("tall presentation");
+        assert!(tall.scrollable);
+        assert!(f64::from(tall.width) >= 140.0);
+        assert!(f64::from(tall.height) > PREVIEW_WELL_H);
+        let tall_aspect = f64::from(tall.width) / f64::from(tall.height);
+        assert!((tall_aspect - 600.0 / 9000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn status_line_formats_all_phases_and_mismatch() {
+        let sz = PhysicalSize::new(800, 2400);
+        let cap = format_status_line(
+            ResolvedLanguage::En,
+            ScrollPhase::Capturing,
+            sz,
+            5,
+            false,
+            false,
+            None,
+        );
+        assert!(cap.contains("Scrolling"));
+        assert!(cap.contains("800×2400px"));
+        assert!(cap.contains("5"));
+
+        let fast = format_status_line(
+            ResolvedLanguage::En,
+            ScrollPhase::Capturing,
+            sz,
+            5,
+            true,
+            false,
+            None,
+        );
+        assert!(fast.contains("Scroll slower"));
+
+        let done = format_status_line(
+            ResolvedLanguage::En,
+            ScrollPhase::Completed,
+            sz,
+            5,
+            false,
+            false,
+            None,
+        );
+        assert!(done.contains("Ready"));
+    }
+
+    struct HeadlessScrollHudFixture;
+
+    impl Component for HeadlessScrollHudFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let settings = AppSettings {
+                language: LanguagePreference::English,
+                ..AppSettings::default()
+            };
+            let bridge = AppBridge::headless(settings);
+            let seed = RgbaImageData {
+                size: PhysicalSize::new(64, 128),
+                rgba: vec![200_u8; 64 * 128 * 4],
+            };
+            let pipeline = ScrollPipeline::with_seed_frame(seed.clone());
+            let state = ScrollHudState::new(pipeline, 2.0, LogicalPoint::new(100.0, 100.0));
+            state.apply_progress(ScrollProgress {
+                size: seed.size,
+                frames: 3,
+                mismatch: false,
+                preview: Some(seed),
+            });
+            scroll_hud_content(bridge, state)
+        }
+    }
+
+    #[test]
+    fn headless_scroll_hud_renders_metrics_and_transitions_to_review()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                HeadlessScrollHudFixture,
+            >()))?;
+
+        app.wait_for("Scrolling · 64×128px · 3")?;
+        app.wait_for("Done")?;
+        app.press("Done")?;
+        app.wait_for("Ready · 64×128px · 1")?;
+        app.wait_for("Copy")?;
+        Ok(())
+    }
+
+    struct HeadlessTallScrollHudFixture;
+
+    impl Component for HeadlessTallScrollHudFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let settings = AppSettings {
+                language: LanguagePreference::SimplifiedChinese,
+                ..AppSettings::default()
+            };
+            let bridge = AppBridge::headless(settings);
+            let tall = RgbaImageData {
+                size: PhysicalSize::new(400, 4000),
+                rgba: vec![180_u8; 400 * 4000 * 4],
+            };
+            let pipeline = ScrollPipeline::with_seed_frame(tall.clone());
+            let state = ScrollHudState::new(pipeline, 2.0, LogicalPoint::new(100.0, 100.0));
+            state.apply_progress(ScrollProgress {
+                size: PhysicalSize::new(1280, 24500),
+                frames: 42,
+                mismatch: true,
+                preview: Some(tall),
+            });
+            scroll_hud_content(bridge, state)
+        }
+    }
+
+    #[test]
+    fn headless_tall_scroll_hud_uses_scroll_preview_and_keeps_controls_visible()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                HeadlessTallScrollHudFixture,
+            >()))?;
+
+        app.wait_for("id:scroll-hud-preview-scroll")?;
+        app.wait_for("完成")?;
+        app.press("完成")?;
+        app.wait_for("复制")?;
+        Ok(())
+    }
+
+    #[test]
+    fn headless_scroll_hud_updates_preview_image_in_place_without_remount()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nsh_core::{MountItem, prelude::*};
+        use std::sync::{Arc, Mutex};
+
+        struct LivePreviewFixture;
+        impl Component for LivePreviewFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let settings = AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                };
+                let bridge = AppBridge::headless(settings);
+                let f1 = RgbaImageData {
+                    size: PhysicalSize::new(160, 128),
+                    rgba: vec![255_u8; 160 * 128 * 4],
+                };
+                let pipeline = ScrollPipeline::with_seed_frame(f1.clone());
+                let state = ScrollHudState::new(pipeline, 2.0, LogicalPoint::new(100.0, 100.0));
+                state.apply_progress(ScrollProgress {
+                    size: f1.size,
+                    frames: 1,
+                    mismatch: false,
+                    preview: Some(f1),
+                });
+
+                let step = std::cell::Cell::new(1_u8);
+                let state_step = state.clone();
+
+                view()
+                    .relative()
+                    .size_full()
+                    .child(scroll_hud_content(bridge, state))
+                    .child(
+                        view()
+                            .test_id("scroll-test-next-frame")
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .w(px(40.0))
+                            .h(px(24.0))
+                            .on_press(move || {
+                                let next = step.get().saturating_add(1);
+                                step.set(next);
+                                let (w, h, fill, frames) = match next {
+                                    2 => (160, 220, 120_u8, 2),
+                                    3 => (400, 4000, 60_u8, 3),
+                                    _ => (400, 4400, 90_u8, 4),
+                                };
+                                let frame = RgbaImageData {
+                                    size: PhysicalSize::new(w, h),
+                                    rgba: vec![fill; (w as usize) * (h as usize) * 4],
+                                };
+                                state_step.apply_progress(ScrollProgress {
+                                    size: frame.size,
+                                    frames,
+                                    mismatch: false,
+                                    preview: Some(frame),
+                                });
+                            })
+                            .child(text("Step")),
+                    )
+            }
+        }
+
+        let updates: Arc<Mutex<Vec<(nsh_core::NodeId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let updates_obs = Arc::clone(&updates);
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                LivePreviewFixture,
+            >()))?;
+        app.wait_for("id:scroll-hud-preview-image")?;
+        let non_scroll_id = app.screen().id("id:scroll-hud-preview-image")?;
+
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::Image {
+                    id,
+                    source: Some(src),
+                    ..
+                } = item
+                    && src.data.is_some()
+                    && let Ok(mut g) = updates_obs.lock()
+                    && g.last().map(|(_, u)| u.as_str()) != Some(&*src.uri)
+                {
+                    g.push((*id, src.uri.to_string()));
+                }
+            }
+        });
+
+        app.press("id:scroll-test-next-frame")?;
+        app.wait_for("Scrolling · 160×220px · 2")?;
+        assert_eq!(
+            app.screen().id("id:scroll-hud-preview-image")?,
+            non_scroll_id,
+            "non-scrollable preview updates must reuse the same image node without remounting"
+        );
+
+        app.press("id:scroll-test-next-frame")?;
+        app.wait_for("id:scroll-hud-preview-scroll")?;
+        let scroll_img_id = app.screen().id("id:scroll-hud-preview-image")?;
+        app.press("id:scroll-test-next-frame")?;
+        app.wait_for("Scrolling · 400×4400px · 4")?;
+        assert_eq!(
+            app.screen().id("id:scroll-hud-preview-image")?,
+            scroll_img_id,
+            "scrollable preview updates must reuse the same image node without remounting"
+        );
+
+        let seen = updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            seen.iter().filter(|(id, _)| *id == non_scroll_id).count() >= 1
+                && seen.iter().filter(|(id, _)| *id == scroll_img_id).count() >= 1,
+            "expected distinct image URI updates on both non-scrollable and scrollable nodes, got {seen:?}"
+        );
+        Ok(())
     }
 }

@@ -5,7 +5,7 @@
 //! update_sign sign <file>                 # writes <file>.sig
 //! ```
 //!
-//! `sign` reads the 32-byte seed (hex) from `CAPTR_UPDATE_PRIVATE_KEY`.
+//! `sign` reads the 32-byte seed (hex) from `APUS_UPDATE_PRIVATE_KEY`.
 
 use std::io::Read;
 
@@ -35,11 +35,11 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         ["sign", file] => {
-            let seed_hex = std::env::var("CAPTR_UPDATE_PRIVATE_KEY")
-                .map_err(|_| "CAPTR_UPDATE_PRIVATE_KEY is not set".to_string())?;
-            let seed: [u8; 32] = captr_core::update::decode_hex(&seed_hex)
+            let seed_hex = std::env::var("APUS_UPDATE_PRIVATE_KEY")
+                .map_err(|_| "APUS_UPDATE_PRIVATE_KEY is not set".to_string())?;
+            let seed: [u8; 32] = apus_core::update::decode_hex(&seed_hex)
                 .and_then(|b| b.try_into().ok())
-                .ok_or("CAPTR_UPDATE_PRIVATE_KEY must be 32 bytes of hex")?;
+                .ok_or("APUS_UPDATE_PRIVATE_KEY must be 32 bytes of hex")?;
             let data = std::fs::read(file).map_err(|e| format!("cannot read {file}: {e}"))?;
             let sig = SigningKey::from_bytes(&seed).sign(&data);
             std::fs::write(

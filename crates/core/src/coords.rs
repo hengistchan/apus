@@ -1,8 +1,8 @@
 //! Coordinate spaces, multi-monitor axis conversion, and Retina/DPI scaling.
 //!
-//! Captr standardizes all internal geometry on a **top-left origin** coordinate
+//! Apus standardizes all internal geometry on a **top-left origin** coordinate
 //! system (Y increases downward, measured in logical points), matching
-//! CoreGraphics (`CGDisplayBounds`, `CGWindowListCopyWindowInfo`) and GPUI.
+//! CoreGraphics (`CGDisplayBounds`, `CGWindowListCopyWindowInfo`) and NSH.
 //!
 //! Helper functions convert to/from AppKit's bottom-left origin using the
 //! **primary display's height** as the single global reference axis.
@@ -256,7 +256,7 @@ impl DisplayInfo {
 }
 
 /// Converts a global AppKit rectangle (bottom-left origin, Y upward) into a
-/// top-left origin rectangle (CoreGraphics / GPUI convention) using the
+/// top-left origin rectangle (CoreGraphics / NSH convention) using the
 /// **primary display's height**.
 #[must_use]
 pub fn appkit_rect_to_top_left(
@@ -271,7 +271,7 @@ pub fn appkit_rect_to_top_left(
     }
 }
 
-/// Converts a global top-left origin rectangle (CoreGraphics / GPUI convention)
+/// Converts a global top-left origin rectangle (CoreGraphics / NSH convention)
 /// into an AppKit rectangle (bottom-left origin, Y upward) using the
 /// **primary display's height**.
 #[must_use]

@@ -1,5 +1,5 @@
 //! Privacy-respecting crash/error diagnostics (Sentry) and local rolling
-//! diagnostic log writer (`~/Library/Logs/Captr/captr.log`).
+//! diagnostic log writer (`~/Library/Logs/Apus/apus.log`).
 //!
 //! Privacy guarantees:
 //! - Never attaches screenshots, OCR text, window titles, or clipboard content.
@@ -8,15 +8,16 @@
 //!   before both Sentry upload and local diagnostic log export.
 //! - Toggling [`set_diagnostics_enabled`] takes effect immediately at runtime
 //!   via `before_send` without requiring an app restart.
-//! - When `CAPTR_SENTRY_DSN` is not configured (e.g. local `cargo run` or
+//! - When `APUS_SENTRY_DSN` is not configured (e.g. local `cargo run` or
 //!   community source builds), Sentry stays completely inert.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -40,25 +41,25 @@ pub fn set_diagnostics_enabled(enabled: bool) {
 }
 
 /// Returns `true` when this binary has a Sentry DSN configured (via compile-time
-/// `CAPTR_SENTRY_DSN` in official builds or runtime `CAPTR_SENTRY_DSN` env var).
+/// `APUS_SENTRY_DSN` in official builds or runtime `APUS_SENTRY_DSN` env var).
 #[must_use]
 pub fn has_sentry_dsn() -> bool {
     resolve_sentry_dsn().is_some()
 }
 
 fn resolve_sentry_dsn() -> Option<String> {
-    if let Some(dsn) = option_env!("CAPTR_SENTRY_DSN")
+    if let Some(dsn) = option_env!("APUS_SENTRY_DSN")
         && !dsn.trim().is_empty()
     {
         return Some(dsn.trim().to_string());
     }
-    std::env::var("CAPTR_SENTRY_DSN")
+    std::env::var("APUS_SENTRY_DSN")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-/// Default local rolling log file path (`~/Library/Logs/Captr/captr.log` on macOS).
+/// Default local rolling log file path (`~/Library/Logs/Apus/apus.log` on macOS).
 #[must_use]
 pub fn log_file_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
@@ -67,16 +68,16 @@ pub fn log_file_path() -> PathBuf {
         PathBuf::from(home)
             .join("Library")
             .join("Logs")
-            .join("Captr")
-            .join("captr.log")
+            .join("Apus")
+            .join("apus.log")
     }
     #[cfg(not(target_os = "macos"))]
     {
         PathBuf::from(home)
             .join(".local")
             .join("state")
-            .join("captr")
-            .join("captr.log")
+            .join("apus")
+            .join("apus.log")
     }
 }
 
@@ -87,18 +88,11 @@ pub fn init(initial_enabled: bool) -> DiagnosticsGuard {
 
     let sentry_guard = resolve_sentry_dsn().map(|dsn| {
         let mut opts = sentry::ClientOptions::default();
-        opts.release = Some(format!("captr@{}", env!("CARGO_PKG_VERSION")).into());
+        opts.release = Some(format!("apus@{}", env!("CARGO_PKG_VERSION")).into());
         opts.send_default_pii = false;
+        opts.transport = Some(Arc::new(CurlTransportFactory));
         opts.before_send = Some(Arc::new(|mut event| {
             if !DIAGNOSTICS_ENABLED.load(Ordering::Acquire) {
-                return None;
-            }
-            // Drop benign GPUI window-teardown noise when AppKit fires a late
-            // `windowDidResignKey:` after GPUI already removed the `WindowId`.
-            if event.message.as_deref().is_some_and(|m| {
-                m.contains("handling active status change for window")
-                    && m.contains("window not found")
-            }) {
                 return None;
             }
             if let Some(msg) = event.message.take() {
@@ -135,10 +129,28 @@ pub fn init(initial_enabled: bool) -> DiagnosticsGuard {
     }
 }
 
+/// Snapshot payload describing a persistent macOS `WindowManager`
+/// `"Gesture Blocking Overlay"` covering one or more active Smart Pin windows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinStuckOverlayReport {
+    /// Host OS version string.
+    pub os_version: String,
+    /// Whether `WindowManager` process is active.
+    pub window_manager_present: bool,
+    /// Active display bounds in primary-top-left global logical coordinates.
+    pub displays: Vec<apus_core::coords::LogicalRect>,
+    /// Detected blocking overlay window bounds.
+    pub blocking_overlay_frames: Vec<apus_core::coords::LogicalRect>,
+    /// Active Smart Pin window ids and bounds.
+    pub pin_frames: Vec<(u64, apus_core::coords::LogicalRect)>,
+    /// Smart Pin ids intersecting a blocking overlay.
+    pub affected_pin_ids: Vec<u64>,
+}
+
 /// Reports a persistent `WindowManager` `"Gesture Blocking Overlay"` covering
 /// one or more active Smart Pin windows to Sentry as a structured `Warning`
 /// event (no-op when diagnostics are disabled or DSN is absent).
-pub fn report_pin_stuck_overlay(probe: &captr_platform::StuckOverlayProbe, consecutive_hits: u32) {
+pub fn report_pin_stuck_overlay(probe: &PinStuckOverlayReport, consecutive_hits: u32) {
     if !DIAGNOSTICS_ENABLED.load(Ordering::Acquire) {
         return;
     }
@@ -149,12 +161,12 @@ pub fn report_pin_stuck_overlay(probe: &captr_platform::StuckOverlayProbe, conse
         if !probe.affected_pin_ids.contains(&pin_id) {
             continue;
         }
-        let placement = captr_core::pin::classify_pin_display_placement(rect, &probe.displays);
+        let placement = apus_core::pin::classify_pin_display_placement(rect, &probe.displays);
         any_cross_display |= placement.cross_display;
         any_edge_snapped |= placement.edge_snapped;
     }
 
-    let fmt_rect = |r: captr_core::coords::LogicalRect| {
+    let fmt_rect = |r: apus_core::coords::LogicalRect| {
         format!("({:.0},{:.0} {:.0}x{:.0})", r.x, r.y, r.width, r.height)
     };
     let displays_summary = probe
@@ -250,10 +262,10 @@ pub fn export_diagnostic_logs(save_dir: &Path) -> Result<PathBuf, String> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let dest = save_dir.join(format!("Captr-Diagnostics-{ts}.log"));
+    let dest = save_dir.join(format!("Apus-Diagnostics-{ts}.log"));
 
     let mut content = format!(
-        "# Captr Diagnostic Log\n# Version: v{}\n# OS: {} ({})\n# Exported: {}\n\n",
+        "# Apus Diagnostic Log\n# Version: v{}\n# OS: {} ({})\n# Exported: {}\n\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -338,26 +350,125 @@ impl<'a> MakeWriter<'a> for RotatingFileMakeWriter {
     }
 }
 
+const SENTRY_QUEUE_CAPACITY: usize = 30;
+
+enum TransportCommand {
+    Send(Vec<u8>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Lightweight [`sentry::TransportFactory`] backed by the system `/usr/bin/curl`
+/// binary so `apus-app` does not statically link `ureq`, `reqwest`, `rustls`,
+/// or `webpki-root-certs` solely for rare crash/error uploads.
+struct CurlTransportFactory;
+
+impl sentry::TransportFactory for CurlTransportFactory {
+    fn create_transport_with_options(
+        &self,
+        options: sentry::TransportOptions,
+    ) -> Arc<dyn sentry::Transport> {
+        let url = options.dsn.envelope_api_url().to_string();
+        let auth_header = options.dsn.to_auth(Some(&options.user_agent)).to_string();
+        let user_agent = options.user_agent.to_string();
+        Arc::new(CurlTransport::new(url, auth_header, user_agent))
+    }
+}
+
+struct CurlTransport {
+    tx: mpsc::SyncSender<TransportCommand>,
+}
+
+impl CurlTransport {
+    fn new(url: String, auth_header: String, user_agent: String) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<TransportCommand>(SENTRY_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("apus-sentry-transport".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        TransportCommand::Send(payload) => {
+                            send_envelope_via_curl(&url, &auth_header, &user_agent, &payload);
+                        }
+                        TransportCommand::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        Self { tx }
+    }
+}
+
+impl sentry::Transport for CurlTransport {
+    fn send_envelope(&self, envelope: sentry::Envelope) {
+        let mut buf = Vec::new();
+        if envelope.to_writer(&mut buf).is_ok() {
+            let _ = self.tx.try_send(TransportCommand::Send(buf));
+        }
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        if self.tx.send(TransportCommand::Flush(ack_tx)).is_err() {
+            return true;
+        }
+        ack_rx.recv_timeout(timeout).is_ok()
+    }
+}
+
+fn send_envelope_via_curl(url: &str, auth_header: &str, user_agent: &str, payload: &[u8]) {
+    let Ok(mut child) = Command::new("/usr/bin/curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "10",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/x-sentry-envelope",
+            "-H",
+            &format!("X-Sentry-Auth: {auth_header}"),
+            "-A",
+            user_agent,
+            "--data-binary",
+            "@-",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload);
+    }
+    let _ = child.wait();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn scrub_user_paths_redacts_usernames() {
-        let raw = "failed to save /Users/alice/Desktop/Captr-1.png and /home/bob/.config/captr";
+        let raw = "failed to save /Users/alice/Desktop/Apus-1.png and /home/bob/.config/apus";
         assert_eq!(
             scrub_user_paths(raw),
-            "failed to save /Users/<redacted>/Desktop/Captr-1.png and /home/<redacted>/.config/captr"
+            "failed to save /Users/<redacted>/Desktop/Apus-1.png and /home/<redacted>/.config/apus"
         );
     }
 
     #[test]
-    #[ignore = "manually sends a smoke-test error to Sentry when CAPTR_SENTRY_DSN is set"]
+    #[ignore = "manually sends a smoke-test error to Sentry when APUS_SENTRY_DSN is set"]
     fn smoke_send_sentry_error() {
         let guard = init(true);
-        tracing::info!("captr smoke test started");
-        tracing::warn!("captr smoke test warning breadcrumb before error");
-        tracing::error!("Captr Sentry smoke test error at /Users/testuser/Desktop/sample.png");
+        tracing::info!("apus smoke test started");
+        tracing::warn!("apus smoke test warning breadcrumb before error");
+        tracing::error!("Apus Sentry smoke test error at /Users/testuser/Desktop/sample.png");
         drop(guard);
     }
 }

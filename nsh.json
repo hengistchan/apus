@@ -1,0 +1,25 @@
+{
+  "name": "Apus",
+  "id": "com.apus.app",
+  "rust": "crates/app",
+  "root": "ApusApp",
+  "macos": {
+    "activationPolicy": "accessory",
+    "minimumVersion": "15.0"
+  },
+  "application": {
+    "quitMode": "explicit"
+  },
+  "capabilities": {
+    "application": true,
+    "clipboard": true,
+    "picker": true,
+    "notifications": true,
+    "openUrl": true,
+    "windows": {
+      "overlay": true,
+      "kinds": ["normal", "dialog", "panel", "popup", "overlay"],
+      "levels": ["normal", "floating", "aboveDock", "screenSaver"]
+    }
+  }
+}

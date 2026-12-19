@@ -9,8 +9,8 @@
 //! - **Lazy 6-bit 3D LUT (`64 × 64 × 64`, 256 KB)** + Oklab-gated Bayer 4×4
 //!   ordered dithering (zero noise on flat UI & text, smooth gradients).
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Reserved palette index for transparent pixels (`alpha < 128`) in GIF delta
 /// patches (`DisposalMethod::Keep`).
@@ -112,20 +112,122 @@ pub struct QuantizedGifFrame {
     pub has_transparency: bool,
 }
 
+/// Minimum frame pixel count (`256 × 256`) to parallelize `map_rgba` across
+/// worker threads via `std::thread::scope`.
+const PARALLEL_MAP_THRESHOLD_PIXELS: usize = 65_536;
+
+/// Bitmask for the 40-bit count stored in each packed `RgbCountMap` slot.
+const RGB_COUNT_MASK: u64 = (1_u64 << 40) - 1;
+
+/// Open-addressed 24-bit RGB → count hash table packing `(rgb24 << 40) | count`
+/// into a single `u64` per slot (`0` = empty), eliminating per-pixel `HashMap`
+/// SipHash and heap-node overhead.
+#[derive(Debug, Clone)]
+struct RgbCountMap {
+    slots: Vec<u64>,
+    len: usize,
+}
+
+impl RgbCountMap {
+    fn with_capacity_pow2(cap: usize) -> Self {
+        let cap = cap.max(64).next_power_of_two();
+        Self {
+            slots: vec![0_u64; cap],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash_rgb24(key: u32) -> usize {
+        let mut x = key.wrapping_mul(0x9E37_79B1);
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x85EB_CA77);
+        x ^= x >> 13;
+        x as usize
+    }
+
+    #[inline]
+    fn add(&mut self, key: u32, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if (self.len + 1) * 2 >= self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_rgb24(key) & mask;
+        let key_tag = u64::from(key) << 40;
+        loop {
+            let slot = self.slots[idx];
+            if slot == 0 {
+                self.slots[idx] = key_tag | count.min(RGB_COUNT_MASK);
+                self.len += 1;
+                return;
+            }
+            if (slot >> 40) as u32 == key {
+                let cur = slot & RGB_COUNT_MASK;
+                let next = cur.saturating_add(count).min(RGB_COUNT_MASK);
+                self.slots[idx] = key_tag | next;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(64);
+        let mut new_slots = vec![0_u64; new_cap];
+        let mask = new_cap - 1;
+        for &slot in &self.slots {
+            if slot == 0 {
+                continue;
+            }
+            let key = (slot >> 40) as u32;
+            let mut idx = Self::hash_rgb24(key) & mask;
+            while new_slots[idx] != 0 {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = slot;
+        }
+        self.slots = new_slots;
+    }
+
+    fn collect_above(&self, min_count: u64) -> Vec<(u32, u64)> {
+        let mut out = Vec::new();
+        for &slot in &self.slots {
+            if slot == 0 {
+                continue;
+            }
+            let count = slot & RGB_COUNT_MASK;
+            if count >= min_count {
+                out.push(((slot >> 40) as u32, count));
+            }
+        }
+        out
+    }
+}
+
+/// Packed 5-bit Wu 3D moment cell (`40` bytes, fits in a single 64-byte cache line).
+#[derive(Debug, Clone, Copy, Default)]
+struct WuMomentCell {
+    wt: u64,
+    mr: u64,
+    mg: u64,
+    mb: u64,
+    m2: u64,
+}
+
 /// Multi-frame 2-Pass histogram accumulator feeding locked exact UI colors and
 /// Wu's 3D minimum-variance color quantizer.
 #[derive(Debug, Clone)]
 pub struct GifHistogramAccumulator {
     /// Exact 24-bit RGB frequency counts for locking flat UI colors verbatim.
-    exact_counts: HashMap<u32, u64>,
+    exact_counts: RgbCountMap,
     /// Total opaque pixels sampled into `exact_counts`.
     sampled_opaque: u64,
-    /// 5-bit 3D moment arrays indexed by `wu_idx(r5 + 1, g5 + 1, b5 + 1)`.
-    wt: Vec<i64>,
-    mr: Vec<i64>,
-    mg: Vec<i64>,
-    mb: Vec<i64>,
-    m2: Vec<f64>,
+    /// 5-bit 3D moment cells indexed by `wu_idx(r5 + 1, g5 + 1, b5 + 1)`.
+    moments: Vec<WuMomentCell>,
 }
 
 impl Default for GifHistogramAccumulator {
@@ -139,45 +241,57 @@ impl GifHistogramAccumulator {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            exact_counts: HashMap::with_capacity(4096),
+            exact_counts: RgbCountMap::with_capacity_pow2(8192),
             sampled_opaque: 0,
-            wt: vec![0; WU_SIZE],
-            mr: vec![0; WU_SIZE],
-            mg: vec![0; WU_SIZE],
-            mb: vec![0; WU_SIZE],
-            m2: vec![0.0; WU_SIZE],
+            moments: vec![WuMomentCell::default(); WU_SIZE],
         }
+    }
+
+    #[inline]
+    fn flush_run(&mut self, key: u32, run: u64) {
+        self.exact_counts.add(key, run);
+        self.sampled_opaque += run;
+
+        let r = ((key >> 16) & 0xFF) as u64;
+        let g = ((key >> 8) & 0xFF) as u64;
+        let b = (key & 0xFF) as u64;
+        let idx = wu_idx(
+            ((r as usize) >> 3) + 1,
+            ((g as usize) >> 3) + 1,
+            ((b as usize) >> 3) + 1,
+        );
+        let cell = &mut self.moments[idx];
+        cell.wt += run;
+        cell.mr += r * run;
+        cell.mg += g * run;
+        cell.mb += b * run;
+        cell.m2 += (r * r + g * g + b * b) * run;
     }
 
     /// Accumulates an RGBA8 frame into the multi-frame histogram, sampling
     /// every `pixel_stride`-th pixel (`>= 1`).
     pub fn add_frame_sampled(&mut self, rgba: &[u8], pixel_stride: usize) {
         let step = pixel_stride.max(1);
+        let mut last_key = u32::MAX;
+        let mut last_run = 0_u64;
+
         for px in rgba.as_chunks::<4>().0.iter().step_by(step) {
             if px[3] < 128 {
                 continue;
             }
-            let r = px[0];
-            let g = px[1];
-            let b = px[2];
-
-            let key = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-            *self.exact_counts.entry(key).or_insert(0) += 1;
-            self.sampled_opaque += 1;
-
-            let idx = wu_idx(
-                (r >> 3) as usize + 1,
-                (g >> 3) as usize + 1,
-                (b >> 3) as usize + 1,
-            );
-            let ri = i64::from(r);
-            let gi = i64::from(g);
-            let bi = i64::from(b);
-            self.wt[idx] += 1;
-            self.mr[idx] += ri;
-            self.mg[idx] += gi;
-            self.mb[idx] += bi;
-            self.m2[idx] += (ri * ri + gi * gi + bi * bi) as f64;
+            let key = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+            if key == last_key {
+                last_run += 1;
+                continue;
+            }
+            if last_run > 0 {
+                self.flush_run(last_key, last_run);
+            }
+            last_key = key;
+            last_run = 1;
+        }
+        if last_run > 0 {
+            self.flush_run(last_key, last_run);
         }
     }
 
@@ -194,11 +308,7 @@ impl GifHistogramAccumulator {
         // Step 1: Lock top high-frequency exact 8-bit UI colors (>= 0.12% of
         // sampled opaque pixels, minimum 6 samples) in descending frequency.
         let min_lock_count = (self.sampled_opaque / 833).max(6);
-        let mut freq_list: Vec<(u32, u64)> = self
-            .exact_counts
-            .iter()
-            .filter_map(|(&k, &c)| (c >= min_lock_count).then_some((k, c)))
-            .collect();
+        let mut freq_list = self.exact_counts.collect_above(min_lock_count);
         freq_list.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
 
         let mut locked_colors: Vec<[u8; 3]> = Vec::with_capacity(MAX_LOCKED_UI_COLORS);
@@ -222,14 +332,21 @@ impl GifHistogramAccumulator {
             }
         }
 
-        // Step 2: Copy 3D moment arrays, zero out buckets already covered by
+        // Step 2: Materialize 3D moment arrays, zero out buckets already covered by
         // locked exact UI colors so Wu allocates all remaining slots to
         // gradients, icons, and non-locked regions, then build 3D prefix sums.
-        let mut wt = self.wt.clone();
-        let mut mr = self.mr.clone();
-        let mut mg = self.mg.clone();
-        let mut mb = self.mb.clone();
-        let mut m2 = self.m2.clone();
+        let mut wt = Vec::with_capacity(WU_SIZE);
+        let mut mr = Vec::with_capacity(WU_SIZE);
+        let mut mg = Vec::with_capacity(WU_SIZE);
+        let mut mb = Vec::with_capacity(WU_SIZE);
+        let mut m2 = Vec::with_capacity(WU_SIZE);
+        for cell in &self.moments {
+            wt.push(cell.wt as i64);
+            mr.push(cell.mr as i64);
+            mg.push(cell.mg as i64);
+            mb.push(cell.mb as i64);
+            m2.push(cell.m2 as f64);
+        }
 
         for &c in &locked_colors {
             let idx = wu_idx(
@@ -607,6 +724,47 @@ impl WuMoments<'_> {
     }
 }
 
+/// Lock-free 256 KB 6-bit 3D LUT (`64 × 64 × 64`) shared across parallel
+/// `map_rgba` row workers. Every bucket value is a deterministic pure function
+/// of the palette so relaxed stores are race-free and order-independent.
+struct AtomicLut(Box<[AtomicU8]>);
+
+impl AtomicLut {
+    fn new_uncomputed() -> Self {
+        let mut v = Vec::with_capacity(LUT_SIZE);
+        v.resize_with(LUT_SIZE, || AtomicU8::new(LUT_UNCOMPUTED));
+        Self(v.into_boxed_slice())
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> u8 {
+        self.0[idx].load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn set(&self, idx: usize, val: u8) {
+        self.0[idx].store(val, Ordering::Relaxed);
+    }
+}
+
+impl Clone for AtomicLut {
+    fn clone(&self) -> Self {
+        let mut v = Vec::with_capacity(self.0.len());
+        for entry in &self.0 {
+            v.push(AtomicU8::new(entry.load(Ordering::Relaxed)));
+        }
+        Self(v.into_boxed_slice())
+    }
+}
+
+impl std::fmt::Debug for AtomicLut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtomicLut")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
 /// Reusable 255-color GIF palette (locked exact UI colors + Wu's Minimum-Variance
 /// Quantizer) backed by a lazy 256 KB 6-bit 3D Oklab LUT.
 #[derive(Debug, Clone)]
@@ -615,10 +773,14 @@ pub struct GifPaletteQuantizer {
     colors: Vec<[u8; 3]>,
     /// Precomputed Oklab coordinates for every palette color.
     oklab_colors: Vec<[f32; 3]>,
+    /// SoA Oklab channels for auto-vectorized 4-wide nearest-color search.
+    oklab_l: Vec<f32>,
+    oklab_a: Vec<f32>,
+    oklab_b: Vec<f32>,
     /// Flat 768-byte RGB palette ready for `gif::Encoder` (index 255 reserved).
     palette_rgb: Vec<u8>,
     /// Lazy 6-bit 3D LUT (`(r>>2)<<12 | (g>>2)<<6 | (b>>2)` -> palette index).
-    lut: Vec<u8>,
+    lut: AtomicLut,
 }
 
 impl GifPaletteQuantizer {
@@ -633,23 +795,34 @@ impl GifPaletteQuantizer {
         acc.build_quantizer()
     }
 
-    fn from_colors(colors: Vec<[u8; 3]>) -> Self {
+    fn from_colors(mut colors: Vec<[u8; 3]>) -> Self {
+        colors.truncate(MAX_OPAQUE_COLORS);
         let mut palette_rgb = vec![0_u8; 256 * 3];
         let mut oklab_colors = Vec::with_capacity(colors.len());
-        let mut lut = vec![LUT_UNCOMPUTED; LUT_SIZE];
-        for (i, c) in colors.iter().take(MAX_OPAQUE_COLORS).enumerate() {
+        let mut oklab_l = Vec::with_capacity(colors.len());
+        let mut oklab_a = Vec::with_capacity(colors.len());
+        let mut oklab_b = Vec::with_capacity(colors.len());
+        let lut = AtomicLut::new_uncomputed();
+        for (i, c) in colors.iter().enumerate() {
             palette_rgb[i * 3] = c[0];
             palette_rgb[i * 3 + 1] = c[1];
             palette_rgb[i * 3 + 2] = c[2];
-            oklab_colors.push(srgb_to_oklab(c[0], c[1], c[2]));
+            let lab = srgb_to_oklab(c[0], c[1], c[2]);
+            oklab_colors.push(lab);
+            oklab_l.push(lab[0]);
+            oklab_a.push(lab[1]);
+            oklab_b.push(lab[2]);
             let bucket = lut_index(c[0], c[1], c[2]);
-            if lut[bucket] == LUT_UNCOMPUTED {
-                lut[bucket] = i as u8;
+            if lut.get(bucket) == LUT_UNCOMPUTED {
+                lut.set(bucket, i as u8);
             }
         }
         Self {
             colors,
             oklab_colors,
+            oklab_l,
+            oklab_a,
+            oklab_b,
             palette_rgb,
             lut,
         }
@@ -677,58 +850,51 @@ impl GifPaletteQuantizer {
             };
         }
 
-        let mut has_transparency = false;
-        let mut err_sum = 0.0_f64;
-        let mut err_samples = 0_u64;
-
-        for y in 0..h {
-            let bayer_row = BAYER_4X4[y & 3];
-            let row_px = y * w;
-            for x in 0..w {
-                let p_idx = row_px + x;
-                let off = p_idx * 4;
-                if rgba[off + 3] < 128 {
-                    has_transparency = true;
-                    indices[p_idx] = GIF_TRANSPARENT_INDEX;
-                    continue;
-                }
-
-                let r = rgba[off];
-                let g = rgba[off + 1];
-                let b = rgba[off + 2];
-
-                let base_idx = self.lookup_rgb(r, g, b);
-                let base_col = self.colors[usize::from(base_idx)];
-
-                // Fast exact RGB short-circuit avoids Oklab cbrt for locked UI colors.
-                let (chosen, oklab_err) = if base_col == [r, g, b] {
-                    (base_idx, 0.0_f32)
+        let (has_transparency, err_sum, err_samples) =
+            if pixel_count >= PARALLEL_MAP_THRESHOLD_PIXELS && h >= 8 {
+                let threads = std::thread::available_parallelism()
+                    .map_or(4, std::num::NonZeroUsize::get)
+                    .clamp(1, 8)
+                    .min(h);
+                if threads <= 1 {
+                    self.map_rgba_rows(&rgba[..pixel_count * 4], &mut indices, w, 0)
                 } else {
-                    let px_lab = srgb_to_oklab(r, g, b);
-                    let base_lab = self.oklab_colors[usize::from(base_idx)];
-                    let err = oklab_sq_dist(px_lab, base_lab);
-                    if err <= EXACT_UI_OKLAB_SQ {
-                        // Accurate UI / text match: emit undithered for crisp
-                        // dark-mode panels and high LZW compression.
-                        (base_idx, err)
-                    } else {
-                        // Smooth gradient/photo: gentle Bayer 4×4 ordered dither.
-                        let d = (bayer_row[x & 3] * 3) / 4;
-                        let dr = (i16::from(r) + d).clamp(0, 255) as u8;
-                        let dg = (i16::from(g) + d).clamp(0, 255) as u8;
-                        let db = (i16::from(b) + d).clamp(0, 255) as u8;
-                        (self.lookup_rgb(dr, dg, db), err)
+                    let chunk_rows = h.div_ceil(threads);
+                    let row_px = w;
+                    let row_bytes = w * 4;
+                    let mut stats = Vec::with_capacity(threads);
+                    let quant: &Self = self;
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(threads);
+                        for (chunk_idx, (src_chunk, dst_chunk)) in rgba[..pixel_count * 4]
+                            .chunks(chunk_rows * row_bytes)
+                            .zip(indices.chunks_mut(chunk_rows * row_px))
+                            .enumerate()
+                        {
+                            let start_y = chunk_idx * chunk_rows;
+                            handles.push(s.spawn(move || {
+                                quant.map_rgba_rows(src_chunk, dst_chunk, w, start_y)
+                            }));
+                        }
+                        for hnd in handles {
+                            if let Ok(res) = hnd.join() {
+                                stats.push(res);
+                            }
+                        }
+                    });
+                    let mut any_trans = false;
+                    let mut total_err = 0.0_f64;
+                    let mut total_samples = 0_u64;
+                    for (t, es, n) in stats {
+                        any_trans |= t;
+                        total_err += es;
+                        total_samples += n;
                     }
-                };
-
-                indices[p_idx] = chosen;
-
-                if (p_idx & 15) == 0 {
-                    err_sum += f64::from(oklab_err);
-                    err_samples += 1;
+                    (any_trans, total_err, total_samples)
                 }
-            }
-        }
+            } else {
+                self.map_rgba_rows(&rgba[..pixel_count * 4], &mut indices, w, 0)
+            };
 
         let mean_oklab_sq_error = if err_samples == 0 {
             0.0
@@ -743,10 +909,95 @@ impl GifPaletteQuantizer {
         }
     }
 
+    fn map_rgba_rows(
+        &self,
+        rgba: &[u8],
+        out_indices: &mut [u8],
+        width: usize,
+        start_y: usize,
+    ) -> (bool, f64, u64) {
+        let mut has_transparency = false;
+        let mut err_sum = 0.0_f64;
+        let mut err_samples = 0_u64;
+
+        let rows = out_indices.len() / width;
+        let mut prev_rgb: Option<[u8; 3]> = None;
+        let mut prev_base_idx = 0_u8;
+        let mut prev_err = 0.0_f32;
+        let mut prev_undithered = false;
+
+        for local_y in 0..rows {
+            let y = start_y + local_y;
+            let bayer_row = BAYER_4X4[y & 3];
+            let global_row_px = y * width;
+            let src_row = &rgba[local_y * width * 4..(local_y + 1) * width * 4];
+            let dst_row = &mut out_indices[local_y * width..(local_y + 1) * width];
+
+            for (x, (px, dst)) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.iter_mut())
+                .enumerate()
+            {
+                if px[3] < 128 {
+                    has_transparency = true;
+                    *dst = GIF_TRANSPARENT_INDEX;
+                    continue;
+                }
+
+                let r = px[0];
+                let g = px[1];
+                let b = px[2];
+                let rgb = [r, g, b];
+
+                let (base_idx, oklab_err, undithered) = if prev_rgb == Some(rgb) {
+                    (prev_base_idx, prev_err, prev_undithered)
+                } else {
+                    let b_idx = self.lookup_rgb(r, g, b);
+                    let base_col = self.colors[usize::from(b_idx)];
+                    let (err, exact_or_ui) = if base_col == rgb {
+                        (0.0_f32, true)
+                    } else {
+                        let px_lab = srgb_to_oklab(r, g, b);
+                        let base_lab = self.oklab_colors[usize::from(b_idx)];
+                        let err = oklab_sq_dist(px_lab, base_lab);
+                        (err, err <= EXACT_UI_OKLAB_SQ)
+                    };
+                    prev_rgb = Some(rgb);
+                    prev_base_idx = b_idx;
+                    prev_err = err;
+                    prev_undithered = exact_or_ui;
+                    (b_idx, err, exact_or_ui)
+                };
+
+                let chosen = if undithered {
+                    base_idx
+                } else {
+                    let d = (bayer_row[x & 3] * 3) / 4;
+                    let dr = (i16::from(r) + d).clamp(0, 255) as u8;
+                    let dg = (i16::from(g) + d).clamp(0, 255) as u8;
+                    let db = (i16::from(b) + d).clamp(0, 255) as u8;
+                    self.lookup_rgb(dr, dg, db)
+                };
+
+                *dst = chosen;
+
+                let p_idx = global_row_px + x;
+                if (p_idx & 15) == 0 {
+                    err_sum += f64::from(oklab_err);
+                    err_samples += 1;
+                }
+            }
+        }
+
+        (has_transparency, err_sum, err_samples)
+    }
+
     #[inline]
-    fn lookup_rgb(&mut self, r: u8, g: u8, b: u8) -> u8 {
+    fn lookup_rgb(&self, r: u8, g: u8, b: u8) -> u8 {
         let idx = lut_index(r, g, b);
-        let cached = self.lut[idx];
+        let cached = self.lut.get(idx);
         if cached != LUT_UNCOMPUTED {
             return cached;
         }
@@ -754,8 +1005,8 @@ impl GifPaletteQuantizer {
         let cg = (g & 0xFC) | 2;
         let cb = (b & 0xFC) | 2;
         let target_lab = srgb_to_oklab(cr, cg, cb);
-        let nearest = find_nearest_oklab(&self.oklab_colors, target_lab);
-        self.lut[idx] = nearest;
+        let nearest = find_nearest_oklab(&self.oklab_l, &self.oklab_a, &self.oklab_b, target_lab);
+        self.lut.set(idx, nearest);
         nearest
     }
 }
@@ -765,20 +1016,71 @@ fn lut_index(r: u8, g: u8, b: u8) -> usize {
     ((usize::from(r) >> 2) << 12) | ((usize::from(g) >> 2) << 6) | (usize::from(b) >> 2)
 }
 
-fn find_nearest_oklab(oklab_colors: &[[f32; 3]], target: [f32; 3]) -> u8 {
-    let mut best_idx = 0_u8;
+fn find_nearest_oklab(oklab_l: &[f32], oklab_a: &[f32], oklab_b: &[f32], target: [f32; 3]) -> u8 {
+    let tl = target[0];
+    let ta = target[1];
+    let tb = target[2];
+
+    let mut best_idx = 0_usize;
     let mut best_dist = f32::INFINITY;
-    for (i, &c) in oklab_colors.iter().enumerate() {
-        let dist = oklab_sq_dist(target, c);
-        if dist < best_dist {
-            best_dist = dist;
-            best_idx = i as u8;
-            if dist == 0.0 {
-                break;
+
+    let n = oklab_l.len().min(oklab_a.len()).min(oklab_b.len());
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        let dl0 = tl - oklab_l[i];
+        let da0 = ta - oklab_a[i];
+        let db0 = tb - oklab_b[i];
+        let d0 = dl0 * dl0 + da0 * da0 + db0 * db0;
+
+        let dl1 = tl - oklab_l[i + 1];
+        let da1 = ta - oklab_a[i + 1];
+        let db1 = tb - oklab_b[i + 1];
+        let d1 = dl1 * dl1 + da1 * da1 + db1 * db1;
+
+        let dl2 = tl - oklab_l[i + 2];
+        let da2 = ta - oklab_a[i + 2];
+        let db2 = tb - oklab_b[i + 2];
+        let d2 = dl2 * dl2 + da2 * da2 + db2 * db2;
+
+        let dl3 = tl - oklab_l[i + 3];
+        let da3 = ta - oklab_a[i + 3];
+        let db3 = tb - oklab_b[i + 3];
+        let d3 = dl3 * dl3 + da3 * da3 + db3 * db3;
+
+        if d0 < best_dist || d1 < best_dist || d2 < best_dist || d3 < best_dist {
+            if d0 < best_dist {
+                best_dist = d0;
+                best_idx = i;
+            }
+            if d1 < best_dist {
+                best_dist = d1;
+                best_idx = i + 1;
+            }
+            if d2 < best_dist {
+                best_dist = d2;
+                best_idx = i + 2;
+            }
+            if d3 < best_dist {
+                best_dist = d3;
+                best_idx = i + 3;
             }
         }
+        i += 4;
     }
-    best_idx
+
+    while i < n {
+        let dl = tl - oklab_l[i];
+        let da = ta - oklab_a[i];
+        let db = tb - oklab_b[i];
+        let d = dl * dl + da * da + db * db;
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+        }
+        i += 1;
+    }
+
+    best_idx as u8
 }
 
 #[cfg(test)]
@@ -918,5 +1220,43 @@ mod tests {
             "Wu 255-color palette should fit smooth 2D gradient tightly in Oklab, got {}",
             mapped.mean_oklab_sq_error
         );
+    }
+
+    #[test]
+    fn parallel_map_rgba_matches_sequential_exactly() {
+        let (w, h) = (320_u16, 280_u16);
+        let mut rgba = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+        for y in 0..h {
+            for x in 0..w {
+                if y < 60 {
+                    // Flat UI bar
+                    rgba.extend_from_slice(&[30, 31, 34, 255]);
+                } else if y < 80 && x < 40 {
+                    // Transparent patch
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    // Smooth gradient + noise to exercise both dithered and undithered paths
+                    let r = ((x.wrapping_mul(3) ^ y) & 0xFF) as u8;
+                    let g = ((y.wrapping_mul(5) + x) & 0xFF) as u8;
+                    let b = (((x + y) * 2) & 0xFF) as u8;
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+        }
+
+        let mut acc = GifHistogramAccumulator::new();
+        acc.add_frame_sampled(&rgba, 1);
+        let mut quant_par = acc.build_quantizer();
+        let quant_seq = quant_par.clone();
+
+        let par = quant_par.map_rgba(&rgba, w, h);
+        let mut seq_indices = vec![GIF_TRANSPARENT_INDEX; usize::from(w) * usize::from(h)];
+        let (seq_trans, seq_err_sum, seq_samples) =
+            quant_seq.map_rgba_rows(&rgba, &mut seq_indices, usize::from(w), 0);
+        let seq_mean = seq_err_sum / seq_samples as f64;
+
+        assert_eq!(par.indices, seq_indices);
+        assert_eq!(par.has_transparency, seq_trans);
+        assert!((par.mean_oklab_sq_error - seq_mean).abs() < 1e-12);
     }
 }

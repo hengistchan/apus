@@ -89,10 +89,10 @@ impl UpdateArch {
     }
 }
 
-/// Release asset name of the updater ZIP, e.g. `Captr-v0.0.13-macos-arm64.zip`.
+/// Release asset name of the updater ZIP, e.g. `Apus-v0.0.13-macos-arm64.zip`.
 #[must_use]
 pub fn update_package_name(tag: &str, arch: UpdateArch) -> String {
-    format!("Captr-{tag}-macos-{}.zip", arch.asset_suffix())
+    format!("Apus-{tag}-macos-{}.zip", arch.asset_suffix())
 }
 
 /// Download URLs of the updater ZIP and its detached Ed25519 signature
@@ -162,10 +162,10 @@ mod tests {
     #[test]
     fn update_package_urls_are_deterministic_and_validated() {
         let (zip, sig) =
-            update_package_urls("hengistchan/captr", "v0.0.13", UpdateArch::Arm64).unwrap();
+            update_package_urls("hengistchan/apus", "v0.0.13", UpdateArch::Arm64).unwrap();
         assert_eq!(
             zip,
-            "https://github.com/hengistchan/captr/releases/download/v0.0.13/Captr-v0.0.13-macos-arm64.zip"
+            "https://github.com/hengistchan/apus/releases/download/v0.0.13/Apus-v0.0.13-macos-arm64.zip"
         );
         assert_eq!(sig, format!("{zip}.sig"));
         assert!(update_package_urls("evil/../x", "v0.0.13", UpdateArch::X64).is_none());
