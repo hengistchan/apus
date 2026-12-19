@@ -1054,7 +1054,7 @@ mod tests {
                     .child(scroll_hud_content(bridge, state))
                     .child(
                         view()
-                            .id("scroll-test-next-frame")
+                            .test_id("scroll-test-next-frame")
                             .w(px(1.0))
                             .h(px(1.0))
                             .on_press(move || {
