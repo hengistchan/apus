@@ -1044,49 +1044,39 @@ mod tests {
                     preview: Some(f1),
                 });
 
-                let s2 = state.clone();
-                drop(set_timeout(Duration::from_millis(80), move || {
-                    let f2 = RgbaImageData {
-                        size: PhysicalSize::new(160, 220),
-                        rgba: vec![120_u8; 160 * 220 * 4],
-                    };
-                    s2.apply_progress(ScrollProgress {
-                        size: f2.size,
-                        frames: 2,
-                        mismatch: false,
-                        preview: Some(f2),
-                    });
-                }));
+                let step = std::cell::Cell::new(1_u8);
+                let state_step = state.clone();
 
-                let s3 = state.clone();
-                drop(set_timeout(Duration::from_millis(160), move || {
-                    let f3 = RgbaImageData {
-                        size: PhysicalSize::new(400, 4000),
-                        rgba: vec![60_u8; 400 * 4000 * 4],
-                    };
-                    s3.apply_progress(ScrollProgress {
-                        size: f3.size,
-                        frames: 3,
-                        mismatch: false,
-                        preview: Some(f3),
-                    });
-                }));
-
-                let s4 = state.clone();
-                drop(set_timeout(Duration::from_millis(240), move || {
-                    let f4 = RgbaImageData {
-                        size: PhysicalSize::new(400, 4400),
-                        rgba: vec![90_u8; 400 * 4400 * 4],
-                    };
-                    s4.apply_progress(ScrollProgress {
-                        size: f4.size,
-                        frames: 4,
-                        mismatch: false,
-                        preview: Some(f4),
-                    });
-                }));
-
-                scroll_hud_content(bridge, state)
+                view()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(scroll_hud_content(bridge, state))
+                    .child(
+                        view()
+                            .id("scroll-test-next-frame")
+                            .w(px(1.0))
+                            .h(px(1.0))
+                            .on_press(move || {
+                                let next = step.get().saturating_add(1);
+                                step.set(next);
+                                let (w, h, fill, frames) = match next {
+                                    2 => (160, 220, 120_u8, 2),
+                                    3 => (400, 4000, 60_u8, 3),
+                                    _ => (400, 4400, 90_u8, 4),
+                                };
+                                let frame = RgbaImageData {
+                                    size: PhysicalSize::new(w, h),
+                                    rgba: vec![fill; (w as usize) * (h as usize) * 4],
+                                };
+                                state_step.apply_progress(ScrollProgress {
+                                    size: frame.size,
+                                    frames,
+                                    mismatch: false,
+                                    preview: Some(frame),
+                                });
+                            }),
+                    )
             }
         }
 
@@ -1116,6 +1106,7 @@ mod tests {
             }
         });
 
+        app.press("id:scroll-test-next-frame")?;
         app.wait_for("Scrolling · 160×220px · 2")?;
         assert_eq!(
             app.screen().id("id:scroll-hud-preview-image")?,
@@ -1123,8 +1114,10 @@ mod tests {
             "non-scrollable preview updates must reuse the same image node without remounting"
         );
 
+        app.press("id:scroll-test-next-frame")?;
         app.wait_for("id:scroll-hud-preview-scroll")?;
         let scroll_img_id = app.screen().id("id:scroll-hud-preview-image")?;
+        app.press("id:scroll-test-next-frame")?;
         app.wait_for("Scrolling · 400×4400px · 4")?;
         assert_eq!(
             app.screen().id("id:scroll-hud-preview-image")?,
