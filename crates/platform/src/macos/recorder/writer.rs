@@ -1,12 +1,14 @@
 //! Live macOS 15+ MP4 screen recording via `SCStream` + `AVAssetWriter`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use apus_core::coords::PhysicalSize;
-use apus_core::recording::{RecordingFormat, VideoCodec, even_physical_dimensions};
+use apus_core::recording::{
+    DEFAULT_MP4_FRAGMENT_INTERVAL_SECS, RecordingFormat, VideoCodec, even_physical_dimensions,
+};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
@@ -30,8 +32,8 @@ use objc2_foundation::{
     NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL,
 };
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutput,
-    SCStreamOutputType,
+    SCCaptureResolutionType, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamDelegate,
+    SCStreamOutput, SCStreamOutputType,
 };
 
 use crate::error::PlatformError;
@@ -58,6 +60,10 @@ struct WriterDelegateIvars {
     mic_input: Option<Retained<AVAssetWriterInput>>,
     session_started: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    stream_error: Arc<Mutex<Option<String>>>,
+    written_video_frames: Arc<AtomicU64>,
+    dropped_video_frames: Arc<AtomicU64>,
+    dropped_audio_samples: Arc<AtomicU64>,
 }
 
 define_class!(
@@ -101,24 +107,34 @@ define_class!(
                                 let pts = CMSampleBuffer::presentation_time_stamp(sample_buffer);
                                 ivars.writer.startSessionAtSourceTime(pts);
                             }
-                            if ivars.video_input.isReadyForMoreMediaData() {
-                                let _ = ivars.video_input.appendSampleBuffer(sample_buffer);
+                            if ivars.video_input.isReadyForMoreMediaData()
+                                && ivars.video_input.appendSampleBuffer(sample_buffer)
+                            {
+                                ivars.written_video_frames.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                ivars.dropped_video_frames.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         SCStreamOutputType::Audio => {
                             if ivars.session_started.load(Ordering::Acquire)
                                 && let Some(ref input) = ivars.sys_audio_input
-                                && input.isReadyForMoreMediaData()
                             {
-                                let _ = input.appendSampleBuffer(sample_buffer);
+                                if !input.isReadyForMoreMediaData()
+                                    || !input.appendSampleBuffer(sample_buffer)
+                                {
+                                    ivars.dropped_audio_samples.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                         SCStreamOutputType::Microphone => {
                             if ivars.session_started.load(Ordering::Acquire)
                                 && let Some(ref input) = ivars.mic_input
-                                && input.isReadyForMoreMediaData()
                             {
-                                let _ = input.appendSampleBuffer(sample_buffer);
+                                if !input.isReadyForMoreMediaData()
+                                    || !input.appendSampleBuffer(sample_buffer)
+                                {
+                                    ivars.dropped_audio_samples.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                         _ => {}
@@ -127,9 +143,32 @@ define_class!(
             });
         }
     }
+
+    // SAFETY: `SCStreamDelegate::stream:didStopWithError:` may fire on an
+    // arbitrary ScreenCaptureKit internal queue; `stream_error` is guarded by a
+    // `Mutex` and wrapped in an `autoreleasepool`.
+    unsafe impl SCStreamDelegate for WriterStreamDelegate {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stream_did_stop_with_error(&self, _stream: &SCStream, error: &NSError) {
+            objc2::rc::autoreleasepool(|_| {
+                let msg = error.localizedDescription().to_string();
+                tracing::error!(
+                    target: "apus::record",
+                    error = %msg,
+                    "SCStream stopped unexpectedly with error"
+                );
+                if let Ok(mut guard) = self.ivars().stream_error.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(msg);
+                }
+            });
+        }
+    }
 );
 
 impl WriterStreamDelegate {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         writer: Retained<AVAssetWriter>,
         video_input: Retained<AVAssetWriterInput>,
@@ -137,6 +176,10 @@ impl WriterStreamDelegate {
         mic_input: Option<Retained<AVAssetWriterInput>>,
         session_started: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
+        stream_error: Arc<Mutex<Option<String>>>,
+        written_video_frames: Arc<AtomicU64>,
+        dropped_video_frames: Arc<AtomicU64>,
+        dropped_audio_samples: Arc<AtomicU64>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(WriterDelegateIvars {
             writer,
@@ -145,6 +188,10 @@ impl WriterStreamDelegate {
             mic_input,
             session_started,
             stopped,
+            stream_error,
+            written_video_frames,
+            dropped_video_frames,
+            dropped_audio_samples,
         });
         // SAFETY: `NSObject::init` on a freshly allocated subclass instance.
         unsafe { msg_send![super(this), init] }
@@ -182,6 +229,10 @@ pub(super) struct MacMp4Recording {
     capture_mic: bool,
     session_started: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    stream_error: Arc<Mutex<Option<String>>>,
+    written_video_frames: Arc<AtomicU64>,
+    dropped_video_frames: Arc<AtomicU64>,
+    dropped_audio_samples: Arc<AtomicU64>,
     output_path: PathBuf,
 }
 
@@ -217,7 +268,7 @@ pub(super) fn start_mp4_recording(
     let fps = if is_gif_mode {
         request.options.fps.clamp(15, 30) as i32
     } else {
-        request.options.fps.clamp(15, 60) as i32
+        request.options.fps.clamp(15, 120) as i32
     };
     let audio = request.options.effective_audio();
     let capture_sys_audio = !is_gif_mode && audio.capture_system_audio;
@@ -238,6 +289,10 @@ pub(super) fn start_mp4_recording(
     );
     let session_started = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
+    let stream_error = Arc::new(Mutex::new(None));
+    let written_video_frames = Arc::new(AtomicU64::new(0));
+    let dropped_video_frames = Arc::new(AtomicU64::new(0));
+    let dropped_audio_samples = Arc::new(AtomicU64::new(0));
 
     // SAFETY: Initializes `AVAssetWriter`, `AVAssetWriterInput`s, `SCStreamConfiguration`,
     // `SCStream`, and `WriterStreamDelegate` with valid Objective-C objects.
@@ -254,6 +309,15 @@ pub(super) fn start_mp4_recording(
                     err.localizedDescription()
                 ))
             })?;
+        // Flush self-contained fMP4 fragments (`moof` + `mdat`) periodically so
+        // completed segments remain playable if the process crashes or is killed
+        // mid-recording, and finalization finishes without rewriting the file.
+        writer.setMovieFragmentInterval(CMTime {
+            value: DEFAULT_MP4_FRAGMENT_INTERVAL_SECS,
+            timescale: 1,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        });
 
         let Some(video_type) = AVMediaTypeVideo else {
             return Err(PlatformError::Backend(
@@ -476,15 +540,21 @@ pub(super) fn start_mp4_recording(
             mic_input.clone(),
             Arc::clone(&session_started),
             Arc::clone(&stopped),
+            Arc::clone(&stream_error),
+            Arc::clone(&written_video_frames),
+            Arc::clone(&dropped_video_frames),
+            Arc::clone(&dropped_audio_samples),
         );
         let queue = DispatchQueue::new("com.apus.mp4-writer", DispatchQueueAttr::SERIAL);
         let proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*delegate);
+        let stream_delegate: &ProtocolObject<dyn SCStreamDelegate> =
+            ProtocolObject::from_ref(&*delegate);
 
         let stream = SCStream::initWithFilter_configuration_delegate(
             SCStream::alloc(),
             filter,
             &config,
-            None,
+            Some(stream_delegate),
         );
         stream
             .addStreamOutput_type_sampleHandlerQueue_error(
@@ -594,7 +664,8 @@ pub(super) fn start_mp4_recording(
         fps,
         bitrate_mbps = format_args!("{:.1}", target_bitrate as f64 / 1_000_000.0),
         codec = ?request.options.codec,
-        "started SCStream + AVAssetWriter MP4 recording"
+        fragment_interval_secs = DEFAULT_MP4_FRAGMENT_INTERVAL_SECS,
+        "started SCStream + AVAssetWriter fMP4 recording"
     );
 
     Ok(MacMp4Recording {
@@ -609,6 +680,10 @@ pub(super) fn start_mp4_recording(
         capture_mic,
         session_started,
         stopped,
+        stream_error,
+        written_video_frames,
+        dropped_video_frames,
+        dropped_audio_samples,
         output_path: request.output_path.clone(),
     })
 }
@@ -659,11 +734,21 @@ impl MacMp4Recording {
         // `com.apus.mp4-writer` before touching `AVAssetWriter` / inputs.
         self.queue.exec_sync(|| {});
 
+        let recorded_stream_err = self.stream_error.lock().ok().and_then(|g| g.clone());
+        let written_video = self.written_video_frames.load(Ordering::Relaxed);
+        let dropped_video = self.dropped_video_frames.load(Ordering::Relaxed);
+        let dropped_audio = self.dropped_audio_samples.load(Ordering::Relaxed);
+
         if !self.session_started.load(Ordering::Acquire) {
             // SAFETY: No frame arrived before stop; cancel cleanly instead of
             // finalizing an empty MP4 session.
             unsafe {
                 self.writer.cancelWriting();
+            }
+            if let Some(err_msg) = recorded_stream_err {
+                return Err(PlatformError::Backend(format!(
+                    "MP4 recording stream stopped: {err_msg}"
+                )));
             }
             return if stop_succeeded {
                 Err(PlatformError::Backend(
@@ -700,11 +785,11 @@ impl MacMp4Recording {
         let flush_timeout = if stop_succeeded {
             Duration::from_secs(20)
         } else {
-            Duration::from_secs(2)
+            Duration::from_secs(10)
         };
         if done_rx.recv_timeout(flush_timeout).is_err() {
             return Err(PlatformError::Backend(
-                "MP4 recording timed out while flushing moov atom to disk".to_string(),
+                "MP4 recording timed out while flushing fMP4 trailer to disk".to_string(),
             ));
         }
 
@@ -720,6 +805,14 @@ impl MacMp4Recording {
                 )));
             }
         }
+        tracing::info!(
+            target: "apus::record",
+            written_video_frames = written_video,
+            dropped_video_frames = dropped_video,
+            dropped_audio_samples = dropped_audio,
+            stream_error = recorded_stream_err.as_deref().unwrap_or("none"),
+            "finalized SCStream + AVAssetWriter fMP4 recording"
+        );
         Ok(())
     }
 }

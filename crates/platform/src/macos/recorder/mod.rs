@@ -368,6 +368,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn write_synthetic_mp4(path: &Path, width: u32, height: u32, frames: u32, fps: i32) {
+        write_synthetic_mp4_with_fragment_secs(path, width, height, frames, fps, None);
+    }
+
+    pub(crate) fn write_synthetic_mp4_with_fragment_secs(
+        path: &Path,
+        width: u32,
+        height: u32,
+        frames: u32,
+        fps: i32,
+        fragment_secs: Option<i64>,
+    ) {
         use objc2_av_foundation::{
             AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor,
             AVAssetWriterStatus, AVFileTypeMPEG4, AVVideoCodecKey, AVVideoHeightKey,
@@ -390,6 +401,14 @@ pub(crate) mod tests {
                 AVFileTypeMPEG4.expect("AVFileTypeMPEG4"),
             )
             .expect("AVAssetWriter should initialize");
+            if let Some(secs) = fragment_secs {
+                writer.setMovieFragmentInterval(CMTime {
+                    value: secs,
+                    timescale: 1,
+                    flags: CMTimeFlags::Valid,
+                    epoch: 0,
+                });
+            }
 
             let codec_key = AVVideoCodecKey.expect("AVVideoCodecKey");
             let width_key = AVVideoWidthKey.expect("AVVideoWidthKey");
@@ -581,5 +600,36 @@ pub(crate) mod tests {
             has_different_frame,
             "expected preview stream frames to change visually over time"
         );
+    }
+
+    #[test]
+    fn fragmented_mp4_contains_moof_and_trims_cleanly() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir();
+        let src_mp4 = dir.join(format!("apus-fmp4-src-{pid}.mp4"));
+        let trimmed_mp4 = dir.join(format!("apus-fmp4-trimmed-{pid}.mp4"));
+
+        // 36 frames @ 15fps = 2.4s with 1s movie fragment interval -> >= 2 moof fragments.
+        write_synthetic_mp4_with_fragment_secs(&src_mp4, 320, 180, 36, 15, Some(1));
+
+        let bytes = std::fs::read(&src_mp4).expect("read fragmented mp4");
+        assert!(
+            apus_core::recording::mp4_contains_moof_box(&bytes),
+            "expected fragmented MP4 to contain at least one moof box"
+        );
+
+        trim_recording(
+            &src_mp4,
+            &trimmed_mp4,
+            apus_core::recording::RecordingFormat::Mp4,
+            200,
+            1_800,
+        )
+        .expect("trim_recording should handle fragmented MP4 inputs");
+        let trimmed_meta = std::fs::metadata(&trimmed_mp4).expect("trimmed mp4 metadata");
+        assert!(trimmed_meta.len() > 0, "trimmed mp4 should be non-empty");
+
+        let _ = std::fs::remove_file(&src_mp4);
+        let _ = std::fs::remove_file(&trimmed_mp4);
     }
 }

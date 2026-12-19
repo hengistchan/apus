@@ -85,7 +85,7 @@ pub struct RecordingOptions {
     pub format: RecordingFormat,
     /// Video codec used when `format == RecordingFormat::Mp4`.
     pub codec: VideoCodec,
-    /// Target frame rate (`10`, `15`, `30`, or `60`).
+    /// Target frame rate (`10`, `15`, `30`, `60`, or `120`).
     pub fps: u32,
     /// Audio source selections (ignored automatically when `format == Gif`).
     pub audio: RecordingAudioConfig,
@@ -121,6 +121,36 @@ impl RecordingOptions {
             self.format = format;
             self.fps = format.default_fps();
         }
+    }
+
+    /// Returns the next frame-rate tier for the current format:
+    /// - `MP4`: `30 -> 60 -> 120 -> 30` (supporting Apple Silicon ProMotion displays)
+    /// - `GIF`: `10 -> 15 -> 10`
+    #[must_use]
+    pub const fn next_fps(self) -> u32 {
+        match self.format {
+            RecordingFormat::Mp4 => {
+                if self.fps < 60 {
+                    60
+                } else if self.fps < 120 {
+                    120
+                } else {
+                    30
+                }
+            }
+            RecordingFormat::Gif => {
+                if self.fps >= 15 {
+                    10
+                } else {
+                    15
+                }
+            }
+        }
+    }
+
+    /// Cycles [`Self::fps`] to the next supported tier for [`Self::format`].
+    pub fn cycle_fps(&mut self) {
+        self.fps = self.next_fps();
     }
 
     /// Effective audio configuration taking format capabilities into account
@@ -165,6 +195,60 @@ pub fn format_recording_duration(total_secs: u64) -> String {
 #[must_use]
 pub fn default_recording_filename(format: RecordingFormat, unix_secs: u64) -> String {
     format!("Apus-Recording-{unix_secs}.{}", format.extension())
+}
+
+/// Default movie fragment interval (seconds) for crash-resilient fMP4 recording.
+///
+/// Matches Apple's `AVAssetWriter.movieFragmentInterval` guidance (10s) so
+/// long recordings flush self-contained `moof` + `mdat` fragments periodically
+/// without degrading disk throughput, keeping completed segments playable even
+/// if the process is unexpectedly terminated.
+pub const DEFAULT_MP4_FRAGMENT_INTERVAL_SECS: i64 = 10;
+
+/// Scans top-level ISO BMFF / MP4 boxes in `bytes` and returns `true` when at
+/// least one movie fragment (`moof`) box is present.
+///
+/// Handles standard 32-bit box sizes, 64-bit `largesize` boxes (`size == 1`),
+/// and open-ended to-EOF boxes (`size == 0`) without panicking on truncated
+/// or malformed input.
+#[must_use]
+pub fn mp4_contains_moof_box(bytes: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while let Some(header) = bytes.get(offset..offset.saturating_add(8)) {
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let box_type = &header[4..8];
+        if box_type == b"moof" {
+            return true;
+        }
+        let box_len: usize = match size32 {
+            0 => return false,
+            1 => {
+                let Some(ext) = bytes.get(offset + 8..offset + 16) else {
+                    return false;
+                };
+                let size64 = u64::from_be_bytes([
+                    ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                ]);
+                let Ok(len) = usize::try_from(size64) else {
+                    return false;
+                };
+                if len < 16 {
+                    return false;
+                }
+                len
+            }
+            n if n < 8 => return false,
+            n => n as usize,
+        };
+        let Some(next) = offset.checked_add(box_len) else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    false
 }
 
 /// Default maximum output width (in pixels) for exported animated GIFs.
@@ -510,5 +594,54 @@ mod tests {
         assert_eq!(trim.clamp_ms(500), 1_000);
         assert_eq!(trim.clamp_ms(2_000), 1_200);
         assert_eq!(format_trim_time_ms(65_400), "01:05.4");
+    }
+
+    #[test]
+    fn recording_options_cycle_fps_supports_promotion_120fps() {
+        let mut opts = RecordingOptions::default();
+        assert_eq!(opts.fps, 60);
+        opts.cycle_fps();
+        assert_eq!(opts.fps, 120);
+        opts.cycle_fps();
+        assert_eq!(opts.fps, 30);
+        opts.cycle_fps();
+        assert_eq!(opts.fps, 60);
+
+        opts.set_format(RecordingFormat::Gif);
+        assert_eq!(opts.fps, 15);
+        opts.cycle_fps();
+        assert_eq!(opts.fps, 10);
+        opts.cycle_fps();
+        assert_eq!(opts.fps, 15);
+    }
+
+    #[test]
+    fn mp4_contains_moof_box_handles_standard_largesize_and_malformed() {
+        let mut fmp4 = Vec::new();
+        // ftyp (16 bytes)
+        fmp4.extend_from_slice(&16u32.to_be_bytes());
+        fmp4.extend_from_slice(b"ftyp");
+        fmp4.extend_from_slice(&[0u8; 8]);
+        // moov with 64-bit largesize (24 bytes)
+        fmp4.extend_from_slice(&1u32.to_be_bytes());
+        fmp4.extend_from_slice(b"moov");
+        fmp4.extend_from_slice(&24u64.to_be_bytes());
+        fmp4.extend_from_slice(&[0u8; 8]);
+        assert!(!mp4_contains_moof_box(&fmp4));
+
+        // Append moof (12 bytes)
+        fmp4.extend_from_slice(&12u32.to_be_bytes());
+        fmp4.extend_from_slice(b"moof");
+        fmp4.extend_from_slice(&[0u8; 4]);
+        assert!(mp4_contains_moof_box(&fmp4));
+
+        // Malformed / truncated inputs return false without panicking.
+        assert!(!mp4_contains_moof_box(&[]));
+        assert!(!mp4_contains_moof_box(&[
+            0, 0, 0, 4, b'f', b't', b'y', b'p'
+        ]));
+        assert!(!mp4_contains_moof_box(&[
+            0, 0, 0, 1, b'f', b't', b'y', b'p'
+        ]));
     }
 }
