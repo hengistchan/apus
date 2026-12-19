@@ -217,11 +217,8 @@ pub fn mp4_contains_moof_box(bytes: &[u8]) -> bool {
     while let Some(header) = bytes.get(offset..offset.saturating_add(8)) {
         let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
         let box_type = &header[4..8];
-        if box_type == b"moof" {
-            return true;
-        }
-        let box_len: usize = match size32 {
-            0 => return false,
+        let next = match size32 {
+            0 => bytes.len(),
             1 => {
                 let Some(ext) = bytes.get(offset + 8..offset + 16) else {
                     return false;
@@ -235,16 +232,27 @@ pub fn mp4_contains_moof_box(bytes: &[u8]) -> bool {
                 if len < 16 {
                     return false;
                 }
-                len
+                let Some(end) = offset.checked_add(len) else {
+                    return false;
+                };
+                if end > bytes.len() {
+                    return false;
+                }
+                end
             }
             n if n < 8 => return false,
-            n => n as usize,
+            n => {
+                let Some(end) = offset.checked_add(n as usize) else {
+                    return false;
+                };
+                if end > bytes.len() {
+                    return false;
+                }
+                end
+            }
         };
-        let Some(next) = offset.checked_add(box_len) else {
-            return false;
-        };
-        if next > bytes.len() {
-            return false;
+        if box_type == b"moof" {
+            return true;
         }
         offset = next;
     }
@@ -642,6 +650,18 @@ mod tests {
         ]));
         assert!(!mp4_contains_moof_box(&[
             0, 0, 0, 1, b'f', b't', b'y', b'p'
+        ]));
+        assert!(!mp4_contains_moof_box(&[
+            0, 0, 0, 4, b'm', b'o', b'o', b'f'
+        ]));
+        assert!(!mp4_contains_moof_box(&[
+            0, 0, 0, 1, b'm', b'o', b'o', b'f'
+        ]));
+        assert!(!mp4_contains_moof_box(&[
+            0, 0, 0, 64, b'm', b'o', b'o', b'f'
+        ]));
+        assert!(mp4_contains_moof_box(&[
+            0, 0, 0, 0, b'm', b'o', b'o', b'f', 1, 2
         ]));
     }
 }
