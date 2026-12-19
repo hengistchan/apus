@@ -215,3 +215,23 @@ pub fn composite_blur_mosaic_gpu(
         false
     }
 }
+
+/// Writes a synthetic H.264 `.mp4` fixture for E2E & benchmark tests.
+#[doc(hidden)]
+pub fn write_synthetic_mp4_fixture(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    frames: u32,
+    fps: i32,
+) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::recorder::write_synthetic_mp4_fixture(path, width, height, frames, fps)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, width, height, frames, fps);
+        Err(PlatformError::Unimplemented("synthetic mp4 fixture"))
+    }
+}
