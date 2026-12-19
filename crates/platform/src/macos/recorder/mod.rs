@@ -554,6 +554,9 @@ pub(crate) mod tests {
                     epoch: 0,
                 };
                 assert!(adaptor.appendPixelBuffer_withPresentationTime(&pb, pts));
+                if fragment_secs.is_some() && frame_idx % (fps.max(1) as u32) == 0 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
             }
 
             input.markAsFinished();
@@ -703,22 +706,17 @@ pub(crate) mod tests {
         let src_mp4 = dir.join(format!("apus-fmp4-src-{pid}.mp4"));
         let trimmed_mp4 = dir.join(format!("apus-fmp4-trimmed-{pid}.mp4"));
 
-        // 45 frames @ 15fps = 3.0s with 1s keyframes and 1s movie fragment interval.
-        write_synthetic_video_opts(&src_mp4, 320, 180, 45, 15, Some(1), false, false);
+        // 180 frames @ 15fps = 12.0s with 1s keyframes and 1s movie fragment interval.
+        write_synthetic_video_opts(&src_mp4, 320, 180, 180, 15, Some(1), false, false);
         let bytes = std::fs::read(&src_mp4).expect("read fragmented mp4");
         if !apus_core::recording::mp4_contains_moof_box(&bytes) {
-            let rt_mp4 = dir.join(format!("apus-fmp4-rt-{pid}.mp4"));
             let mov_file = dir.join(format!("apus-fmp4-mov-{pid}.mov"));
-            write_synthetic_video_opts(&rt_mp4, 320, 180, 45, 15, Some(1), false, true);
-            write_synthetic_video_opts(&mov_file, 320, 180, 45, 15, Some(1), true, false);
-            let rt_bytes = std::fs::read(&rt_mp4).expect("read rt mp4");
+            write_synthetic_video_opts(&mov_file, 320, 180, 180, 15, Some(1), true, false);
             let mov_bytes = std::fs::read(&mov_file).expect("read mov");
-            let _ = std::fs::remove_file(&rt_mp4);
             let _ = std::fs::remove_file(&mov_file);
             panic!(
-                "mp4(init+frag)={:?}, mp4(rt)={:?}, mov(init+frag)={:?}",
+                "mp4(12s)={:?}, mov(12s)={:?}",
                 top_level_mp4_boxes(&bytes),
-                top_level_mp4_boxes(&rt_bytes),
                 top_level_mp4_boxes(&mov_bytes),
             );
         }
