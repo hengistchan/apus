@@ -49,6 +49,14 @@ pub enum ScrollAppendOutcome {
     Mismatch,
 }
 
+/// Most recently extended edge of the stitched canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StitchEdge {
+    #[default]
+    Bottom,
+    Top,
+}
+
 /// Incrementally stitches overlapping vertical scroll frames (both downward and
 /// upward) into one tall [`RgbaImageData`].
 ///
@@ -80,6 +88,7 @@ pub struct ScrollStitcher {
     bottom_frame: Vec<u8>,
     frame_count: usize,
     mismatch_count: usize,
+    last_stitch_edge: StitchEdge,
 }
 
 impl ScrollStitcher {
@@ -103,6 +112,7 @@ impl ScrollStitcher {
             bottom_frame: first_frame.rgba.clone(),
             frame_count: 1,
             mismatch_count: 0,
+            last_stitch_edge: StitchEdge::Bottom,
         }
     }
 
@@ -147,11 +157,12 @@ impl ScrollStitcher {
         self.preview_with_filter(max_width, max_height, true)
     }
 
-    /// Generates a fast, `O(1)` live preview of only the bottom `tail_src_height`
-    /// physical rows of the stitched canvas scaled to fit `max_width`.
+    /// Generates a fast, `O(1)` live preview of the most recently extended
+    /// `tail_src_height` physical rows (bottom when scrolling down, top when
+    /// scrolling up) scaled to fit `max_width` with Lanczos-3 resampling.
     ///
-    /// Used during active Scroll Capture so preview updates stay constant-time
-    /// and constant-memory regardless of total stitched height.
+    /// Used during active Scroll Capture so preview updates stay constant-time,
+    /// constant-memory, and Retina-sharp regardless of total stitched height.
     #[must_use]
     pub fn tail_preview_for_viewport(&self, max_width: u32, tail_src_height: u32) -> RgbaImageData {
         let max_width = max_width.max(1);
@@ -165,105 +176,56 @@ impl ScrollStitcher {
             };
         }
 
-        let start_y = total_h.saturating_sub(tail_src_height);
-        let crop_h = total_h - start_y;
+        let crop_h = tail_src_height.min(total_h);
+        let start_y = match self.last_stitch_edge {
+            StitchEdge::Top => 0,
+            StitchEdge::Bottom => total_h - crop_h,
+        };
         let scale = (f64::from(max_width) / f64::from(src_w)).min(1.0);
         let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_width);
         let dst_h = ((f64::from(crop_h) * scale).round() as u32).max(1);
 
         let spans = self.strip_spans();
         let row_bytes = src_w as usize * 4;
-        let mut rgba = vec![0_u8; dst_w as usize * dst_h as usize * 4];
         if spans.is_empty() || row_bytes == 0 {
             return RgbaImageData {
                 size: PhysicalSize::new(dst_w, dst_h),
-                rgba,
+                rgba: vec![0_u8; dst_w as usize * dst_h as usize * 4],
             };
+        }
+
+        let mut crop_rgba = vec![0_u8; row_bytes * crop_h as usize];
+        for dy in 0..crop_h {
+            let src_y = start_y + dy;
+            let Some((span_start, bytes)) = span_at(&spans, src_y) else {
+                continue;
+            };
+            let local = (src_y - span_start) as usize;
+            let rows = bytes.len() / row_bytes;
+            if local >= rows {
+                continue;
+            }
+            let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
+            let dst_off = dy as usize * row_bytes;
+            crop_rgba[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
         }
 
         if dst_w == src_w && dst_h == crop_h {
-            for dy in 0..dst_h {
-                let src_y = start_y + dy;
-                let Some((span_start, bytes)) = span_at(&spans, src_y) else {
-                    continue;
-                };
-                let local = (src_y - span_start) as usize;
-                let rows = bytes.len() / row_bytes;
-                if local >= rows {
-                    continue;
-                }
-                let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
-                let dst_off = dy as usize * row_bytes;
-                rgba[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
-            }
             return RgbaImageData {
                 size: PhysicalSize::new(dst_w, dst_h),
-                rgba,
+                rgba: crop_rgba,
             };
         }
 
-        let taps_x = ((src_w / dst_w).clamp(1, 4)) as usize;
-        let taps_y = ((crop_h / dst_h).clamp(1, 4)) as usize;
-        let x_step = f64::from(src_w) / f64::from(dst_w);
-        let y_step = f64::from(crop_h) / f64::from(dst_h);
-
-        for dy in 0..dst_h {
-            let y0 = f64::from(dy) * y_step;
-            let sy_start = start_y + (y0.floor() as u32).min(crop_h - 1);
-            let sy_end = start_y + ((y0 + y_step).ceil() as u32).clamp(1, crop_h);
-            let sy_count = (sy_end - sy_start).max(1);
-            let sy_stride = (sy_count as usize / taps_y).max(1);
-
-            let dst_row = dy as usize * dst_w as usize * 4;
-            for dx in 0..dst_w {
-                let x0 = f64::from(dx) * x_step;
-                let sx_start = (x0.floor() as u32).min(src_w - 1);
-                let sx_end = ((x0 + x_step).ceil() as u32).clamp(1, src_w);
-                let sx_count = (sx_end - sx_start).max(1);
-                let sx_stride = (sx_count as usize / taps_x).max(1);
-
-                let (mut r_sum, mut g_sum, mut b_sum, mut a_sum, mut n) =
-                    (0_u32, 0_u32, 0_u32, 0_u32, 0_u32);
-                let mut sy = sy_start;
-                while sy < sy_end {
-                    if let Some((span_start, bytes)) = span_at(&spans, sy) {
-                        let local = (sy - span_start) as usize;
-                        let rows = bytes.len() / row_bytes;
-                        if local < rows {
-                            let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
-                            let mut sx = sx_start;
-                            while sx < sx_end {
-                                let off = sx as usize * 4;
-                                r_sum += u32::from(src_row[off]);
-                                g_sum += u32::from(src_row[off + 1]);
-                                b_sum += u32::from(src_row[off + 2]);
-                                a_sum += u32::from(src_row[off + 3]);
-                                n += 1;
-                                sx += sx_stride as u32;
-                            }
-                        }
-                    }
-                    sy += sy_stride as u32;
-                }
-                let dst_off = dst_row + dx as usize * 4;
-                if let (Some(r), Some(g), Some(b), Some(a)) = (
-                    r_sum.checked_div(n),
-                    g_sum.checked_div(n),
-                    b_sum.checked_div(n),
-                    a_sum.checked_div(n),
-                ) {
-                    rgba[dst_off] = r as u8;
-                    rgba[dst_off + 1] = g as u8;
-                    rgba[dst_off + 2] = b as u8;
-                    rgba[dst_off + 3] = a as u8;
-                }
-            }
-        }
-
-        RgbaImageData {
-            size: PhysicalSize::new(dst_w, dst_h),
-            rgba,
-        }
+        crate::image::downsample_rgba_lanczos3(
+            &crop_rgba,
+            PhysicalSize::new(src_w, crop_h),
+            PhysicalSize::new(dst_w, dst_h),
+        )
+        .unwrap_or(RgbaImageData {
+            size: PhysicalSize::new(src_w, crop_h),
+            rgba: crop_rgba,
+        })
     }
 
     fn preview_with_filter(
@@ -320,55 +282,139 @@ impl ScrollStitcher {
                 }
             }
         } else {
-            let taps_x = ((src_w / dst_w).clamp(1, 4)) as usize;
-            let taps_y = ((src_h / dst_h).clamp(1, 4)) as usize;
-            let x_step = f64::from(src_w) / f64::from(dst_w);
-            let y_step = f64::from(src_h) / f64::from(dst_h);
+            // Streaming separable Lanczos-3 directly across `spans` so tall
+            // completed previews stay sharp without cloning the full canvas.
+            let sw = src_w as usize;
+            let sh = src_h as usize;
+            let dw = dst_w as usize;
+            let dh = dst_h as usize;
 
-            for dy in 0..dst_h {
-                let y0 = f64::from(dy) * y_step;
-                let dst_row = dy as usize * dst_w as usize * 4;
-                for dx in 0..dst_w {
-                    let x0 = f64::from(dx) * x_step;
-                    let mut sum_r = 0_u32;
-                    let mut sum_g = 0_u32;
-                    let mut sum_b = 0_u32;
-                    let mut sum_a = 0_u32;
-                    let mut count = 0_u32;
+            let lanczos3 = |x: f64| -> f64 {
+                let ax = x.abs();
+                if ax < 1e-9 {
+                    1.0
+                } else if ax >= 3.0 {
+                    0.0
+                } else {
+                    let pi_x = std::f64::consts::PI * ax;
+                    let pi_x3 = pi_x / 3.0;
+                    (pi_x.sin() / pi_x) * (pi_x3.sin() / pi_x3)
+                }
+            };
 
-                    for sy_i in 0..taps_y {
-                        let frac_y = (sy_i as f64 + 0.5) / taps_y as f64;
-                        let src_y = ((y0 + frac_y * y_step).floor() as u32).min(src_h - 1);
-                        let Some((start, bytes)) = span_at(&spans, src_y) else {
-                            continue;
-                        };
-                        let local = (src_y - start) as usize;
+            let scale_x = sw as f64 / dw as f64;
+            let support_x = 3.0 * scale_x.max(1.0);
+            let mut x_taps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dw);
+            for dx in 0..dw {
+                let center = (dx as f64 + 0.5) * scale_x - 0.5;
+                let left = (center - support_x).floor().max(0.0) as usize;
+                let right = (center + support_x).ceil().min((sw - 1) as f64) as usize;
+                let mut weights = Vec::with_capacity(right - left + 1);
+                let mut sum = 0.0;
+                for sx in left..=right {
+                    let w = lanczos3((sx as f64 - center) / scale_x.max(1.0));
+                    if w.abs() > 1e-6 {
+                        weights.push((sx, w as f32));
+                        sum += w;
+                    }
+                }
+                let inv = if sum.abs() > 1e-9 {
+                    (1.0 / sum) as f32
+                } else {
+                    1.0
+                };
+                for (_, w) in &mut weights {
+                    *w *= inv;
+                }
+                x_taps.push(weights);
+            }
+
+            let scale_y = sh as f64 / dh as f64;
+            let support_y = 3.0 * scale_y.max(1.0);
+            let mut horiz_ring: VecDeque<(usize, Vec<f32>)> = VecDeque::new();
+            let mut spare_rows: Vec<Vec<f32>> = Vec::new();
+            let mut next_sy_to_fill = 0_usize;
+
+            for dy in 0..dh {
+                let center = (dy as f64 + 0.5) * scale_y - 0.5;
+                let top = (center - support_y).floor().max(0.0) as usize;
+                let bottom = (center + support_y).ceil().min((sh - 1) as f64) as usize;
+
+                while let Some(&(front_sy, _)) = horiz_ring.front() {
+                    if front_sy < top {
+                        if let Some((_, buf)) = horiz_ring.pop_front() {
+                            spare_rows.push(buf);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if next_sy_to_fill < top {
+                    next_sy_to_fill = top;
+                }
+                while next_sy_to_fill <= bottom {
+                    let sy = next_sy_to_fill;
+                    next_sy_to_fill += 1;
+                    let mut hrow = spare_rows.pop().unwrap_or_else(|| vec![0.0_f32; dw * 4]);
+                    if let Some((span_start, bytes)) = span_at(&spans, sy as u32) {
+                        let local = (sy as u32 - span_start) as usize;
                         let rows = bytes.len() / row_bytes;
-                        if local >= rows {
-                            continue;
+                        if local < rows {
+                            let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
+                            for (dx, weights) in x_taps.iter().enumerate() {
+                                let mut acc = [0.0_f32; 4];
+                                for &(sx, w) in weights {
+                                    let off = sx * 4;
+                                    acc[0] += f32::from(src_row[off]) * w;
+                                    acc[1] += f32::from(src_row[off + 1]) * w;
+                                    acc[2] += f32::from(src_row[off + 2]) * w;
+                                    acc[3] += f32::from(src_row[off + 3]) * w;
+                                }
+                                let out_off = dx * 4;
+                                hrow[out_off..out_off + 4].copy_from_slice(&acc);
+                            }
+                        } else {
+                            hrow.fill(0.0);
                         }
-                        let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
-                        for sx_i in 0..taps_x {
-                            let frac_x = (sx_i as f64 + 0.5) / taps_x as f64;
-                            let src_x =
-                                ((x0 + frac_x * x_step).floor() as usize).min(src_w as usize - 1);
-                            let off = src_x * 4;
-                            sum_r += u32::from(src_row[off]);
-                            sum_g += u32::from(src_row[off + 1]);
-                            sum_b += u32::from(src_row[off + 2]);
-                            sum_a += u32::from(src_row[off + 3]);
-                            count += 1;
-                        }
+                    } else {
+                        hrow.fill(0.0);
                     }
+                    horiz_ring.push_back((sy, hrow));
+                }
 
-                    if let Some(nz) = std::num::NonZeroU32::new(count) {
-                        let div = nz.get();
-                        let dst_off = dst_row + dx as usize * 4;
-                        rgba[dst_off] = (sum_r / div) as u8;
-                        rgba[dst_off + 1] = (sum_g / div) as u8;
-                        rgba[dst_off + 2] = (sum_b / div) as u8;
-                        rgba[dst_off + 3] = (sum_a / div) as u8;
+                let mut y_weights = Vec::with_capacity(bottom - top + 1);
+                let mut y_sum = 0.0;
+                for sy in top..=bottom {
+                    let w = lanczos3((sy as f64 - center) / scale_y.max(1.0));
+                    if w.abs() > 1e-6 {
+                        y_weights.push((sy - top, w as f32));
+                        y_sum += w;
                     }
+                }
+                let y_inv = if y_sum.abs() > 1e-9 {
+                    (1.0 / y_sum) as f32
+                } else {
+                    1.0
+                };
+
+                let dst_row = dy * dw * 4;
+                for dx in 0..dw {
+                    let mut acc = [0.0_f32; 4];
+                    for &(ring_idx, w) in &y_weights {
+                        if let Some((_, hrow)) = horiz_ring.get(ring_idx) {
+                            let off = dx * 4;
+                            let nw = w * y_inv;
+                            acc[0] += hrow[off] * nw;
+                            acc[1] += hrow[off + 1] * nw;
+                            acc[2] += hrow[off + 2] * nw;
+                            acc[3] += hrow[off + 3] * nw;
+                        }
+                    }
+                    let out_off = dst_row + dx * 4;
+                    rgba[out_off] = acc[0].round().clamp(0.0, 255.0) as u8;
+                    rgba[out_off + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
+                    rgba[out_off + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
+                    rgba[out_off + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -633,6 +679,7 @@ impl ScrollStitcher {
 
         self.total_height += add_rows;
         self.max_y = new_max_y;
+        self.last_stitch_edge = StitchEdge::Bottom;
         copy_slice_into(&mut self.bottom_frame, next_rgba);
         self.frame_count += 1;
 
@@ -663,6 +710,7 @@ impl ScrollStitcher {
         self.strips.push_front(next_rgba[..new_top_bytes].to_vec());
         self.total_height += add_rows;
         self.min_y = new_min_y;
+        self.last_stitch_edge = StitchEdge::Top;
         copy_slice_into(&mut self.top_frame, next_rgba);
         self.frame_count += 1;
 

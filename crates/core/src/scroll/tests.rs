@@ -470,3 +470,46 @@ fn preview_for_viewport_keeps_tall_scroll_aspect_and_width_legible() {
     let capped = stitcher.preview_for_viewport(744, 1060);
     assert_eq!(capped.size, PhysicalSize::new(160, 1060));
 }
+
+#[test]
+fn upward_scroll_updates_tail_preview_with_top_edge() {
+    let width = 320;
+    let frame_h = 160;
+    let doc = synthetic_tall_page(width, 250);
+
+    // Start in the middle of the document (y = 80..240), staying within the
+    // non-repeating mod-251 range of `synthetic_tall_page`.
+    let start_frame = slice_frame(&doc, width, 80, frame_h);
+    let mut stitcher = ScrollStitcher::new(&start_frame);
+    let initial_preview = stitcher.tail_preview_for_viewport(320, frame_h);
+    assert_eq!(initial_preview.rgba, start_frame.rgba);
+
+    // Scroll UP by 60px (now viewing y = 20..180) -> prepends y = 20..80 to top.
+    let up_frame = slice_frame(&doc, width, 20, frame_h);
+    let outcome = stitcher.append_frame(&up_frame);
+    assert_eq!(
+        outcome,
+        ScrollAppendOutcome::Stitched {
+            added_rows: 60,
+            total_height: 220,
+        }
+    );
+
+    // Tail preview (height 160) must now reflect the newly revealed TOP rows (y = 20..180),
+    // NOT stay frozen on the bottom rows (y = 80..240).
+    let up_preview = stitcher.tail_preview_for_viewport(320, frame_h);
+    assert_eq!(up_preview.size, PhysicalSize::new(320, frame_h));
+    assert_eq!(up_preview.rgba, up_frame.rgba);
+    assert_ne!(up_preview.rgba, initial_preview.rgba);
+
+    // Scroll back DOWN past max_y (y = 90..250) -> switches back to bottom edge.
+    let down1 = slice_frame(&doc, width, 60, frame_h);
+    assert_eq!(stitcher.append_frame(&down1), ScrollAppendOutcome::NoScroll);
+    let down2 = slice_frame(&doc, width, 90, frame_h);
+    assert!(matches!(
+        stitcher.append_frame(&down2),
+        ScrollAppendOutcome::Stitched { .. }
+    ));
+    let down_preview = stitcher.tail_preview_for_viewport(320, frame_h);
+    assert_eq!(down_preview.rgba, down2.rgba);
+}

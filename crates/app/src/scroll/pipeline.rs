@@ -22,10 +22,10 @@ const SCROLL_POLL_INTERVAL_MS: u64 = 90;
 /// Minimum interval between downsampled preview rebuilds for the HUD well.
 const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
 /// Maximum preview texture width (physical pixels) for the compact Scroll HUD well.
-const MAX_PREVIEW_EDGE_PX: u32 = 960;
+const MAX_PREVIEW_EDGE_PX: u32 = 1280;
 /// Maximum preview texture height (physical pixels), safely below Metal's
-/// `16384px` 2D limit while preserving crisp legibility in the 424×200pt HUD well.
-const MAX_PREVIEW_TEX_HEIGHT: u32 = 2400;
+/// `16384px` 2D limit while preserving full Retina width for tall captures.
+const MAX_PREVIEW_TEX_HEIGHT: u32 = 4096;
 /// Minimum comfortable preview width (logical points) before switching the
 /// Scroll HUD preview well to vertical scrolling instead of squeezing text
 /// into a narrow vertical sliver.
@@ -401,10 +401,9 @@ fn run_scroll_worker(
 }
 
 fn live_tail_preview(st: &ScrollStitcher, max_preview_w: u32) -> RgbaImageData {
-    let tail_src_h = ((f64::from(st.size().width)
-        * (PREVIEW_WELL_H / (HUD_WIDTH - HUD_CHROME_PAD * 2.0)))
-        .round() as u32)
-        .max(1_200);
+    let well_w = HUD_WIDTH - HUD_CHROME_PAD * 2.0;
+    let tail_src_h =
+        ((f64::from(st.size().width) * (PREVIEW_WELL_H / well_w)).round() as u32).max(1);
     st.tail_preview_for_viewport(max_preview_w, tail_src_h)
 }
 
