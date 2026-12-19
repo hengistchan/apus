@@ -158,6 +158,18 @@ struct SendWriter(Retained<AVAssetWriter>);
 // serializing `cancelWriting` after any in-flight `SCStreamOutput` callback.
 unsafe impl Send for SendWriter {}
 
+impl SendWriter {
+    /// Cancels writing on the owning serial queue without exposing the inner
+    /// `!Send` field to Rust 2021+ disjoint closure capture.
+    unsafe fn cancel(self) {
+        // SAFETY: Caller guarantees execution is serialized on `com.apus.mp4-writer`
+        // after `stopped` is set.
+        unsafe {
+            self.0.cancelWriting();
+        }
+    }
+}
+
 pub(super) struct MacMp4Recording {
     stream: Retained<SCStream>,
     writer: Retained<AVAssetWriter>,
@@ -741,7 +753,7 @@ impl Drop for MacMp4Recording {
                     // SAFETY: Serialized on `com.apus.mp4-writer` after any
                     // in-flight callback, and `stopped` is `true`.
                     unsafe {
-                        writer.0.cancelWriting();
+                        writer.cancel();
                     }
                 });
             } else {
