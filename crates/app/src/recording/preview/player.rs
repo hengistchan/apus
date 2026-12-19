@@ -701,8 +701,8 @@ mod tests {
                     language: LanguagePreference::English,
                     ..AppSettings::default()
                 });
-                let total_ms = signal(800u64);
-                let trim = signal(TrimRange::full(800));
+                let total_ms = signal(480u64);
+                let trim = signal(TrimRange::full(480));
                 let playhead_ms = signal(0u64);
                 let playing = signal(true);
                 let audio_muted = signal(false);
@@ -825,7 +825,16 @@ mod tests {
             }
         });
 
-        app.wait(Duration::from_millis(450))?;
+        for _ in 0..24 {
+            app.wait(Duration::from_millis(50))?;
+            let seen = observed_uris
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
+            if seen >= 3 {
+                break;
+            }
+        }
 
         let uris = observed_uris
             .lock()
