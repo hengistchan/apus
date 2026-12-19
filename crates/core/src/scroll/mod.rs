@@ -470,6 +470,12 @@ impl ScrollStitcher {
     #[must_use]
     pub fn into_image(mut self) -> RgbaImageData {
         let size = self.size();
+        // Release the 3 full-viewport history frames before allocating the
+        // contiguous stitched buffer.
+        drop(std::mem::take(&mut self.last_frame));
+        drop(std::mem::take(&mut self.top_frame));
+        drop(std::mem::take(&mut self.bottom_frame));
+
         if self.strips.len() == 1
             && self.trailing_footer.is_empty()
             && let Some(only) = self.strips.pop_front()
@@ -477,12 +483,16 @@ impl ScrollStitcher {
             return RgbaImageData { size, rgba: only };
         }
         let total_bytes = (self.width as usize) * (self.total_height as usize) * 4;
-        let mut rgba = Vec::with_capacity(total_bytes);
+        let mut rgba = self.strips.pop_front().unwrap_or_default();
+        if let Some(extra) = total_bytes.checked_sub(rgba.len()) {
+            rgba.reserve_exact(extra);
+        }
         while let Some(strip) = self.strips.pop_front() {
             rgba.extend_from_slice(&strip);
         }
         if !self.trailing_footer.is_empty() {
             rgba.extend_from_slice(&self.trailing_footer);
+            drop(std::mem::take(&mut self.trailing_footer));
         }
         RgbaImageData { size, rgba }
     }

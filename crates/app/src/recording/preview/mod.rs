@@ -47,7 +47,6 @@ const PREVIEW_MIN_W: f32 = 580.0;
 const PREVIEW_MIN_H: f32 = 440.0;
 pub(super) const PREBAKE_INITIAL_DELAY: Duration = Duration::from_millis(1_500);
 pub(super) const PREBAKE_DEBOUNCE: Duration = Duration::from_millis(300);
-pub(super) const PREBAKE_MAX_DURATION_MS: u64 = 10_000;
 
 /// Supported GIF export frame rates.
 const GIF_FPS_OPTIONS: [u32; 3] = [10, 15, 24];

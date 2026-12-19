@@ -45,12 +45,18 @@ use crate::bridge::AppBridge;
 /// preferences) in a single shared reactive graph.
 pub struct ApusApp;
 
+/// Hard cap (64 MiB instead of NSH's default 256 MiB) for NSH's process-wide
+/// decoded image `MemoryCache` so closed overlays, pins, and previews cannot
+/// leave hundreds of megabytes of `CGImage`/CA backing stores resident.
+const APUS_IMAGE_CACHE_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 impl Component for ApusApp {
     type Props = ();
     type Event = NoEvent;
 
     fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
         set_quit_mode(QuitMode::Explicit);
+        nsh_core::image::budget().set_limit(APUS_IMAGE_CACHE_LIMIT_BYTES);
 
         let bridge = AppBridge::new();
         bridge.bootstrap_shell();

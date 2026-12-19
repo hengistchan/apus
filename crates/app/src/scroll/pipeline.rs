@@ -185,6 +185,18 @@ impl ScrollPipeline {
         self.active.store(false, Ordering::SeqCst);
     }
 
+    /// Stops the capture stream and immediately drops the internal stitcher
+    /// and any buffered progress preview frames.
+    pub fn clear(&self) {
+        self.active.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.stitcher.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.latest_progress.lock() {
+            *g = None;
+        }
+    }
+
     /// Drains the most recent progress update pushed by the worker thread.
     #[must_use]
     pub fn take_latest_progress(&self) -> Option<ScrollProgress> {

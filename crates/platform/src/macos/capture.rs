@@ -285,41 +285,22 @@ impl MacScreenCapturer {
             };
         let sc_capture_ms = sc_started.elapsed().as_millis();
 
-        // Extract lossless RGBA8 pixel buffers in parallel across cores.
+        // Extract lossless RGBA8 pixel buffers per display so each display's
+        // `CGImage` and `CFData` are dropped before the next display allocates,
+        // avoiding multi-monitor peak stacking while still parallelizing row
+        // swizzling across cores inside `cg_image_to_opaque_rgba`.
         let extract_started = Instant::now();
-        let (frames, all_fast_path): (Vec<CapturedFrame>, bool) = std::thread::scope(|scope| {
-            let handles: Vec<_> = captured_images
-                .into_iter()
-                .map(|(info, physical, cg_image)| {
-                    scope.spawn(move || {
-                        let (rgba, fast_path) = cg_image_to_opaque_rgba(&cg_image, physical)?;
-                        Ok::<(CapturedFrame, bool), PlatformError>((
-                            CapturedFrame::from_rgba(info, physical, rgba)
-                                .with_color_profile(profile),
-                            fast_path,
-                        ))
-                    })
-                })
-                .collect();
-
-            let mut out = Vec::with_capacity(handles.len());
-            let mut fast = true;
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok((frame, used_fast))) => {
-                        fast &= used_fast;
-                        out.push(frame);
-                    }
-                    Ok(Err(err)) => return Err(err),
-                    Err(_) => {
-                        return Err(PlatformError::Backend(
-                            "display RGBA extraction thread panicked".to_string(),
-                        ));
-                    }
-                }
-            }
-            Ok((out, fast))
-        })?;
+        let mut frames = Vec::with_capacity(captured_images.len());
+        let mut all_fast_path = true;
+        for (info, physical, cg_image) in captured_images {
+            let (rgba, fast_path) = objc2::rc::autoreleasepool(|_| {
+                let res = cg_image_to_opaque_rgba(&cg_image, physical);
+                drop(cg_image);
+                res
+            })?;
+            all_fast_path &= fast_path;
+            frames.push(CapturedFrame::from_rgba(info, physical, rgba).with_color_profile(profile));
+        }
         let extract_ms = extract_started.elapsed().as_millis();
 
         if frames.is_empty() {

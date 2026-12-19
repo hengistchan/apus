@@ -616,6 +616,7 @@ impl AppBridge {
     pub fn close_overlay(&self) {
         self.locked_display.set(None);
         self.overlay_session.set(None);
+        nsh_core::image::budget().clear();
         let mem = apus_platform::process_memory_snapshot();
         tracing::info!(
             target: "apus::mem",
@@ -895,6 +896,7 @@ impl AppBridge {
             if now_empty && try_os().is_some() {
                 self.sync_tray();
             }
+            nsh_core::image::budget().clear();
             apus_platform::schedule_memory_relief();
         }
     }
@@ -935,6 +937,7 @@ impl AppBridge {
     /// Dismisses the active Scroll Capture session.
     pub fn close_scroll(&self) {
         self.scroll_session.set(None);
+        nsh_core::image::budget().clear();
         let mem = apus_platform::process_memory_snapshot();
         tracing::info!(
             target: "apus::mem",
@@ -1010,6 +1013,7 @@ impl AppBridge {
     /// Closes the active recording HUD or preview window.
     pub fn close_recording(&self) {
         self.recording_session.set(None);
+        nsh_core::image::budget().clear();
         let mem = apus_platform::process_memory_snapshot();
         tracing::info!(
             target: "apus::mem",

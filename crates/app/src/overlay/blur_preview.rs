@@ -20,10 +20,13 @@ use super::state::OverlayController;
 /// to avoid NSH/CoreImage texture churn; mouse-up `force` renders full-res at once).
 const BLUR_PREVIEW_THROTTLE: Duration = Duration::from_millis(33);
 
-/// Dirty-rect edge threshold (physical pixels) above which interactive
-/// drag-time blur/mosaic previews downsample 2x to cut memory bandwidth and
-/// filter work by 75% (mouse-up `force` and export always render full-res).
+/// Dirty-rect edge threshold (physical pixels) above which live blur/mosaic
+/// previews downsample 2x (75% memory reduction; export still renders full-res).
 const BLUR_PREVIEW_HALF_RES_THRESHOLD: u32 = 640;
+
+/// Dirty-rect edge threshold (physical pixels) above which live blur/mosaic
+/// previews downsample 4x (93.75% memory reduction; export still renders full-res).
+const BLUR_PREVIEW_QUARTER_RES_THRESHOLD: u32 = 1_280;
 
 /// Live GPU/CPU-composited Mosaic & Gaussian Blur preview texture.
 #[derive(Clone, PartialEq)]
@@ -100,13 +103,15 @@ pub fn composite_annotations_hybrid(
     }
 }
 
-/// Crops `rect` from a tightly packed RGBA8 frame directly into a 2x
-/// box-averaged half-resolution RGBA8 buffer (zero full-res intermediate copy).
-fn crop_to_rgba_half_res(
+/// Crops `rect` from a tightly packed RGBA8 frame directly into a `divisor`x
+/// box-averaged downsampled RGBA8 buffer (zero full-res intermediate copy).
+fn crop_to_rgba_downsampled(
     src_rgba: &[u8],
     frame_size: PhysicalSize,
     rect: PhysicalRect,
+    divisor: usize,
 ) -> Option<RgbaImageData> {
+    let div = divisor.max(1);
     let fw = frame_size.width as usize;
     let fh = frame_size.height as usize;
     if fw == 0 || fh == 0 || src_rgba.len() < fw.saturating_mul(fh).saturating_mul(4) {
@@ -116,29 +121,32 @@ fn crop_to_rgba_half_res(
     let ry = (rect.y as usize).min(fh);
     let rw = (rect.width as usize).min(fw.saturating_sub(rx));
     let rh = (rect.height as usize).min(fh.saturating_sub(ry));
-    let dst_w = (rw / 2).max(1);
-    let dst_h = (rh / 2).max(1);
+    let dst_w = (rw / div).max(1);
+    let dst_h = (rh / div).max(1);
     let src_row_bytes = fw * 4;
     let mut out = vec![0_u8; dst_w * dst_h * 4];
+    let samples = (div * div) as u32;
+    let half_samples = samples / 2;
 
     for dy in 0..dst_h {
-        let sy0 = (ry + dy * 2).min(fh - 1);
-        let sy1 = (sy0 + 1).min(fh - 1);
-        let row0 = &src_rgba[sy0 * src_row_bytes..(sy0 + 1) * src_row_bytes];
-        let row1 = &src_rgba[sy1 * src_row_bytes..(sy1 + 1) * src_row_bytes];
+        let sy_base = ry + dy * div;
         let dst_row = &mut out[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-
         for dx in 0..dst_w {
-            let sx0 = (rx + dx * 2).min(fw - 1) * 4;
-            let sx1 = (rx + dx * 2 + 1).min(fw - 1) * 4;
+            let sx_base = rx + dx * div;
+            let mut sums = [half_samples; 4];
+            for ky in 0..div {
+                let sy = (sy_base + ky).min(fh - 1);
+                let row = &src_rgba[sy * src_row_bytes..(sy + 1) * src_row_bytes];
+                for kx in 0..div {
+                    let sx = (sx_base + kx).min(fw - 1) * 4;
+                    for c in 0..4 {
+                        sums[c] += u32::from(row[sx + c]);
+                    }
+                }
+            }
             let o = dx * 4;
             for c in 0..4 {
-                let sum = u32::from(row0[sx0 + c])
-                    + u32::from(row0[sx1 + c])
-                    + u32::from(row1[sx0 + c])
-                    + u32::from(row1[sx1 + c])
-                    + 2;
-                dst_row[o + c] = (sum >> 2) as u8;
+                dst_row[o + c] = (sums[c] / samples) as u8;
             }
         }
     }
@@ -409,9 +417,14 @@ impl OverlayController {
 
         let backdrop = Arc::clone(&self.rgba_backdrop);
         let frame_size = self.pixel_size;
-        let use_half_res = !force
-            && (dirty_phys.width > BLUR_PREVIEW_HALF_RES_THRESHOLD
-                || dirty_phys.height > BLUR_PREVIEW_HALF_RES_THRESHOLD);
+        let max_edge = dirty_phys.width.max(dirty_phys.height);
+        let preview_divisor = if max_edge > BLUR_PREVIEW_QUARTER_RES_THRESHOLD {
+            4
+        } else if max_edge > BLUR_PREVIEW_HALF_RES_THRESHOLD {
+            2
+        } else {
+            1
+        };
         let blur_state = Arc::clone(&self.blur_state);
         let preview_sig: Signal<Option<BlurPreviewTexture>> = self.blur_preview;
         let ctrl = self.clone();
@@ -419,8 +432,8 @@ impl OverlayController {
         self.spawn_in_window(async move {
             let started = Instant::now();
             let result = blocking(move || {
-                let mut cropped = if use_half_res {
-                    crop_to_rgba_half_res(&backdrop, frame_size, dirty_phys)?
+                let mut cropped = if preview_divisor > 1 {
+                    crop_to_rgba_downsampled(&backdrop, frame_size, dirty_phys, preview_divisor)?
                 } else {
                     crop_to_rgba(&backdrop, frame_size, PixelFormat::Rgba8, dirty_phys)?
                 };

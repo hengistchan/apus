@@ -246,6 +246,11 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
     let well_w = HUD_WIDTH - HUD_CHROME_PAD * 2.0;
     let preview_scroll_ref = element_ref();
     let settled_preview_src: Signal<Option<ImageSrc>> = signal(None);
+
+    let state_cleanup = state.clone();
+    cleanup(move || {
+        state_cleanup.pipeline.clear();
+    });
     let has_preview_sig = computed(move || preview_src_sig.with(Option::is_some));
     let is_scrollable_sig = computed(move || {
         compute_preview_presentation(preview_size_sig.get(), well_w, PREVIEW_WELL_H)

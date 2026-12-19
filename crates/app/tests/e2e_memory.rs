@@ -150,8 +150,7 @@ impl PeakSampler {
 // ---------------------------------------------------------------------------
 
 struct MockStream {
-    frames: Vec<RgbaImageData>,
-    idx: AtomicUsize,
+    frames: Mutex<std::collections::VecDeque<RgbaImageData>>,
     stopped: AtomicBool,
 }
 
@@ -160,10 +159,14 @@ impl RegionFrameStream for MockStream {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        let i = self.idx.fetch_add(1, Ordering::Relaxed);
-        if let Some(frame) = self.frames.get(i) {
+        let next = self
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
+        if let Some(frame) = next {
             std::thread::sleep(Duration::from_millis(8));
-            Some(frame.clone())
+            Some(frame)
         } else {
             std::thread::sleep(timeout.min(Duration::from_millis(20)));
             None
@@ -172,12 +175,16 @@ impl RegionFrameStream for MockStream {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.frames.lock() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
     }
 }
 
 struct MockCapturer {
     display: DisplayInfo,
-    scroll_frames: Arc<Mutex<Vec<RgbaImageData>>>,
+    scroll_frames: Arc<Mutex<std::collections::VecDeque<RgbaImageData>>>,
 }
 
 impl ScreenCapturer for MockCapturer {
@@ -195,14 +202,14 @@ impl ScreenCapturer for MockCapturer {
         _phys_rect: PhysicalRect,
         _exclude_pid: Option<i32>,
     ) -> Result<Box<dyn RegionFrameStream>, PlatformError> {
-        let frames = self
-            .scroll_frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let frames = std::mem::take(
+            &mut *self
+                .scroll_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         Ok(Box::new(MockStream {
-            frames,
-            idx: AtomicUsize::new(0),
+            frames: Mutex::new(frames),
             stopped: AtomicBool::new(false),
         }))
     }
@@ -359,7 +366,7 @@ fn mock_services(
     let services = Arc::new(PlatformServices {
         capturer: Arc::new(MockCapturer {
             display,
-            scroll_frames: Arc::new(Mutex::new(scroll_frames)),
+            scroll_frames: Arc::new(Mutex::new(scroll_frames.into())),
         }),
         recorder: Arc::new(MockRecorder),
         windows: Arc::new(MockWindows),

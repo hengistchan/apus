@@ -200,6 +200,8 @@ fn try_extract_native_rgba_direct(
         copy_bgra_chunk_to_rgba(src, src_stride, 0, row_bytes, alpha_mode, &mut rgba);
     }
 
+    drop(cf_data);
+    drop(provider);
     Some(rgba)
 }
 

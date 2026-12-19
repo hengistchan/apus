@@ -19,12 +19,12 @@ use super::timeline::TrimDragTarget;
 use crate::i18n::{resolve_language, strings};
 use crate::theme::SurfaceTheme;
 
-pub(super) const PREVIEW_DECODE_MAX_WIDTH: u32 = 1_280;
+pub(super) const PREVIEW_DECODE_MAX_WIDTH: u32 = 960;
 pub(super) const PREVIEW_DECODE_MAX_FRAMES: usize = 180;
-/// Hard heap budget (192 MiB) for decoded RGBA8 preview frames so crisp 2×
-/// Retina preview frames (~1280px wide) stay smooth across typical clips while
-/// keeping memory tightly bounded and released on modal close.
-const PREVIEW_MAX_MEMORY_BYTES: usize = 192 * 1024 * 1024;
+/// Hard heap budget (40 MiB) for decoded RGBA8 preview frames so the compact
+/// preview stage stays smooth while keeping memory tightly bounded (export
+/// always reads the original full-res MP4 file directly).
+const PREVIEW_MAX_MEMORY_BYTES: usize = 40 * 1024 * 1024;
 const SEEK_SYNC_COOLDOWN: Duration = Duration::from_millis(180);
 const AUDIO_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -438,14 +438,19 @@ pub(super) fn start_preview_playback(
         }
     });
 
-    // Cleanup timers, audio player, in-flight transcodes, and temp files on unmount.
+    // Cleanup timers, audio player, queued decode buffers, in-flight transcodes, and temp files on unmount.
     let ctrl_cleanup = ctrl.clone();
     let alive_cleanup = Arc::clone(&ctrl.alive);
+    let queue_cleanup = Arc::clone(&incoming_frames);
     cleanup(move || {
         alive_cleanup.store(false, Ordering::SeqCst);
         tick_task.cancel();
         ctrl_cleanup.audio.close();
         ctrl_cleanup.cancel_prebake_background_only();
+        if let Ok(mut buf) = queue_cleanup.lock() {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
         ctrl_cleanup.temp_files.cleanup_all();
     });
 }

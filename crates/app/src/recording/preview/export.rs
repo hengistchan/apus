@@ -13,7 +13,7 @@ use apus_platform::{
 };
 use nsh_core::prelude::{blocking, open_path, reveal_path, timer};
 
-use super::{GifQualityPreset, PREBAKE_DEBOUNCE, PREBAKE_MAX_DURATION_MS, PreviewController};
+use super::{GifQualityPreset, PREBAKE_DEBOUNCE, PreviewController};
 use crate::i18n::strings;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,31 +168,12 @@ impl PreviewController {
         }
     }
 
-    pub(super) fn is_eligible_for_speculative_prebake(&self) -> bool {
-        self.format.get_untracked() == RecordingFormat::Gif
-            && self.trim.get_untracked().duration_ms() <= PREBAKE_MAX_DURATION_MS
-    }
-
-    pub(super) fn schedule_speculative_prebake(&self, delay: Duration) {
-        if self.exporting.get_untracked() {
-            return;
-        }
+    pub(super) fn schedule_speculative_prebake(&self, _delay: Duration) {
+        // Defer GIF encoding until the user explicitly clicks Save or Copy so
+        // previewing a recording does not allocate the 24+ MiB Pass-1 palette
+        // cache speculatively. Still invalidate any stale prebaked GIF on
+        // trim/FPS/quality changes.
         self.cancel_and_cleanup_prebaked_gif();
-        if !self.is_eligible_for_speculative_prebake() {
-            return;
-        }
-        let my_seq = self.prebake_seq.load(Ordering::SeqCst);
-        let ctrl = self.clone();
-        self.spawn_in_window(async move {
-            timer(delay).await;
-            if ctrl.alive.load(Ordering::Acquire)
-                && ctrl.prebake_seq.load(Ordering::SeqCst) == my_seq
-                && ctrl.is_eligible_for_speculative_prebake()
-                && !ctrl.exporting.get_untracked()
-            {
-                ctrl.start_prebake_gif();
-            }
-        });
     }
 
     pub(super) fn start_prebake_gif(&self) {
