@@ -118,23 +118,19 @@ define_class!(
                         SCStreamOutputType::Audio => {
                             if ivars.session_started.load(Ordering::Acquire)
                                 && let Some(ref input) = ivars.sys_audio_input
+                                && (!input.isReadyForMoreMediaData()
+                                    || !input.appendSampleBuffer(sample_buffer))
                             {
-                                if !input.isReadyForMoreMediaData()
-                                    || !input.appendSampleBuffer(sample_buffer)
-                                {
-                                    ivars.dropped_audio_samples.fetch_add(1, Ordering::Relaxed);
-                                }
+                                ivars.dropped_audio_samples.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         SCStreamOutputType::Microphone => {
                             if ivars.session_started.load(Ordering::Acquire)
                                 && let Some(ref input) = ivars.mic_input
+                                && (!input.isReadyForMoreMediaData()
+                                    || !input.appendSampleBuffer(sample_buffer))
                             {
-                                if !input.isReadyForMoreMediaData()
-                                    || !input.appendSampleBuffer(sample_buffer)
-                                {
-                                    ivars.dropped_audio_samples.fetch_add(1, Ordering::Relaxed);
-                                }
+                                ivars.dropped_audio_samples.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         _ => {}
