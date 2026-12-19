@@ -379,11 +379,35 @@ pub(crate) mod tests {
         fps: i32,
         fragment_secs: Option<i64>,
     ) {
+        write_synthetic_video_opts(
+            path,
+            width,
+            height,
+            frames,
+            fps,
+            fragment_secs,
+            false,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_synthetic_video_opts(
+        path: &Path,
+        width: u32,
+        height: u32,
+        frames: u32,
+        fps: i32,
+        fragment_secs: Option<i64>,
+        use_mov: bool,
+        realtime: bool,
+    ) {
         use objc2_av_foundation::{
             AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor,
-            AVAssetWriterStatus, AVFileTypeMPEG4, AVVideoAllowFrameReorderingKey, AVVideoCodecKey,
-            AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey,
-            AVVideoMaxKeyFrameIntervalKey, AVVideoWidthKey,
+            AVAssetWriterStatus, AVFileTypeMPEG4, AVFileTypeQuickTimeMovie,
+            AVVideoAllowFrameReorderingKey, AVVideoCodecKey, AVVideoCompressionPropertiesKey,
+            AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey, AVVideoMaxKeyFrameIntervalKey,
+            AVVideoWidthKey,
         };
         use objc2_core_foundation::CFRetained;
         use objc2_core_video::CVPixelBufferPool;
@@ -397,18 +421,22 @@ pub(crate) mod tests {
         // SAFETY: Standard `AVAssetWriter` setup on a test worker thread with
         // valid output settings and `CVPixelBufferPool` buffers.
         unsafe {
-            let writer = AVAssetWriter::assetWriterWithURL_fileType_error(
-                &url,
-                AVFileTypeMPEG4.expect("AVFileTypeMPEG4"),
-            )
-            .expect("AVAssetWriter should initialize");
+            let file_type = if use_mov {
+                AVFileTypeQuickTimeMovie.expect("AVFileTypeQuickTimeMovie")
+            } else {
+                AVFileTypeMPEG4.expect("AVFileTypeMPEG4")
+            };
+            let writer = AVAssetWriter::assetWriterWithURL_fileType_error(&url, file_type)
+                .expect("AVAssetWriter should initialize");
             if let Some(secs) = fragment_secs {
-                writer.setMovieFragmentInterval(CMTime {
+                let frag = CMTime {
                     value: secs,
                     timescale: 1,
                     flags: CMTimeFlags::Valid,
                     epoch: 0,
-                });
+                };
+                writer.setMovieFragmentInterval(frag);
+                writer.setInitialMovieFragmentInterval(frag);
             }
 
             let codec_key = AVVideoCodecKey.expect("AVVideoCodecKey");
@@ -448,7 +476,7 @@ pub(crate) mod tests {
                 AVMediaTypeVideo.expect("AVMediaTypeVideo"),
                 Some(&output_settings),
             );
-            input.setExpectsMediaDataInRealTime(false);
+            input.setExpectsMediaDataInRealTime(realtime);
 
             let px_key: &NSString =
                 &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
@@ -675,16 +703,25 @@ pub(crate) mod tests {
         let src_mp4 = dir.join(format!("apus-fmp4-src-{pid}.mp4"));
         let trimmed_mp4 = dir.join(format!("apus-fmp4-trimmed-{pid}.mp4"));
 
-        // 45 frames @ 15fps = 3.0s with 1s keyframes and 1s movie fragment interval -> >= 2 moof fragments.
-        write_synthetic_mp4_with_fragment_secs(&src_mp4, 320, 180, 45, 15, Some(1));
-
+        // 45 frames @ 15fps = 3.0s with 1s keyframes and 1s movie fragment interval.
+        write_synthetic_video_opts(&src_mp4, 320, 180, 45, 15, Some(1), false, false);
         let bytes = std::fs::read(&src_mp4).expect("read fragmented mp4");
-        assert!(
-            apus_core::recording::mp4_contains_moof_box(&bytes),
-            "expected fragmented MP4 to contain at least one moof box (len={}, boxes={:?})",
-            bytes.len(),
-            top_level_mp4_boxes(&bytes)
-        );
+        if !apus_core::recording::mp4_contains_moof_box(&bytes) {
+            let rt_mp4 = dir.join(format!("apus-fmp4-rt-{pid}.mp4"));
+            let mov_file = dir.join(format!("apus-fmp4-mov-{pid}.mov"));
+            write_synthetic_video_opts(&rt_mp4, 320, 180, 45, 15, Some(1), false, true);
+            write_synthetic_video_opts(&mov_file, 320, 180, 45, 15, Some(1), true, false);
+            let rt_bytes = std::fs::read(&rt_mp4).expect("read rt mp4");
+            let mov_bytes = std::fs::read(&mov_file).expect("read mov");
+            let _ = std::fs::remove_file(&rt_mp4);
+            let _ = std::fs::remove_file(&mov_file);
+            panic!(
+                "mp4(init+frag)={:?}, mp4(rt)={:?}, mov(init+frag)={:?}",
+                top_level_mp4_boxes(&bytes),
+                top_level_mp4_boxes(&rt_bytes),
+                top_level_mp4_boxes(&mov_bytes),
+            );
+        }
 
         trim_recording(
             &src_mp4,
