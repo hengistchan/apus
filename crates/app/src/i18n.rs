@@ -4,7 +4,8 @@
 use std::sync::OnceLock;
 
 use apus_core::settings::{
-    LanguagePreference, ResolvedLanguage, SaveLocation, ThemePreference, ToolbarToolId,
+    CaptureColorProfile, LanguagePreference, ResolvedLanguage, SaveLocation, ThemePreference,
+    ToolbarToolId,
 };
 
 static SYSTEM_LOCALE: OnceLock<Option<String>> = OnceLock::new();
@@ -199,6 +200,10 @@ pub struct Strings {
     pub preview_quality_orig: &'static str,
     pub preview_save_as: &'static str,
     pub prefs_copied_dir: &'static str,
+    pub color_profile_label: &'static str,
+    pub color_profile_desc: &'static str,
+    pub color_profile_srgb: &'static str,
+    pub color_profile_p3: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -376,6 +381,10 @@ const EN: Strings = Strings {
     preview_quality_orig: "Orig",
     preview_save_as: "Save As… (⇧⌘S)",
     prefs_copied_dir: "Copied",
+    color_profile_label: "Color profile",
+    color_profile_desc: "Display P3 preserves wide-gamut colors with an embedded ICC profile",
+    color_profile_srgb: "sRGB",
+    color_profile_p3: "Display P3",
 };
 
 const ZH_CN: Strings = Strings {
@@ -553,6 +562,10 @@ const ZH_CN: Strings = Strings {
     preview_quality_orig: "原画",
     preview_save_as: "另存为… (⇧⌘S)",
     prefs_copied_dir: "已复制",
+    color_profile_label: "色彩配置",
+    color_profile_desc: "Display P3 会嵌入广色域 ICC 配置文件（sRGB 跨设备兼容性最好）",
+    color_profile_srgb: "sRGB",
+    color_profile_p3: "Display P3",
 };
 
 /// Returns the static localized [`Strings`] table for `lang`.
@@ -592,6 +605,15 @@ impl Strings {
             SaveLocation::Desktop => self.save_desktop,
             SaveLocation::Pictures => self.save_pictures,
             SaveLocation::Downloads => self.save_downloads,
+        }
+    }
+
+    /// Localized label for a [`CaptureColorProfile`] option.
+    #[must_use]
+    pub const fn color_profile_label(&self, profile: CaptureColorProfile) -> &'static str {
+        match profile {
+            CaptureColorProfile::Srgb => self.color_profile_srgb,
+            CaptureColorProfile::DisplayP3 => self.color_profile_p3,
         }
     }
 }

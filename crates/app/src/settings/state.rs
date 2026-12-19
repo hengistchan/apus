@@ -410,6 +410,11 @@ impl PrefsState {
         self.status_note.set(None);
     }
 
+    /// Updates the screenshot color profile (`sRGB` vs `Display P3`).
+    pub(crate) fn select_color_profile(&self, profile: apus_core::settings::CaptureColorProfile) {
+        self.bridge.update_settings(|s| s.color_profile = profile);
+    }
+
     /// Toggles Launch at Login using NSH's `set_launch_at_login` API (falling back
     /// to `apus_platform`'s provider when running outside a packaged NSH bundle).
     pub(crate) fn toggle_launch_at_login(&self, checked: bool) {

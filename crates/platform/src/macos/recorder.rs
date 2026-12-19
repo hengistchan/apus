@@ -14,18 +14,28 @@ use apus_core::gif_quant::{
     GIF_PALETTE_DRIFT_OKLAB_THRESHOLD, GIF_TRANSPARENT_INDEX, GifHistogramAccumulator,
     GifPaletteQuantizer,
 };
-use apus_core::image::resize_bgra_strided_to_rgba;
+use apus_core::image::{
+    RgbaImageData, downsample_bgra_2x_box_strided, downsample_rgba_lanczos3,
+    resize_bgra_strided_to_rgba, swap_red_blue_in_place,
+};
 use apus_core::recording::{
     DEFAULT_GIF_MAX_WIDTH, RecordingFormat, VideoCodec, compute_gif_delta_patch,
     compute_gif_output_size, even_physical_dimensions,
 };
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchQueueAttr};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{
-    AVAsset, AVAssetImageGenerator, AVAssetReader, AVAssetReaderTrackOutput, AVMediaTypeVideo,
-    AVURLAsset, AVVideoCodecTypeH264, AVVideoCodecTypeHEVC,
+    AVAsset, AVAssetImageGenerator, AVAssetReader, AVAssetReaderTrackOutput, AVAssetWriter,
+    AVAssetWriterInput, AVAssetWriterStatus, AVFileTypeMPEG4, AVMediaTypeAudio, AVMediaTypeVideo,
+    AVURLAsset, AVVideoAverageBitRateKey, AVVideoCodecKey, AVVideoCodecTypeH264,
+    AVVideoCodecTypeHEVC, AVVideoColorPrimaries_ITU_R_709_2, AVVideoColorPrimariesKey,
+    AVVideoColorPropertiesKey, AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey,
+    AVVideoHeightKey, AVVideoMaxKeyFrameIntervalKey, AVVideoProfileLevelH264HighAutoLevel,
+    AVVideoProfileLevelKey, AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey,
+    AVVideoWidthKey, AVVideoYCbCrMatrix_ITU_R_709_2, AVVideoYCbCrMatrixKey,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGImage, kCGColorSpaceSRGB};
@@ -40,8 +50,8 @@ use objc2_foundation::{
     NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL,
 };
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCRecordingOutput, SCRecordingOutputConfiguration,
-    SCRecordingOutputDelegate, SCStream, SCStreamConfiguration,
+    SCCaptureResolutionType, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutput,
+    SCStreamOutputType,
 };
 
 use crate::GifExportOptions;
@@ -98,56 +108,113 @@ fn build_quantized_gif_frame(
     frame
 }
 
-struct RecordingDelegateIvars {
-    finished_tx: Mutex<Option<mpsc::Sender<Result<(), String>>>>,
+/// MPEG-4 AAC audio format FourCC (`'aac '`).
+const K_AUDIO_FORMAT_MPEG4_AAC: u32 = u32::from_be_bytes(*b"aac ");
+
+/// Computes a crisp high-bitrate target (bps) scaled by pixel rate and codec.
+fn compute_mp4_target_bitrate(width: u32, height: u32, fps: u32, codec: VideoCodec) -> u64 {
+    let pixels_per_sec = f64::from(width) * f64::from(height) * f64::from(fps.max(1));
+    let (bpp, min_bps, max_bps) = match codec {
+        VideoCodec::H264 => (0.28, 8_000_000.0, 80_000_000.0),
+        VideoCodec::Hevc => (0.20, 6_000_000.0, 60_000_000.0),
+    };
+    (pixels_per_sec * bpp).clamp(min_bps, max_bps).round() as u64
+}
+
+struct WriterDelegateIvars {
+    writer: Retained<AVAssetWriter>,
+    video_input: Retained<AVAssetWriterInput>,
+    sys_audio_input: Option<Retained<AVAssetWriterInput>>,
+    mic_input: Option<Retained<AVAssetWriterInput>>,
+    session_started: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 
 define_class!(
-    // SAFETY: `RecordingOutputDelegate` subclasses `NSObject` cleanly and only
-    // accesses a `Mutex`-protected Rust channel from ScreenCaptureKit's delegate
-    // callbacks.
+    // SAFETY: `WriterStreamDelegate` subclasses `NSObject` cleanly; all
+    // `SCStreamOutput` callbacks are serialized on `com.apus.mp4-writer` and
+    // `stopped`/`session_started` use `AtomicBool`.
     #[unsafe(super(NSObject))]
-    #[ivars = RecordingDelegateIvars]
-    struct RecordingOutputDelegate;
+    #[ivars = WriterDelegateIvars]
+    struct WriterStreamDelegate;
 
     // SAFETY: Standard `NSObjectProtocol` conformance for `NSObject` subclass.
-    unsafe impl NSObjectProtocol for RecordingOutputDelegate {}
+    unsafe impl NSObjectProtocol for WriterStreamDelegate {}
 
-    // SAFETY: `SCRecordingOutputDelegate` callbacks receive valid Objective-C
-    // references for the duration of each callback.
-    unsafe impl SCRecordingOutputDelegate for RecordingOutputDelegate {
-        #[unsafe(method(recordingOutputDidStartRecording:))]
-        fn recording_output_did_start(&self, _output: &SCRecordingOutput) {
-            tracing::info!(target: "apus::record", "SCRecordingOutput started recording");
-        }
-
-        #[unsafe(method(recordingOutputDidFinishRecording:))]
-        fn recording_output_did_finish(&self, _output: &SCRecordingOutput) {
-            tracing::info!(target: "apus::record", "SCRecordingOutput finished flushing MP4");
-            if let Ok(mut guard) = self.ivars().finished_tx.lock()
-                && let Some(tx) = guard.take()
-            {
-                let _ = tx.send(Ok(()));
+    // SAFETY: `SCStreamOutput` callback runs on our dedicated serial dispatch
+    // queue; `CMSampleBuffer` is valid for the duration of the callback.
+    unsafe impl SCStreamOutput for WriterStreamDelegate {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn stream_did_output_sample_buffer(
+            &self,
+            _stream: &SCStream,
+            sample_buffer: &CMSampleBuffer,
+            output_type: SCStreamOutputType,
+        ) {
+            let ivars = self.ivars();
+            if ivars.stopped.load(Ordering::Acquire) {
+                return;
             }
-        }
-
-        #[unsafe(method(recordingOutput:didFailWithError:))]
-        fn recording_output_did_fail(&self, _output: &SCRecordingOutput, error: &NSError) {
-            let msg = error.localizedDescription().to_string();
-            tracing::error!(target: "apus::record", error = %msg, "SCRecordingOutput failed");
-            if let Ok(mut guard) = self.ivars().finished_tx.lock()
-                && let Some(tx) = guard.take()
-            {
-                let _ = tx.send(Err(msg));
-            }
+            objc2::rc::autoreleasepool(|_| {
+                // SAFETY: `AVAssetWriter` / `AVAssetWriterInput` calls are
+                // serialized on `com.apus.mp4-writer`.
+                unsafe {
+                    if ivars.writer.status() == AVAssetWriterStatus::Failed {
+                        return;
+                    }
+                    match output_type {
+                        SCStreamOutputType::Screen => {
+                            if CMSampleBuffer::image_buffer(sample_buffer).is_none() {
+                                return;
+                            }
+                            if !ivars.session_started.swap(true, Ordering::AcqRel) {
+                                let pts = CMSampleBuffer::presentation_time_stamp(sample_buffer);
+                                ivars.writer.startSessionAtSourceTime(pts);
+                            }
+                            if ivars.video_input.isReadyForMoreMediaData() {
+                                let _ = ivars.video_input.appendSampleBuffer(sample_buffer);
+                            }
+                        }
+                        SCStreamOutputType::Audio => {
+                            if ivars.session_started.load(Ordering::Acquire)
+                                && let Some(ref input) = ivars.sys_audio_input
+                                && input.isReadyForMoreMediaData()
+                            {
+                                let _ = input.appendSampleBuffer(sample_buffer);
+                            }
+                        }
+                        SCStreamOutputType::Microphone => {
+                            if ivars.session_started.load(Ordering::Acquire)
+                                && let Some(ref input) = ivars.mic_input
+                                && input.isReadyForMoreMediaData()
+                            {
+                                let _ = input.appendSampleBuffer(sample_buffer);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
         }
     }
 );
 
-impl RecordingOutputDelegate {
-    fn new(tx: mpsc::Sender<Result<(), String>>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(RecordingDelegateIvars {
-            finished_tx: Mutex::new(Some(tx)),
+impl WriterStreamDelegate {
+    fn new(
+        writer: Retained<AVAssetWriter>,
+        video_input: Retained<AVAssetWriterInput>,
+        sys_audio_input: Option<Retained<AVAssetWriterInput>>,
+        mic_input: Option<Retained<AVAssetWriterInput>>,
+        session_started: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+    ) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(WriterDelegateIvars {
+            writer,
+            video_input,
+            sys_audio_input,
+            mic_input,
+            session_started,
+            stopped,
         });
         // SAFETY: `NSObject::init` on a freshly allocated subclass instance.
         unsafe { msg_send![super(this), init] }
@@ -232,15 +299,21 @@ impl MacScreenRecorder {
 
 struct MacMp4Recording {
     stream: Retained<SCStream>,
-    _output: Retained<SCRecordingOutput>,
-    _delegate: Retained<RecordingOutputDelegate>,
-    finished_rx: mpsc::Receiver<Result<(), String>>,
+    writer: Retained<AVAssetWriter>,
+    video_input: Retained<AVAssetWriterInput>,
+    sys_audio_input: Option<Retained<AVAssetWriterInput>>,
+    mic_input: Option<Retained<AVAssetWriterInput>>,
+    delegate: Retained<WriterStreamDelegate>,
+    capture_sys_audio: bool,
+    capture_mic: bool,
+    session_started: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
     output_path: PathBuf,
-    stopped: bool,
 }
 
-// SAFETY: `SCStream` and `SCRecordingOutput` are retained Objective-C objects
-// stopped on demand; `MacMp4Recording` has exclusive ownership (`Box<Self>`).
+// SAFETY: `SCStream`, `AVAssetWriter`, `AVAssetWriterInput`, and
+// `WriterStreamDelegate` are retained Objective-C objects torn down exclusively
+// through `stop_stream_internal` after stopping `SCStream` delivery.
 unsafe impl Send for MacMp4Recording {}
 
 fn start_mp4_recording(
@@ -273,21 +346,210 @@ fn start_mp4_recording(
     let capture_sys_audio = !is_gif_mode && audio.capture_system_audio;
     let capture_mic = !is_gif_mode && audio.capture_microphone;
 
-    let (finished_tx, finished_rx) = mpsc::channel::<Result<(), String>>();
-    let delegate = RecordingOutputDelegate::new(finished_tx);
-
+    if request.output_path.exists() {
+        let _ = std::fs::remove_file(&request.output_path);
+    }
     let path_str = request.output_path.to_string_lossy();
     let ns_path = NSString::from_str(&path_str);
     let output_url = NSURL::fileURLWithPath(&ns_path);
 
-    // SAFETY: Initializes `SCContentFilter`, `SCStreamConfiguration`,
-    // `SCRecordingOutputConfiguration`, `SCRecordingOutput`, and `SCStream`
-    // with valid Objective-C objects and positive even pixel dimensions.
-    let (stream, recording_output) = unsafe {
+    let target_bitrate = compute_mp4_target_bitrate(
+        even_size.width,
+        even_size.height,
+        fps as u32,
+        request.options.codec,
+    );
+    let session_started = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+
+    // SAFETY: Initializes `AVAssetWriter`, `AVAssetWriterInput`s, `SCStreamConfiguration`,
+    // `SCStream`, and `WriterStreamDelegate` with valid Objective-C objects.
+    let (stream, writer, video_input, sys_audio_input, mic_input, delegate) = unsafe {
+        let Some(mp4_type) = AVFileTypeMPEG4 else {
+            return Err(PlatformError::Backend(
+                "AVFileTypeMPEG4 constant unavailable".to_string(),
+            ));
+        };
+        let writer = AVAssetWriter::assetWriterWithURL_fileType_error(&output_url, mp4_type)
+            .map_err(|err| {
+                PlatformError::Backend(format!(
+                    "AVAssetWriter init failed: {}",
+                    err.localizedDescription()
+                ))
+            })?;
+
+        let Some(video_type) = AVMediaTypeVideo else {
+            return Err(PlatformError::Backend(
+                "AVMediaTypeVideo constant unavailable".to_string(),
+            ));
+        };
+        let codec_val: &NSString = match request.options.codec {
+            VideoCodec::H264 => AVVideoCodecTypeH264.ok_or_else(|| {
+                PlatformError::Backend("AVVideoCodecTypeH264 unavailable".to_string())
+            })?,
+            VideoCodec::Hevc => AVVideoCodecTypeHEVC.ok_or_else(|| {
+                PlatformError::Backend("AVVideoCodecTypeHEVC unavailable".to_string())
+            })?,
+        };
+
+        let bitrate_num = NSNumber::new_u64(target_bitrate);
+        let keyframe_num = NSNumber::new_i32(fps * 2);
+        let fps_num = NSNumber::new_i32(fps);
+
+        let avg_bps_key = AVVideoAverageBitRateKey.ok_or_else(|| {
+            PlatformError::Backend("AVVideoAverageBitRateKey unavailable".to_string())
+        })?;
+        let kf_key = AVVideoMaxKeyFrameIntervalKey.ok_or_else(|| {
+            PlatformError::Backend("AVVideoMaxKeyFrameIntervalKey unavailable".to_string())
+        })?;
+        let fps_key = AVVideoExpectedSourceFrameRateKey.ok_or_else(|| {
+            PlatformError::Backend("AVVideoExpectedSourceFrameRateKey unavailable".to_string())
+        })?;
+        let prof_key = AVVideoProfileLevelKey.ok_or_else(|| {
+            PlatformError::Backend("AVVideoProfileLevelKey unavailable".to_string())
+        })?;
+
+        let comp_dict = if request.options.codec == VideoCodec::H264
+            && let Some(profile_val) = AVVideoProfileLevelH264HighAutoLevel
+        {
+            let keys = [avg_bps_key, kf_key, fps_key, prof_key];
+            let vals: [&AnyObject; 4] = [&bitrate_num, &keyframe_num, &fps_num, profile_val];
+            NSDictionary::from_slices(&keys, &vals)
+        } else {
+            let keys = [avg_bps_key, kf_key, fps_key];
+            let vals: [&AnyObject; 3] = [&bitrate_num, &keyframe_num, &fps_num];
+            NSDictionary::from_slices(&keys, &vals)
+        };
+
+        let cp_key = AVVideoColorPrimariesKey.ok_or_else(|| {
+            PlatformError::Backend("AVVideoColorPrimariesKey unavailable".to_string())
+        })?;
+        let tf_key = AVVideoTransferFunctionKey.ok_or_else(|| {
+            PlatformError::Backend("AVVideoTransferFunctionKey unavailable".to_string())
+        })?;
+        let ym_key = AVVideoYCbCrMatrixKey.ok_or_else(|| {
+            PlatformError::Backend("AVVideoYCbCrMatrixKey unavailable".to_string())
+        })?;
+        let cp_val = AVVideoColorPrimaries_ITU_R_709_2.ok_or_else(|| {
+            PlatformError::Backend("AVVideoColorPrimaries_ITU_R_709_2 unavailable".to_string())
+        })?;
+        let tf_val = AVVideoTransferFunction_ITU_R_709_2.ok_or_else(|| {
+            PlatformError::Backend("AVVideoTransferFunction_ITU_R_709_2 unavailable".to_string())
+        })?;
+        let ym_val = AVVideoYCbCrMatrix_ITU_R_709_2.ok_or_else(|| {
+            PlatformError::Backend("AVVideoYCbCrMatrix_ITU_R_709_2 unavailable".to_string())
+        })?;
+        let color_dict = NSDictionary::from_slices(
+            &[cp_key, tf_key, ym_key],
+            &[
+                cp_val as &AnyObject,
+                tf_val as &AnyObject,
+                ym_val as &AnyObject,
+            ],
+        );
+
+        let codec_key = AVVideoCodecKey
+            .ok_or_else(|| PlatformError::Backend("AVVideoCodecKey unavailable".to_string()))?;
+        let w_key = AVVideoWidthKey
+            .ok_or_else(|| PlatformError::Backend("AVVideoWidthKey unavailable".to_string()))?;
+        let h_key = AVVideoHeightKey
+            .ok_or_else(|| PlatformError::Backend("AVVideoHeightKey unavailable".to_string()))?;
+        let comp_key = AVVideoCompressionPropertiesKey.ok_or_else(|| {
+            PlatformError::Backend("AVVideoCompressionPropertiesKey unavailable".to_string())
+        })?;
+        let color_key = AVVideoColorPropertiesKey.ok_or_else(|| {
+            PlatformError::Backend("AVVideoColorPropertiesKey unavailable".to_string())
+        })?;
+
+        let width_num = NSNumber::new_u32(even_size.width);
+        let height_num = NSNumber::new_u32(even_size.height);
+        let video_settings: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(
+            &[codec_key, w_key, h_key, comp_key, color_key],
+            &[
+                codec_val as &AnyObject,
+                &width_num as &AnyObject,
+                &height_num as &AnyObject,
+                &*comp_dict as &AnyObject,
+                &*color_dict as &AnyObject,
+            ],
+        );
+
+        let video_input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
+            video_type,
+            Some(&video_settings),
+        );
+        video_input.setExpectsMediaDataInRealTime(true);
+        if !writer.canAddInput(&video_input) {
+            return Err(PlatformError::Backend(
+                "AVAssetWriter rejected video input".to_string(),
+            ));
+        }
+        writer.addInput(&video_input);
+
+        let make_audio_input = || -> Result<Retained<AVAssetWriterInput>, PlatformError> {
+            let Some(audio_type) = AVMediaTypeAudio else {
+                return Err(PlatformError::Backend(
+                    "AVMediaTypeAudio constant unavailable".to_string(),
+                ));
+            };
+            let fmt_key = NSString::from_str("AVFormatIDKey");
+            let rate_key = NSString::from_str("AVSampleRateKey");
+            let ch_key = NSString::from_str("AVNumberOfChannelsKey");
+            let bps_key = NSString::from_str("AVEncoderBitRateKey");
+            let fmt_num = NSNumber::new_u32(K_AUDIO_FORMAT_MPEG4_AAC);
+            let rate_num = NSNumber::new_f64(48_000.0);
+            let ch_num = NSNumber::new_u32(2);
+            let bps_num = NSNumber::new_u32(256_000);
+            let audio_settings: Retained<NSDictionary<NSString, AnyObject>> =
+                NSDictionary::from_slices(
+                    &[&*fmt_key, &*rate_key, &*ch_key, &*bps_key],
+                    &[
+                        &fmt_num as &AnyObject,
+                        &rate_num as &AnyObject,
+                        &ch_num as &AnyObject,
+                        &bps_num as &AnyObject,
+                    ],
+                );
+            let input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
+                audio_type,
+                Some(&audio_settings),
+            );
+            input.setExpectsMediaDataInRealTime(true);
+            if !writer.canAddInput(&input) {
+                return Err(PlatformError::Backend(
+                    "AVAssetWriter rejected audio input".to_string(),
+                ));
+            }
+            writer.addInput(&input);
+            Ok(input)
+        };
+
+        let sys_audio_input = if capture_sys_audio {
+            Some(make_audio_input()?)
+        } else {
+            None
+        };
+        let mic_input = if capture_mic {
+            Some(make_audio_input()?)
+        } else {
+            None
+        };
+
+        if !writer.startWriting() {
+            let err_msg = writer.error().map_or_else(
+                || "unknown error".to_string(),
+                |e| e.localizedDescription().to_string(),
+            );
+            return Err(PlatformError::Backend(format!(
+                "AVAssetWriter startWriting failed: {err_msg}"
+            )));
+        }
+
         let config = SCStreamConfiguration::new();
         config.setSourceRect(source_rect);
         config.setWidth(even_size.width as usize);
         config.setHeight(even_size.height as usize);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
         config.setScalesToFit(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(request.options.shows_cursor);
@@ -303,23 +565,16 @@ fn start_mp4_recording(
             epoch: 0,
         });
 
-        let rec_cfg = SCRecordingOutputConfiguration::new();
-        rec_cfg.setOutputURL(&output_url);
-        let codec_opt = match request.options.codec {
-            VideoCodec::H264 => AVVideoCodecTypeH264,
-            VideoCodec::Hevc => AVVideoCodecTypeHEVC,
-        };
-        if let Some(codec) = codec_opt {
-            rec_cfg.setVideoCodecType(codec);
-        }
-
-        let proto: &ProtocolObject<dyn SCRecordingOutputDelegate> =
-            ProtocolObject::from_ref(&*delegate);
-        let rec_out = SCRecordingOutput::initWithConfiguration_delegate(
-            SCRecordingOutput::alloc(),
-            &rec_cfg,
-            proto,
+        let delegate = WriterStreamDelegate::new(
+            writer.clone(),
+            video_input.clone(),
+            sys_audio_input.clone(),
+            mic_input.clone(),
+            Arc::clone(&session_started),
+            Arc::clone(&stopped),
         );
+        let queue = DispatchQueue::new("com.apus.mp4-writer", DispatchQueueAttr::SERIAL);
+        let proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*delegate);
 
         let stream = SCStream::initWithFilter_configuration_delegate(
             SCStream::alloc(),
@@ -327,13 +582,54 @@ fn start_mp4_recording(
             &config,
             None,
         );
-        stream.addRecordingOutput_error(&rec_out).map_err(|err| {
-            PlatformError::Backend(format!(
-                "SCStream addRecordingOutput failed: {}",
-                err.localizedDescription()
-            ))
-        })?;
-        (stream, rec_out)
+        stream
+            .addStreamOutput_type_sampleHandlerQueue_error(
+                proto,
+                SCStreamOutputType::Screen,
+                Some(&queue),
+            )
+            .map_err(|err| {
+                PlatformError::Backend(format!(
+                    "SCStream addStreamOutput(Screen) failed: {}",
+                    err.localizedDescription()
+                ))
+            })?;
+        if capture_sys_audio {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    proto,
+                    SCStreamOutputType::Audio,
+                    Some(&queue),
+                )
+                .map_err(|err| {
+                    PlatformError::Backend(format!(
+                        "SCStream addStreamOutput(Audio) failed: {}",
+                        err.localizedDescription()
+                    ))
+                })?;
+        }
+        if capture_mic {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    proto,
+                    SCStreamOutputType::Microphone,
+                    Some(&queue),
+                )
+                .map_err(|err| {
+                    PlatformError::Backend(format!(
+                        "SCStream addStreamOutput(Microphone) failed: {}",
+                        err.localizedDescription()
+                    ))
+                })?;
+        }
+        (
+            stream,
+            writer,
+            video_input,
+            sys_audio_input,
+            mic_input,
+            delegate,
+        )
     };
 
     let (start_tx, start_rx) = mpsc::channel::<Result<(), String>>();
@@ -362,31 +658,45 @@ fn start_mp4_recording(
             })
         });
     if let Err(err) = start_res {
-        // Ensure a late-starting `SCStream` cannot remain orphaned and keep
-        // recording to disk after timeout or failure.
-        // SAFETY: `stream` is a valid `SCStream`; passing `None` requests async stop.
+        stopped.store(true, Ordering::Release);
+        // SAFETY: `stream` and `writer` are valid objects on this error path.
         unsafe {
             stream.stopCaptureWithCompletionHandler(None);
+            writer.cancelWriting();
         }
         return Err(err);
     }
 
+    tracing::info!(
+        target: "apus::record",
+        width = even_size.width,
+        height = even_size.height,
+        fps,
+        bitrate_mbps = format_args!("{:.1}", target_bitrate as f64 / 1_000_000.0),
+        codec = ?request.options.codec,
+        "started SCStream + AVAssetWriter MP4 recording"
+    );
+
     Ok(MacMp4Recording {
         stream,
-        _output: recording_output,
-        _delegate: delegate,
-        finished_rx,
+        writer,
+        video_input,
+        sys_audio_input,
+        mic_input,
+        delegate,
+        capture_sys_audio,
+        capture_mic,
+        session_started,
+        stopped,
         output_path: request.output_path.clone(),
-        stopped: false,
     })
 }
 
 impl MacMp4Recording {
     fn stop_stream_internal(&mut self) -> Result<(), PlatformError> {
-        if self.stopped {
+        if self.stopped.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        self.stopped = true;
         let (stop_tx, stop_rx) = mpsc::channel::<Result<(), String>>();
         let stop_block = RcBlock::new(move |error: *mut NSError| {
             let res = if error.is_null() {
@@ -398,30 +708,94 @@ impl MacMp4Recording {
             };
             let _ = stop_tx.send(res);
         });
-        // SAFETY: `stream` and `stop_block` are valid for the async stop call.
+        // SAFETY: `stream`, `delegate`, and `stop_block` are valid for stop.
         unsafe {
             self.stream
                 .stopCaptureWithCompletionHandler(Some(&stop_block));
         }
         let stop_succeeded = matches!(stop_rx.recv_timeout(Duration::from_secs(3)), Ok(Ok(())));
-        // Wait for `SCRecordingOutputDelegate::recordingOutputDidFinishRecording:`
-        // so the MP4 moov atom is completely flushed to disk. When `stopCapture`
-        // already reported an error (e.g. stream terminated by sleep or TCC),
-        // wait only briefly so teardown never stalls for 20s on a dead stream.
+        // SAFETY: `delegate` was registered on `self.stream` for Screen (and
+        // optional Audio / Microphone) outputs; removing prevents late callbacks.
+        unsafe {
+            let proto: &ProtocolObject<dyn SCStreamOutput> =
+                ProtocolObject::from_ref(&*self.delegate);
+            let _ = self
+                .stream
+                .removeStreamOutput_type_error(proto, SCStreamOutputType::Screen);
+            if self.capture_sys_audio {
+                let _ = self
+                    .stream
+                    .removeStreamOutput_type_error(proto, SCStreamOutputType::Audio);
+            }
+            if self.capture_mic {
+                let _ = self
+                    .stream
+                    .removeStreamOutput_type_error(proto, SCStreamOutputType::Microphone);
+            }
+        }
+
+        if !self.session_started.load(Ordering::Acquire) {
+            // SAFETY: No frame arrived before stop; cancel cleanly instead of
+            // finalizing an empty MP4 session.
+            unsafe {
+                self.writer.cancelWriting();
+            }
+            return if stop_succeeded {
+                Err(PlatformError::Backend(
+                    "MP4 recording ended before any frame was captured".to_string(),
+                ))
+            } else {
+                Err(PlatformError::Backend(
+                    "MP4 recording stopped with no captured frames".to_string(),
+                ))
+            };
+        }
+
+        // SAFETY: `AVAssetWriter` inputs and `finishWritingWithCompletionHandler`
+        // are called after `SCStream` has stopped delivering buffers.
+        unsafe {
+            self.video_input.markAsFinished();
+            if let Some(ref input) = self.sys_audio_input {
+                input.markAsFinished();
+            }
+            if let Some(ref input) = self.mic_input {
+                input.markAsFinished();
+            }
+        }
+
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let finish_block = RcBlock::new(move || {
+            let _ = done_tx.send(());
+        });
+        // SAFETY: `self.writer` is valid and `finish_block` signals completion.
+        unsafe {
+            self.writer
+                .finishWritingWithCompletionHandler(&finish_block);
+        }
         let flush_timeout = if stop_succeeded {
             Duration::from_secs(20)
         } else {
-            Duration::from_secs(1)
+            Duration::from_secs(2)
         };
-        match self.finished_rx.recv_timeout(flush_timeout) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(msg)) => Err(PlatformError::Backend(format!(
-                "MP4 recording failed to finalize: {msg}"
-            ))),
-            Err(_) => Err(PlatformError::Backend(
+        if done_rx.recv_timeout(flush_timeout).is_err() {
+            return Err(PlatformError::Backend(
                 "MP4 recording timed out while flushing moov atom to disk".to_string(),
-            )),
+            ));
         }
+
+        // SAFETY: `AVAssetWriter::status` and `error` are read-only getters.
+        unsafe {
+            if self.writer.status() == AVAssetWriterStatus::Failed {
+                let msg = self.writer.error().map_or_else(
+                    || "unknown AVAssetWriter error".to_string(),
+                    |e| e.localizedDescription().to_string(),
+                );
+                return Err(PlatformError::Backend(format!(
+                    "MP4 recording failed to finalize: {msg}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -439,14 +813,14 @@ impl ActiveRecording for MacMp4Recording {
 
 impl Drop for MacMp4Recording {
     fn drop(&mut self) {
-        if !self.stopped {
+        if !self.stopped.load(Ordering::Acquire) {
             if objc2::MainThreadMarker::new().is_some() {
-                // Never block the macOS main thread for up to 23s in `Drop`;
-                // issue an asynchronous stop instead.
-                self.stopped = true;
-                // SAFETY: `self.stream` is a valid `SCStream`.
+                // Never block the macOS main thread in `Drop`; issue async stop.
+                self.stopped.store(true, Ordering::Release);
+                // SAFETY: `self.stream` and `self.writer` are valid Objective-C objects.
                 unsafe {
                     self.stream.stopCaptureWithCompletionHandler(None);
+                    self.writer.cancelWriting();
                 }
             } else {
                 let _ = self.stop_stream_internal();
@@ -540,19 +914,11 @@ fn read_mp4_frames_in_range(
             let px_key: &NSString =
                 &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
             let px_val = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
-            let output_settings = if let Some(target) = hw_target {
-                let w_key: &NSString = &*(kCVPixelBufferWidthKey as *const _ as *const NSString);
-                let h_key: &NSString = &*(kCVPixelBufferHeightKey as *const _ as *const NSString);
-                let w_val = NSNumber::new_u32(target.width);
-                let h_val = NSNumber::new_u32(target.height);
-                let keys = [px_key, w_key, h_key];
-                let vals: [&AnyObject; 3] = [&px_val, &w_val, &h_val];
-                NSDictionary::from_slices(&keys, &vals)
-            } else {
-                let keys = [px_key];
-                let vals: [&AnyObject; 1] = [&px_val];
-                NSDictionary::from_slices(&keys, &vals)
-            };
+            // Decode at native resolution and perform 2x box + Lanczos-3 downscaling
+            // in software so GIF UI text stays sharp instead of using hardware bilinear.
+            let keys = [px_key];
+            let vals: [&AnyObject; 1] = [&px_val];
+            let output_settings = NSDictionary::from_slices(&keys, &vals);
 
             let track_output =
                 AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
@@ -640,7 +1006,7 @@ fn read_mp4_frames_in_range(
                                 let total_len = bpr.saturating_mul(src_h as usize);
                                 let src_slice =
                                     std::slice::from_raw_parts(base.cast::<u8>(), total_len);
-                                resize_bgra_strided_to_rgba(
+                                convert_bgra_strided_to_lanczos3_rgba(
                                     src_slice,
                                     PhysicalSize::new(src_w, src_h),
                                     bpr,
@@ -678,6 +1044,54 @@ fn read_mp4_frames_in_range(
             Ok(resolved_out_size)
         }
     })
+}
+
+/// Converts a strided BGRA8 pixel buffer into a sharp RGBA8 image at `dst_size`.
+///
+/// Uses an exact 2:1 integer box-average pass first when downscaling >= 2x (cutting
+/// pixel count 4x while eliminating high-frequency shimmer), followed by
+/// separable Lanczos-3 resampling for crisp Retina UI text in GIFs.
+fn convert_bgra_strided_to_lanczos3_rgba(
+    src_bgra: &[u8],
+    src_size: PhysicalSize,
+    src_bytes_per_row: usize,
+    dst_size: PhysicalSize,
+) -> Option<RgbaImageData> {
+    if src_size == dst_size {
+        return resize_bgra_strided_to_rgba(src_bgra, src_size, src_bytes_per_row, dst_size);
+    }
+    if src_size.width >= dst_size.width.saturating_mul(2)
+        && src_size.height >= dst_size.height.saturating_mul(2)
+        && let Some(half) = downsample_bgra_2x_box_strided(src_bgra, src_size, src_bytes_per_row)
+    {
+        if half.size == dst_size {
+            return Some(half);
+        }
+        return downsample_rgba_lanczos3(&half.rgba, half.size, dst_size).or_else(|| {
+            resize_bgra_strided_to_rgba(src_bgra, src_size, src_bytes_per_row, dst_size)
+        });
+    }
+
+    let sw = src_size.width as usize;
+    let sh = src_size.height as usize;
+    let min_row_bytes = sw.checked_mul(4)?;
+    if sw == 0 || sh == 0 || src_bytes_per_row < min_row_bytes {
+        return None;
+    }
+    let required = (sh - 1)
+        .checked_mul(src_bytes_per_row)?
+        .checked_add(min_row_bytes)?;
+    if src_bgra.len() < required {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(min_row_bytes.checked_mul(sh)?);
+    for y in 0..sh {
+        let off = y * src_bytes_per_row;
+        rgba.extend_from_slice(&src_bgra[off..off + min_row_bytes]);
+    }
+    swap_red_blue_in_place(&mut rgba);
+    downsample_rgba_lanczos3(&rgba, src_size, dst_size)
+        .or_else(|| resize_bgra_strided_to_rgba(src_bgra, src_size, src_bytes_per_row, dst_size))
 }
 
 /// Transcodes `[options.start_ms, options.end_ms]` of `src_mp4` into an

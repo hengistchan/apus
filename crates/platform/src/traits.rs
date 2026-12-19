@@ -7,6 +7,7 @@ use apus_core::annotation::AnnotationShape;
 use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
 use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba, swap_red_blue_in_place};
 use apus_core::recording::RecordingOptions;
+use apus_core::settings::CaptureColorProfile;
 use apus_core::window::WindowSnapshot;
 
 use crate::error::PlatformError;
@@ -20,6 +21,8 @@ pub struct CapturedFrame {
     pub size: PhysicalSize,
     /// Native pixel byte order (`Bgra8` on macOS for zero-copy Metal upload).
     pub format: PixelFormat,
+    /// Color profile of the captured pixel values (`Srgb` or `DisplayP3`).
+    pub color_profile: CaptureColorProfile,
     /// Tightly packed 32-bit pixel data (`size.width * size.height * 4` bytes).
     pub pixels: Arc<[u8]>,
 }
@@ -32,6 +35,7 @@ impl CapturedFrame {
             display,
             size,
             format: PixelFormat::Rgba8,
+            color_profile: CaptureColorProfile::Srgb,
             pixels: Arc::from(rgba),
         }
     }
@@ -43,8 +47,16 @@ impl CapturedFrame {
             display,
             size,
             format: PixelFormat::Bgra8,
+            color_profile: CaptureColorProfile::Srgb,
             pixels: Arc::from(bgra),
         }
+    }
+
+    /// Tags this frame with an explicit [`CaptureColorProfile`].
+    #[must_use]
+    pub const fn with_color_profile(mut self, color_profile: CaptureColorProfile) -> Self {
+        self.color_profile = color_profile;
+        self
     }
 
     /// Consumes this frame and returns tightly packed BGRA8 pixels without
@@ -78,6 +90,9 @@ pub trait ScreenCapturer: Send + Sync {
     /// Optionally warms up OS capture metadata (e.g. `SCShareableContent` on
     /// macOS) on a background thread after startup so the first capture is fast.
     fn prewarm(&self) {}
+
+    /// Configures the preferred capture color profile (`Srgb` vs `DisplayP3`).
+    fn set_color_profile(&self, _profile: CaptureColorProfile) {}
 
     /// Captures all active displays synchronously or via blocking bridge before
     /// overlay windows are displayed.
@@ -233,6 +248,18 @@ pub trait ClipboardProvider: Send + Sync {
         _scale_factor: f64,
     ) -> Result<(), PlatformError> {
         self.write_image_rgba(rgba, size)
+    }
+
+    /// Copies an RGBA8 image to the system clipboard with `pHYs` DPI metadata
+    /// and an explicit [`CaptureColorProfile`] (`sRGB` or `Display P3` ICC).
+    fn write_image_rgba_with_profile(
+        &self,
+        rgba: &[u8],
+        size: PhysicalSize,
+        scale_factor: f64,
+        _color_profile: CaptureColorProfile,
+    ) -> Result<(), PlatformError> {
+        self.write_image_rgba_with_scale(rgba, size, scale_factor)
     }
 
     /// Copies UTF-8 plain text to the system clipboard.

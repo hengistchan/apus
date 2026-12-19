@@ -21,7 +21,7 @@ use apus_core::pin::PinState;
 use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 use apus_core::selection::{ResizeHandle, SelectionHit};
 use apus_core::window::WindowSnapshot;
-use apus_platform::{CapturedFrame, PermissionStatus, save_rgba_as_png_with_scale};
+use apus_platform::{CapturedFrame, PermissionStatus, save_rgba_as_png_with_profile};
 use nsh_core::prelude::{
     Cursor, KeyEvent, Owner, Signal, SignalEquals, blocking, signal, signal_with, spawn, timer,
 };
@@ -1411,8 +1411,9 @@ impl OverlayController {
                 ),
             };
             if let Some(path) = chosen {
+                let color_profile = bridge_task.shared_settings.snapshot().color_profile;
                 let res = blocking(move || {
-                    save_rgba_as_png_with_scale(&img.rgba, img.size, scale, &path)
+                    save_rgba_as_png_with_profile(&img.rgba, img.size, scale, color_profile, &path)
                 })
                 .await;
                 if let Ok(Err(err)) = res {

@@ -112,6 +112,15 @@ impl SharedSettings {
         }
     }
 
+    /// Returns a cloned snapshot of the current settings from any thread.
+    #[must_use]
+    pub fn snapshot(&self) -> AppSettings {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Loads persisted settings from the default user config path, falling back
     /// cleanly to [`AppSettings::default`] if the file does not exist yet.
     #[must_use]
@@ -507,6 +516,11 @@ impl AppBridge {
         if prev.diagnostics_enabled != updated.diagnostics_enabled {
             diagnostics::set_diagnostics_enabled(updated.diagnostics_enabled);
         }
+        if prev.color_profile != updated.color_profile
+            && let Some(services) = &self.services
+        {
+            services.capturer.set_color_profile(updated.color_profile);
+        }
         if resync_shortcuts
             && (prev.capture_hotkey != updated.capture_hotkey
                 || prev.record_hotkey != updated.record_hotkey)
@@ -548,6 +562,9 @@ impl AppBridge {
         // Vision OCR off the main thread so the first capture and first OCR
         // request avoid cold-start latency.
         if let Some(services) = self.services.clone() {
+            services
+                .capturer
+                .set_color_profile(self.settings.get_untracked().color_profile);
             if services.permissions.screen_recording_status() == PermissionStatus::Granted {
                 let capturer = Arc::clone(&services.capturer);
                 std::thread::spawn(move || {
@@ -1267,9 +1284,15 @@ impl AppBridge {
         let Some(services) = &self.services else {
             return Err("platform services unavailable".to_string());
         };
+        let color_profile = self.shared_settings.snapshot().color_profile;
         services
             .clipboard
-            .write_image_rgba_with_scale(rgba, PhysicalSize::new(width, height), scale_factor)
+            .write_image_rgba_with_profile(
+                rgba,
+                PhysicalSize::new(width, height),
+                scale_factor,
+                color_profile,
+            )
             .map_err(|e| e.to_string())
     }
 
@@ -1315,12 +1338,17 @@ impl AppBridge {
         rgba: Arc<[u8]>,
     ) -> PathBuf {
         let dir = self.shared_settings.save_directory();
+        let color_profile = self.shared_settings.snapshot().color_profile;
         let path = unique_timestamped_path(&dir, prefix, "png");
         let path_bg = path.clone();
         std::thread::spawn(move || {
-            if let Err(err) =
-                apus_platform::save_rgba_as_png_with_scale(&rgba, size, scale_factor, &path_bg)
-            {
+            if let Err(err) = apus_platform::save_rgba_as_png_with_profile(
+                &rgba,
+                size,
+                scale_factor,
+                color_profile,
+                &path_bg,
+            ) {
                 tracing::error!(
                     error = %err,
                     path = %path_bg.display(),

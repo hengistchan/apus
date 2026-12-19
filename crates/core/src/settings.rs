@@ -555,6 +555,43 @@ impl Hotkey {
     }
 }
 
+/// Color profile used when capturing and exporting PNG screenshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureColorProfile {
+    /// Standard sRGB IEC61966-2.1 (best cross-device compatibility).
+    #[default]
+    Srgb,
+    /// Wide-gamut Display P3 with embedded ICC profile.
+    DisplayP3,
+}
+
+impl CaptureColorProfile {
+    /// Returns all color profiles in display order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Srgb, Self::DisplayP3]
+    }
+
+    /// Stable machine identifier persisted in config files.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Srgb => "srgb",
+            Self::DisplayP3 => "display-p3",
+        }
+    }
+
+    /// Parses a color profile from its persisted identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "srgb" => Some(Self::Srgb),
+            "display-p3" | "display_p3" | "p3" => Some(Self::DisplayP3),
+            _ => None,
+        }
+    }
+}
+
 /// Appearance theme preference for Apus's outer chrome (Preferences window).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreference {
@@ -746,6 +783,8 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     /// UI display language.
     pub language: LanguagePreference,
+    /// Color profile used when capturing and exporting PNG screenshots.
+    pub color_profile: CaptureColorProfile,
     /// Progressive opt-in for `AXUIElement` UI-element Smart Snap.
     pub ui_element_snap: bool,
     /// Opt-in/out switch for anonymous crash & error diagnostics (Sentry).
@@ -766,6 +805,7 @@ impl Default for AppSettings {
             custom_save_dir: None,
             theme: ThemePreference::default(),
             language: LanguagePreference::default(),
+            color_profile: CaptureColorProfile::default(),
             ui_element_snap: false,
             diagnostics_enabled: true,
             annotation_style: AnnotationStyle::default(),
@@ -965,12 +1005,13 @@ impl AppSettings {
     #[must_use]
     pub fn to_config_string(&self) -> String {
         let mut out = format!(
-            "# Apus user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\nui_element_snap={}\ndiagnostics_enabled={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\n",
+            "# Apus user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\ncolor_profile={}\nui_element_snap={}\ndiagnostics_enabled={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\n",
             self.capture_hotkey.id(),
             self.record_hotkey.id(),
             self.save_location.id(),
             self.theme.id(),
             self.language.id(),
+            self.color_profile.id(),
             self.ui_element_snap,
             self.diagnostics_enabled,
             self.annotation_style.color.to_hex(),
@@ -1039,6 +1080,11 @@ impl AppSettings {
                 "language" => {
                     if let Some(lang) = LanguagePreference::from_id(value) {
                         settings.language = lang;
+                    }
+                }
+                "color_profile" => {
+                    if let Some(profile) = CaptureColorProfile::from_id(value) {
+                        settings.color_profile = profile;
                     }
                 }
                 "ui_element_snap" => {
@@ -1183,6 +1229,7 @@ mod tests {
             custom_save_dir: Some("/Users/test/Screenshots".to_string()),
             theme: ThemePreference::Light,
             language: LanguagePreference::SimplifiedChinese,
+            color_profile: CaptureColorProfile::DisplayP3,
             ui_element_snap: true,
             diagnostics_enabled: false,
             annotation_style: AnnotationStyle {

@@ -11,11 +11,13 @@
 //!   `CGBitmapContext` render for exotic pixel formats (e.g. 10-bit/HDR).
 
 use std::ffi::c_void;
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use apus_core::coords::{DisplayInfo, LogicalRect, PhysicalRect, PhysicalSize};
 use apus_core::image::{RgbaImageData, swap_red_blue_in_place};
+use apus_core::settings::CaptureColorProfile;
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -23,7 +25,8 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDirectDisplayID,
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGDisplayMode,
-    CGGetActiveDisplayList, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    CGGetActiveDisplayList, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
 };
 use objc2_core_video::kCVPixelFormatType_32BGRA;
 use objc2_foundation::{NSArray, NSError};
@@ -54,11 +57,26 @@ struct CachedShareableContent {
 // read-only `displays()` array while holding `MacScreenCapturer::cache`.
 unsafe impl Send for CachedShareableContent {}
 
+/// Returns the cached macOS Display P3 ICC profile bytes (`CGColorSpaceCopyICCData`).
+pub(crate) fn display_p3_icc_profile() -> Option<&'static [u8]> {
+    static ICC: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    ICC.get_or_init(|| {
+        // SAFETY: `kCGColorSpaceDisplayP3` is an immutable CoreGraphics global string constant.
+        let cs = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 }))?;
+        let cf_data = CGColorSpace::icc_data(Some(&cs))?;
+        // SAFETY: `cf_data` is an immutable `CFData` returned by `CGColorSpaceCopyICCData`.
+        let bytes = unsafe { cf_data.as_bytes_unchecked() };
+        (!bytes.is_empty()).then(|| bytes.to_vec())
+    })
+    .as_deref()
+}
+
 /// macOS 15+ [`ScreenCapturer`] backed by `ScreenCaptureKit` with
 /// display-signature caching and lossless native BGRA8 extraction.
 #[derive(Default)]
 pub struct MacScreenCapturer {
     cache: Mutex<Option<CachedShareableContent>>,
+    use_display_p3: AtomicBool,
 }
 
 impl std::fmt::Debug for MacScreenCapturer {
@@ -106,6 +124,7 @@ impl MacScreenCapturer {
     fn capture_with_shareable(
         display_infos: &[DisplayInfo],
         shareable: &SCShareableContent,
+        use_display_p3: bool,
     ) -> Result<Vec<(DisplayInfo, PhysicalSize, CFRetained<CGImage>)>, PlatformError> {
         // SAFETY: `SCShareableContent::displays` returns a retained `NSArray<SCDisplay>`.
         let sc_displays = unsafe { shareable.displays() };
@@ -126,7 +145,8 @@ impl MacScreenCapturer {
 
             // Dispatch all ScreenCaptureKit screenshot requests concurrently so
             // multi-monitor freeze latency is max(t_i) instead of sum(t_i).
-            let rx = dispatch_display_capture(&sc_display, &empty_windows, physical);
+            let rx =
+                dispatch_display_capture(&sc_display, &empty_windows, physical, use_display_p3);
             pending.push((*info, physical, rx));
         }
 
@@ -200,6 +220,11 @@ impl ScreenCapturer for MacScreenCapturer {
         });
     }
 
+    fn set_color_profile(&self, profile: CaptureColorProfile) {
+        self.use_display_p3
+            .store(profile == CaptureColorProfile::DisplayP3, Ordering::Relaxed);
+    }
+
     fn capture_all_displays(&self) -> Result<Vec<CapturedFrame>, PlatformError> {
         objc2::rc::autoreleasepool(|_| self.capture_all_displays_inner())
     }
@@ -235,26 +260,33 @@ impl MacScreenCapturer {
         let (shareable, mut cache_hit) = self.get_or_fetch_shareable(&signature, false)?;
         let mut shareable_ms = shareable_started.elapsed().as_millis();
 
-        let sc_started = Instant::now();
-        let captured_images = match Self::capture_with_shareable(&display_infos, &shareable) {
-            Ok(images) if !images.is_empty() => images,
-            Err(PlatformError::PermissionDenied(perm)) => {
-                self.invalidate_cache();
-                return Err(PlatformError::PermissionDenied(perm));
-            }
-            Ok(_) | Err(_) if cache_hit => {
-                // Self-heal if cached `SCDisplay` became stale (e.g. sleep/wake
-                // or monitor hot-plug between captures).
-                self.invalidate_cache();
-                let refresh_started = Instant::now();
-                let (fresh, _) = self.get_or_fetch_shareable(&signature, true)?;
-                shareable_ms += refresh_started.elapsed().as_millis();
-                cache_hit = false;
-                Self::capture_with_shareable(&display_infos, &fresh)?
-            }
-            Err(err) => return Err(err),
-            Ok(empty) => empty,
+        let use_display_p3 = self.use_display_p3.load(Ordering::Relaxed);
+        let profile = if use_display_p3 {
+            CaptureColorProfile::DisplayP3
+        } else {
+            CaptureColorProfile::Srgb
         };
+        let sc_started = Instant::now();
+        let captured_images =
+            match Self::capture_with_shareable(&display_infos, &shareable, use_display_p3) {
+                Ok(images) if !images.is_empty() => images,
+                Err(PlatformError::PermissionDenied(perm)) => {
+                    self.invalidate_cache();
+                    return Err(PlatformError::PermissionDenied(perm));
+                }
+                Ok(_) | Err(_) if cache_hit => {
+                    // Self-heal if cached `SCDisplay` became stale (e.g. sleep/wake
+                    // or monitor hot-plug between captures).
+                    self.invalidate_cache();
+                    let refresh_started = Instant::now();
+                    let (fresh, _) = self.get_or_fetch_shareable(&signature, true)?;
+                    shareable_ms += refresh_started.elapsed().as_millis();
+                    cache_hit = false;
+                    Self::capture_with_shareable(&display_infos, &fresh, use_display_p3)?
+                }
+                Err(err) => return Err(err),
+                Ok(empty) => empty,
+            };
         let sc_capture_ms = sc_started.elapsed().as_millis();
 
         // Extract lossless RGBA8 pixel buffers in parallel across cores.
@@ -266,7 +298,8 @@ impl MacScreenCapturer {
                     scope.spawn(move || {
                         let (rgba, fast_path) = cg_image_to_opaque_rgba(&cg_image, physical)?;
                         Ok::<(CapturedFrame, bool), PlatformError>((
-                            CapturedFrame::from_rgba(info, physical, rgba),
+                            CapturedFrame::from_rgba(info, physical, rgba)
+                                .with_color_profile(profile),
                             fast_path,
                         ))
                     })
@@ -363,7 +396,12 @@ impl MacScreenCapturer {
                     Some(std::process::id() as i32),
                     false,
                 );
-                let rx = dispatch_region_capture(&filter, source_rect, region_size);
+                let rx = dispatch_region_capture(
+                    &filter,
+                    source_rect,
+                    region_size,
+                    self.use_display_p3.load(Ordering::Relaxed),
+                );
                 rx.recv_timeout(CAPTURE_TIMEOUT)
                     .map_err(|_| PlatformError::Backend("region capture timed out".to_string()))?
             };
@@ -529,6 +567,7 @@ fn dispatch_region_capture(
     filter: &SCContentFilter,
     source_rect: CGRect,
     physical: PhysicalSize,
+    use_display_p3: bool,
 ) -> mpsc::Receiver<Result<CFRetained<CGImage>, PlatformError>> {
     // SAFETY: `SCStreamConfiguration` is initialized with positive pixel dimensions.
     let config = unsafe {
@@ -540,7 +579,11 @@ fn dispatch_region_capture(
         config.setScalesToFit(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(false);
-        config.setColorSpaceName(kCGColorSpaceSRGB);
+        config.setColorSpaceName(if use_display_p3 {
+            kCGColorSpaceDisplayP3
+        } else {
+            kCGColorSpaceSRGB
+        });
         config
     };
 
@@ -663,6 +706,7 @@ fn dispatch_display_capture(
     display: &SCDisplay,
     excluding_windows: &NSArray<SCWindow>,
     physical: PhysicalSize,
+    use_display_p3: bool,
 ) -> mpsc::Receiver<Result<CFRetained<CGImage>, PlatformError>> {
     // SAFETY: `SCContentFilter` and `SCStreamConfiguration` are initialized with
     // valid Objective-C objects and positive pixel dimensions.
@@ -679,10 +723,13 @@ fn dispatch_display_capture(
         config.setScalesToFit(false);
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setShowsCursor(false);
-        // Request sRGB-converted pixels so the frozen backdrop matches the
-        // live screen and exported PNGs (tagged sRGB) render with correct colors
-        // on wide-gamut (Display P3) panels instead of looking washed out.
-        config.setColorSpaceName(kCGColorSpaceSRGB);
+        // Request sRGB or Display P3 pixels matching the user's color profile
+        // preference so exported PNGs render accurately across displays.
+        config.setColorSpaceName(if use_display_p3 {
+            kCGColorSpaceDisplayP3
+        } else {
+            kCGColorSpaceSRGB
+        });
         (filter, config)
     };
 

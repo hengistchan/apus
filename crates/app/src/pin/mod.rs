@@ -733,8 +733,15 @@ impl PinController {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or(default_name);
 
+            let color_profile = ctrl.bridge.shared_settings.snapshot().color_profile;
             let write_res = blocking(move || {
-                apus_platform::save_rgba_as_png_with_scale(&rgba, phys_size, scale, &target_path)
+                apus_platform::save_rgba_as_png_with_profile(
+                    &rgba,
+                    phys_size,
+                    scale,
+                    color_profile,
+                    &target_path,
+                )
             })
             .await;
 

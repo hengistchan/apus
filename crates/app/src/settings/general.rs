@@ -1,7 +1,9 @@
 //! General Preferences tab: hotkeys, save destination, appearance, language,
 //! Launch at Login, diagnostics, and Signed In-App Updater.
 
-use apus_core::settings::{Hotkey, LanguagePreference, SaveLocation, ThemePreference};
+use apus_core::settings::{
+    CaptureColorProfile, Hotkey, LanguagePreference, SaveLocation, ThemePreference,
+};
 use apus_platform::UpdateProgress;
 use nsh_base::button;
 use nsh_core::prelude::{
@@ -52,6 +54,7 @@ pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
         );
 
         let save_row = render_save_location_row(state.clone(), &current, t);
+        let color_row = render_color_profile_row(state.clone(), current.color_profile, t);
         let theme_row = render_theme_row(state.clone(), current.theme, t);
         let lang_row = render_language_row(state.clone(), current.language, t);
 
@@ -104,6 +107,11 @@ pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
             .child(form_row(
                 format!("{}{}", t.save_location, t.colon),
                 save_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.color_profile_label, t.colon),
+                color_row,
                 theme_sig,
             ))
             .child(form_row(
@@ -329,6 +337,32 @@ fn render_save_location_row(
         .child(presets)
         .child(actions)
         .child(caption_text(t.save_location_desc, theme_sig))
+        .into_element()
+}
+
+fn render_color_profile_row(
+    state: PrefsState,
+    current_profile: CaptureColorProfile,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref;
+    let mut group = view().flex_row().items_center().gap(px(6.0));
+    for &profile in CaptureColorProfile::all() {
+        let state_p = state.clone();
+        group = group.child(segment_button(
+            format!("color-profile-{}", profile.id()),
+            t.color_profile_label(profile),
+            current_profile == profile,
+            theme_sig,
+            move || state_p.select_color_profile(profile),
+        ));
+    }
+    view()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(group)
+        .child(caption_text(t.color_profile_desc, theme_sig))
         .into_element()
 }
 

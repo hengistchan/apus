@@ -1120,6 +1120,7 @@ mod tests {
                     },
                     size: PhysicalSize::new(640, 400),
                     format: PixelFormat::Rgba8,
+                    color_profile: apus_core::settings::CaptureColorProfile::Srgb,
                     pixels: Arc::from(vec![255_u8; 640 * 400 * 4]),
                 };
                 let windows = sample_windows();
