@@ -247,6 +247,13 @@ fn apply_spotlight_cutouts(
         return;
     }
 
+    let expected_len = (image.size.width as usize)
+        .saturating_mul(image.size.height as usize)
+        .saturating_mul(4);
+    if image.rgba.len() < expected_len {
+        return;
+    }
+
     let keep = 1.0 - dim_opacity;
     let w = image.size.width as i32;
     let h = image.size.height as i32;

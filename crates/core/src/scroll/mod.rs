@@ -500,10 +500,14 @@ impl ScrollStitcher {
     /// Attempts to align `next` vertically relative to the current viewport (or
     /// boundary frames) and append/prepend only newly revealed rows.
     pub fn append_frame(&mut self, next: &RgbaImageData) -> ScrollAppendOutcome {
+        let expected_len = (self.width as usize)
+            .saturating_mul(self.frame_height as usize)
+            .saturating_mul(4);
         if next.size.width != self.width
             || next.size.height != self.frame_height
             || self.width == 0
             || self.frame_height < 16
+            || next.rgba.len() < expected_len
         {
             return ScrollAppendOutcome::Mismatch;
         }

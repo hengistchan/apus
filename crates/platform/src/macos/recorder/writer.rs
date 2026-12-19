@@ -8,7 +8,7 @@ use std::time::Duration;
 use apus_core::coords::PhysicalSize;
 use apus_core::recording::{RecordingFormat, VideoCodec, even_physical_dimensions};
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr};
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -151,6 +151,13 @@ impl WriterStreamDelegate {
     }
 }
 
+struct SendWriter(Retained<AVAssetWriter>);
+
+// SAFETY: `SendWriter` is only used to transfer an `AVAssetWriter` onto the
+// dedicated serial `com.apus.mp4-writer` dispatch queue after `stopped` is set,
+// serializing `cancelWriting` after any in-flight `SCStreamOutput` callback.
+unsafe impl Send for SendWriter {}
+
 pub(super) struct MacMp4Recording {
     stream: Retained<SCStream>,
     writer: Retained<AVAssetWriter>,
@@ -158,6 +165,7 @@ pub(super) struct MacMp4Recording {
     sys_audio_input: Option<Retained<AVAssetWriterInput>>,
     mic_input: Option<Retained<AVAssetWriterInput>>,
     delegate: Retained<WriterStreamDelegate>,
+    queue: DispatchRetained<DispatchQueue>,
     capture_sys_audio: bool,
     capture_mic: bool,
     session_started: Arc<AtomicBool>,
@@ -165,9 +173,9 @@ pub(super) struct MacMp4Recording {
     output_path: PathBuf,
 }
 
-// SAFETY: `SCStream`, `AVAssetWriter`, `AVAssetWriterInput`, and
-// `WriterStreamDelegate` are retained Objective-C objects torn down exclusively
-// through `stop_stream_internal` after stopping `SCStream` delivery.
+// SAFETY: `SCStream`, `AVAssetWriter`, `AVAssetWriterInput`,
+// `WriterStreamDelegate`, and `DispatchQueue` are retained Objective-C/GCD
+// objects; all `AVAssetWriter` mutations are serialized via `self.queue`.
 unsafe impl Send for MacMp4Recording {}
 
 pub(super) fn start_mp4_recording(
@@ -221,7 +229,7 @@ pub(super) fn start_mp4_recording(
 
     // SAFETY: Initializes `AVAssetWriter`, `AVAssetWriterInput`s, `SCStreamConfiguration`,
     // `SCStream`, and `WriterStreamDelegate` with valid Objective-C objects.
-    let (stream, writer, video_input, sys_audio_input, mic_input, delegate) = unsafe {
+    let (stream, writer, video_input, sys_audio_input, mic_input, delegate, queue) = unsafe {
         let Some(mp4_type) = AVFileTypeMPEG4 else {
             return Err(PlatformError::Backend(
                 "AVFileTypeMPEG4 constant unavailable".to_string(),
@@ -429,16 +437,6 @@ pub(super) fn start_mp4_recording(
             None
         };
 
-        if !writer.startWriting() {
-            let err_msg = writer.error().map_or_else(
-                || "unknown error".to_string(),
-                |e| e.localizedDescription().to_string(),
-            );
-            return Err(PlatformError::Backend(format!(
-                "AVAssetWriter startWriting failed: {err_msg}"
-            )));
-        }
-
         let config = SCStreamConfiguration::new();
         config.setSourceRect(source_rect);
         config.setWidth(even_size.width as usize);
@@ -516,6 +514,15 @@ pub(super) fn start_mp4_recording(
                     ))
                 })?;
         }
+        if !writer.startWriting() {
+            let err_msg = writer.error().map_or_else(
+                || "unknown error".to_string(),
+                |e| e.localizedDescription().to_string(),
+            );
+            return Err(PlatformError::Backend(format!(
+                "AVAssetWriter startWriting failed: {err_msg}"
+            )));
+        }
         (
             stream,
             writer,
@@ -523,6 +530,7 @@ pub(super) fn start_mp4_recording(
             sys_audio_input,
             mic_input,
             delegate,
+            queue,
         )
     };
 
@@ -553,9 +561,15 @@ pub(super) fn start_mp4_recording(
         });
     if let Err(err) = start_res {
         stopped.store(true, Ordering::Release);
-        // SAFETY: `stream` and `writer` are valid objects on this error path.
+        // SAFETY: `stream` is valid on this error path.
         unsafe {
             stream.stopCaptureWithCompletionHandler(None);
+        }
+        // Drain any callback already executing on `com.apus.mp4-writer` before
+        // touching the non-thread-safe `AVAssetWriter`.
+        queue.exec_sync(|| {});
+        // SAFETY: No callback is running on `com.apus.mp4-writer` and `stopped` is `true`.
+        unsafe {
             writer.cancelWriting();
         }
         return Err(err);
@@ -578,6 +592,7 @@ pub(super) fn start_mp4_recording(
         sys_audio_input,
         mic_input,
         delegate,
+        queue,
         capture_sys_audio,
         capture_mic,
         session_started,
@@ -627,6 +642,10 @@ impl MacMp4Recording {
                     .removeStreamOutput_type_error(proto, SCStreamOutputType::Microphone);
             }
         }
+
+        // Drain any `SCStreamOutput` callback already dispatched to
+        // `com.apus.mp4-writer` before touching `AVAssetWriter` / inputs.
+        self.queue.exec_sync(|| {});
 
         if !self.session_started.load(Ordering::Acquire) {
             // SAFETY: No frame arrived before stop; cancel cleanly instead of
@@ -709,13 +728,22 @@ impl Drop for MacMp4Recording {
     fn drop(&mut self) {
         if !self.stopped.load(Ordering::Acquire) {
             if objc2::MainThreadMarker::new().is_some() {
-                // Never block the macOS main thread in `Drop`; issue async stop.
+                // Never block the macOS main thread in `Drop`; issue async stop
+                // and serialize `cancelWriting` on `com.apus.mp4-writer` after
+                // any in-flight `SCStreamOutput` callback finishes.
                 self.stopped.store(true, Ordering::Release);
-                // SAFETY: `self.stream` and `self.writer` are valid Objective-C objects.
+                let writer = SendWriter(self.writer.clone());
+                // SAFETY: `self.stream` is a valid Objective-C object.
                 unsafe {
                     self.stream.stopCaptureWithCompletionHandler(None);
-                    self.writer.cancelWriting();
                 }
+                self.queue.exec_async(move || {
+                    // SAFETY: Serialized on `com.apus.mp4-writer` after any
+                    // in-flight callback, and `stopped` is `true`.
+                    unsafe {
+                        writer.0.cancelWriting();
+                    }
+                });
             } else {
                 let _ = self.stop_stream_internal();
             }
