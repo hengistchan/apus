@@ -16,6 +16,7 @@ mod align;
 mod tests;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::coords::PhysicalSize;
 use crate::image::RgbaImageData;
@@ -81,11 +82,11 @@ pub struct ScrollStitcher {
     /// Bottommost covered viewport coordinate (`>= 0`).
     max_y: i64,
     /// Most recently aligned frame at `cursor_y`.
-    last_frame: Vec<u8>,
+    last_frame: Arc<Vec<u8>>,
     /// Frame at `min_y`.
-    top_frame: Vec<u8>,
+    top_frame: Arc<Vec<u8>>,
     /// Frame at `max_y`.
-    bottom_frame: Vec<u8>,
+    bottom_frame: Arc<Vec<u8>>,
     frame_count: usize,
     mismatch_count: usize,
     last_stitch_edge: StitchEdge,
@@ -97,6 +98,7 @@ impl ScrollStitcher {
     pub fn new(first_frame: &RgbaImageData) -> Self {
         let mut strips = VecDeque::with_capacity(64);
         strips.push_back(first_frame.rgba.clone());
+        let initial_frame = Arc::new(first_frame.rgba.clone());
         Self {
             width: first_frame.size.width,
             frame_height: first_frame.size.height,
@@ -107,9 +109,9 @@ impl ScrollStitcher {
             cursor_y: 0,
             min_y: 0,
             max_y: 0,
-            last_frame: first_frame.rgba.clone(),
-            top_frame: first_frame.rgba.clone(),
-            bottom_frame: first_frame.rgba.clone(),
+            last_frame: Arc::clone(&initial_frame),
+            top_frame: Arc::clone(&initial_frame),
+            bottom_frame: initial_frame,
             frame_count: 1,
             mismatch_count: 0,
             last_stitch_edge: StitchEdge::Bottom,
@@ -542,7 +544,7 @@ impl ScrollStitcher {
         if let Some((delta_y, _mad)) = align_bidirectional(&ctx_last, min_dy, max_dy) {
             let new_y = self.cursor_y + delta_y;
             self.cursor_y = new_y;
-            copy_slice_into(&mut self.last_frame, &next.rgba);
+            copy_arc_into(&mut self.last_frame, &next.rgba);
 
             if new_y > self.max_y {
                 let add = (new_y - self.max_y) as u32;
@@ -572,7 +574,7 @@ impl ScrollStitcher {
             let zero_mad_bot = zero_shift_mad(&self.bottom_frame, &next.rgba, w, &region_bot);
             if zero_mad_bot < ZERO_SCROLL_MAD {
                 self.cursor_y = self.max_y;
-                copy_slice_into(&mut self.last_frame, &next.rgba);
+                self.last_frame = Arc::clone(&self.bottom_frame);
                 return ScrollAppendOutcome::NoScroll;
             }
             let ctx_bot = AlignCtx {
@@ -593,7 +595,7 @@ impl ScrollStitcher {
             let zero_mad_top = zero_shift_mad(&self.top_frame, &next.rgba, w, &region_top);
             if zero_mad_top < ZERO_SCROLL_MAD {
                 self.cursor_y = self.min_y;
-                copy_slice_into(&mut self.last_frame, &next.rgba);
+                self.last_frame = Arc::clone(&self.top_frame);
                 return ScrollAppendOutcome::NoScroll;
             }
             let ctx_top = AlignCtx {
@@ -612,7 +614,7 @@ impl ScrollStitcher {
         }
 
         if let Some((is_down, dy, _mad, footer_h)) = best_boundary {
-            copy_slice_into(&mut self.last_frame, &next.rgba);
+            copy_arc_into(&mut self.last_frame, &next.rgba);
             if is_down {
                 let new_y = self.max_y + i64::from(dy);
                 self.cursor_y = new_y;
@@ -694,7 +696,7 @@ impl ScrollStitcher {
         self.total_height += add_rows;
         self.max_y = new_max_y;
         self.last_stitch_edge = StitchEdge::Bottom;
-        copy_slice_into(&mut self.bottom_frame, next_rgba);
+        self.bottom_frame = Arc::clone(&self.last_frame);
         self.frame_count += 1;
 
         debug_assert_eq!(
@@ -725,7 +727,7 @@ impl ScrollStitcher {
         self.total_height += add_rows;
         self.min_y = new_min_y;
         self.last_stitch_edge = StitchEdge::Top;
-        copy_slice_into(&mut self.top_frame, next_rgba);
+        self.top_frame = Arc::clone(&self.last_frame);
         self.frame_count += 1;
 
         debug_assert_eq!(
@@ -745,6 +747,15 @@ impl ScrollStitcher {
 fn copy_slice_into(dst: &mut Vec<u8>, src: &[u8]) {
     dst.clear();
     dst.extend_from_slice(src);
+}
+
+/// Copies `src` into an `Arc<Vec<u8>>`, reusing the allocation in place when
+/// uniquely owned and cloning-on-write only when shared with a boundary frame.
+#[inline]
+fn copy_arc_into(dst: &mut Arc<Vec<u8>>, src: &[u8]) {
+    let vec = Arc::make_mut(dst);
+    vec.clear();
+    vec.extend_from_slice(src);
 }
 
 /// Maps destination pixel `dst` onto a source pixel in `[0, src)`.

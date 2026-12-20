@@ -157,7 +157,7 @@ impl MacRegionStream {
         let needs_scale =
             output_size.width != phys_rect.width || output_size.height != phys_rect.height;
 
-        let (tx, rx) = mpsc::sync_channel::<RawBgraSample>(3);
+        let (tx, rx) = mpsc::sync_channel::<RawBgraSample>(1);
         let stopped = Arc::new(AtomicBool::new(false));
         let output = StreamOutputDelegate::new(tx, Arc::clone(&stopped));
 
@@ -177,7 +177,7 @@ impl MacRegionStream {
                 flags: CMTimeFlags::Valid,
                 epoch: 0,
             });
-            config.setQueueDepth(5);
+            config.setQueueDepth(3);
             config.setShowsCursor(shows_cursor);
             config.setColorSpaceName(kCGColorSpaceSRGB);
 

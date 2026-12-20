@@ -147,7 +147,10 @@ impl ScrollHudState {
 
             state.exporting.set(false);
             match res {
-                Ok(Ok(())) => bridge.close_scroll(),
+                Ok(Ok(())) => {
+                    state.preview_src.set(None);
+                    bridge.close_scroll();
+                }
                 Ok(Err(err)) => {
                     tracing::error!(error = %err, "failed to copy scroll capture to clipboard");
                     let lang = bridge.current_language();
@@ -202,6 +205,7 @@ impl ScrollHudState {
             match res {
                 Ok(Ok(())) => {
                     tracing::info!(path = %path.display(), "saved scroll capture PNG");
+                    state.preview_src.set(None);
                     bridge.close_scroll();
                 }
                 Ok(Err(err)) => {

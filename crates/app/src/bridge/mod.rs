@@ -576,21 +576,17 @@ impl AppBridge {
             match result {
                 Ok(Ok((frames, windows))) => {
                     let frame_bytes: usize = frames.iter().map(|f| f.pixels.len()).sum();
-                    let session = CaptureSession {
-                        id: bridge.alloc_id(),
-                        mode,
-                        frames: Arc::new(frames),
-                        windows: Arc::new(windows),
-                    };
+                    let session =
+                        CaptureSession::from_frames(bridge.alloc_id(), mode, frames, Arc::new(windows));
                     let mem = apus_platform::process_memory_snapshot();
                     tracing::info!(
-                        displays = session.frames.len(),
+                        displays = session.display_count,
                         capture_ms = started.elapsed().as_millis(),
                         "capture snapshot ready for NSH overlay"
                     );
                     tracing::info!(
                         target: "apus::mem",
-                        displays = session.frames.len(),
+                        displays = session.display_count,
                         frame_buffers_mb = format_args!("{:.1}", frame_bytes as f64 / (1024.0 * 1024.0)),
                         phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
                         resident_mb = format_args!("{:.1}", mem.resident_mb),

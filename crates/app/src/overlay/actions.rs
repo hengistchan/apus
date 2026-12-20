@@ -34,7 +34,13 @@ impl OverlayController {
             PixelFormat::Rgba8,
             phys_rect,
         )?;
-        let shapes = self.annotations.get_untracked().shared_items();
+        let shapes: Vec<_> = self
+            .annotations
+            .get_untracked()
+            .shared_items()
+            .into_iter()
+            .map(|s| (*s).clone())
+            .collect();
         if !shapes.is_empty() {
             let origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
             composite_annotations_hybrid(
@@ -233,7 +239,13 @@ impl OverlayController {
         };
 
         let sel_rect = sel.rect();
-        let shapes = self.annotations.get_untracked().shared_items();
+        let shapes: Vec<_> = self
+            .annotations
+            .get_untracked()
+            .shared_items()
+            .into_iter()
+            .map(|s| (*s).clone())
+            .collect();
 
         // Reuse cached OCR results instantaneously when selection and annotations
         // are unchanged since the last recognition.
