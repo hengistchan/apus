@@ -7,6 +7,11 @@
     "activationPolicy": "accessory",
     "minimumVersion": "15.0"
   },
+  "windows": {
+    "minimumVersion": "10.0.19041",
+    "dpiAwareness": "perMonitorV2",
+    "trayOnly": true
+  },
   "application": {
     "quitMode": "explicit"
   },

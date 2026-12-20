@@ -166,9 +166,9 @@ impl SharedSettings {
 }
 
 fn default_config_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
     #[cfg(target_os = "macos")]
     {
+        let home = std::env::var("HOME").ok()?;
         Some(
             PathBuf::from(home)
                 .join("Library")
@@ -177,8 +177,14 @@ fn default_config_path() -> Option<PathBuf> {
                 .join("settings.conf"),
         )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
+        let appdata = std::env::var("APPDATA").ok()?;
+        Some(PathBuf::from(appdata).join("Apus").join("settings.conf"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let home = std::env::var("HOME").ok()?;
         Some(
             PathBuf::from(home)
                 .join(".config")

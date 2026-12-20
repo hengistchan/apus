@@ -21,6 +21,9 @@ pub mod update;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(target_os = "windows")]
+pub mod windows;
+
 pub use error::PlatformError;
 pub use export::{
     encode_rgba_to_png, encode_rgba_to_png_with_profile, encode_rgba_to_png_with_scale,
