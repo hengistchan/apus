@@ -101,9 +101,9 @@ export const BREW_COMMAND =
 
 export const REPO_URL = 'https://github.com/hengistchan/apus';
 export const RELEASE_ARM_URL =
-  'https://github.com/hengistchan/apus/releases/download/v0.1.0/Apus-0.1.0-arm64.dmg';
+  'https://github.com/hengistchan/apus/releases/download/v0.1.0/Apus-v0.1.0-macos-arm64.dmg';
 export const RELEASE_INTEL_URL =
-  'https://github.com/hengistchan/apus/releases/download/v0.1.0/Apus-0.1.0-x86_64.dmg';
+  'https://github.com/hengistchan/apus/releases/download/v0.1.0/Apus-v0.1.0-macos-x64.dmg';
 
 export const COPY: Record<Locale, Copy> = {
   en: {

@@ -168,7 +168,7 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
             type: 'callout',
             variant: 'tip',
             title: 'Direct DMG Downloads',
-            body: 'Prefer a standalone installer? Download Apus-0.1.0-arm64.dmg (Apple Silicon) or Apus-0.1.0-x86_64.dmg (Intel) directly from GitHub Releases and drag Apus.app into /Applications.',
+            body: 'Prefer a standalone installer? Download Apus-v0.1.0-macos-arm64.dmg (Apple Silicon) or Apus-v0.1.0-macos-x64.dmg (Intel) directly from GitHub Releases and drag Apus.app into /Applications.',
           },
         ],
       },
