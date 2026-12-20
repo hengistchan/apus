@@ -1,0 +1,97 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --bg: #fafafa;
+    --bg-elevated: #ffffff;
+    --bg-surface: rgba(0, 0, 0, 0.03);
+    --bg-glass: rgba(255, 255, 255, 0.72);
+    --border: rgba(0, 0, 0, 0.08);
+    --border-strong: rgba(0, 0, 0, 0.14);
+    --text-primary: #09090b;
+    --text-secondary: #52525b;
+    --text-muted: #71717a;
+    --accent: #09090b;
+    --accent-fg: #fafafa;
+    --badge-bg: rgba(9, 9, 11, 0.05);
+    --kbd-bg: #ffffff;
+    --kbd-border: rgba(0, 0, 0, 0.14);
+    --kbd-shadow: 0 1px 0 rgba(0, 0, 0, 0.1);
+  }
+
+  .dark {
+    --bg: #070709;
+    --bg-elevated: #101014;
+    --bg-surface: rgba(255, 255, 255, 0.035);
+    --bg-glass: rgba(14, 14, 18, 0.72);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.18);
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-muted: #71717a;
+    --accent: #f4f4f5;
+    --accent-fg: #09090b;
+    --badge-bg: rgba(255, 255, 255, 0.06);
+    --kbd-bg: #18181b;
+    --kbd-border: rgba(255, 255, 255, 0.16);
+    --kbd-shadow: 0 1px 0 rgba(0, 0, 0, 0.6);
+  }
+
+  html {
+    scroll-behavior: smooth;
+    background-color: var(--bg);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", system-ui, sans-serif;
+  }
+
+  body {
+    background-color: var(--bg);
+    color: var(--text-primary);
+    overflow-x: clip;
+  }
+}
+
+.glass-nav {
+  background-color: var(--bg-glass);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: 1px solid var(--border);
+}
+
+.surface-card {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.surface-subtle {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.macos-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.75rem;
+  height: 1.65rem;
+  padding: 0 0.45rem;
+  border-radius: 0.425rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text-primary);
+  background-color: var(--kbd-bg);
+  border: 1px solid var(--kbd-border);
+  box-shadow: var(--kbd-shadow);
+}
+
+.grid-backdrop {
+  background-image:
+    linear-gradient(to right, var(--border) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 70% 60% at 50% 0%, #000 40%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 70% 60% at 50% 0%, #000 40%, transparent 100%);
+}

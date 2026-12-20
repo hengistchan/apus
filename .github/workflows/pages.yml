@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'docs/**'
+      - 'website/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -19,28 +19,39 @@ concurrency:
 
 jobs:
   build:
-    name: Stage Static Site
+    name: Build Website
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: website/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: website
+        run: pnpm install --frozen-lockfile
+
+      - name: Build static site
+        working-directory: website
+        run: pnpm build
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
-
-      - name: Assemble static artifact
-        run: |
-          rm -rf _site
-          mkdir -p _site
-          cp -R docs/. _site/
-          # Exclude internal markdown planning notes from published Pages output
-          find _site -maxdepth 1 -type f -name '*.md' -delete
-          touch _site/.nojekyll
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: _site
+          path: website/dist
 
   deploy:
     name: Deploy to GitHub Pages
