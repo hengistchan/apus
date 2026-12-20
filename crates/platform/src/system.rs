@@ -5,6 +5,8 @@ use crate::error::PlatformError;
 
 #[cfg(target_os = "macos")]
 use crate::macos;
+#[cfg(target_os = "windows")]
+use crate::windows;
 
 /// Window title applied to the Screen Recording presentation effects overlay
 /// (click highlight ripples + Keystroke HUD) so `ScreenCaptureKit` includes it
@@ -31,7 +33,11 @@ pub fn process_memory_snapshot() -> ProcessMemorySnapshot {
             resident_mb: s.resident_mb,
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::system::process_memory_snapshot()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         ProcessMemorySnapshot::default()
     }
@@ -42,6 +48,8 @@ pub fn process_memory_snapshot() -> ProcessMemorySnapshot {
 pub fn reclaim_idle_memory() {
     #[cfg(target_os = "macos")]
     macos::reclaim_idle_memory();
+    #[cfg(target_os = "windows")]
+    windows::system::reclaim_idle_memory();
 }
 
 /// Schedules a debounced [`reclaim_idle_memory`] pass after heavy windows or
@@ -49,6 +57,8 @@ pub fn reclaim_idle_memory() {
 pub fn schedule_memory_relief() {
     #[cfg(target_os = "macos")]
     macos::schedule_memory_relief();
+    #[cfg(target_os = "windows")]
+    windows::system::schedule_memory_relief();
 }
 
 /// Enables routing Apple Vision OCR into an isolated `--vision-worker`
@@ -86,7 +96,11 @@ pub fn prefers_reduced_motion() -> bool {
     {
         macos::prefers_reduced_motion()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::system::prefers_reduced_motion()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         false
     }
@@ -102,7 +116,11 @@ pub fn prefers_reduced_transparency() -> bool {
     {
         macos::prefers_reduced_transparency()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::system::prefers_reduced_transparency()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         false
     }
@@ -155,7 +173,11 @@ pub fn open_url_in_browser(url: &str) -> Result<(), PlatformError> {
             .map_err(|e| PlatformError::Backend(format!("failed to open URL: {e}")))?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::system::open_url_in_browser(url)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Err(PlatformError::Unimplemented("open URL in browser"))
     }
@@ -171,7 +193,11 @@ pub fn open_file_in_default_app(path: &std::path::Path) -> Result<(), PlatformEr
             .map_err(|e| PlatformError::Backend(format!("failed to open file: {e}")))?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::system::open_file_in_default_app(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = path;
         Err(PlatformError::Unimplemented("open file in default app"))

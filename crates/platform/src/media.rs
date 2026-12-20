@@ -7,12 +7,16 @@ use crate::traits::PreviewFrame;
 use crate::macos;
 #[cfg(target_os = "macos")]
 use crate::traits::ImageFilterBackend as _;
+#[cfg(target_os = "windows")]
+use crate::windows;
 
 /// Lightweight audio player synchronized with the post-recording preview scrubber.
 #[derive(Debug)]
 pub struct PreviewAudioPlayer {
     #[cfg(target_os = "macos")]
     pub(crate) inner: macos::MacPreviewAudioPlayer,
+    #[cfg(target_os = "windows")]
+    pub(crate) inner: windows::WinPreviewAudioPlayer,
 }
 
 impl PreviewAudioPlayer {
@@ -24,7 +28,13 @@ impl PreviewAudioPlayer {
                 inner: macos::MacPreviewAudioPlayer::open(path)?,
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            Ok(Self {
+                inner: windows::WinPreviewAudioPlayer::open(path)?,
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = path;
             Err(PlatformError::Unimplemented("preview audio player"))
@@ -33,48 +43,48 @@ impl PreviewAudioPlayer {
 
     /// Starts or resumes playback at the configured rate.
     pub fn play(&self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.inner.play();
     }
 
     /// Pauses playback.
     pub fn pause(&self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.inner.pause();
     }
 
     /// Seeks playback to `ms` milliseconds.
     pub fn seek_ms(&self, ms: u64) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.inner.seek_ms(ms);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = ms;
     }
 
     /// Mutes or unmutes audio output.
     pub fn set_muted(&self, muted: bool) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.inner.set_muted(muted);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = muted;
     }
 
     /// Updates playback rate.
     pub fn set_rate(&self, rate: f32) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.inner.set_rate(rate);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = rate;
     }
 
     /// Returns the current playback position in milliseconds, or `None` if unavailable.
     #[must_use]
     pub fn current_time_ms(&self) -> Option<u64> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.inner.current_time_ms()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             None
         }
@@ -94,7 +104,11 @@ pub fn load_recording_preview_stream(
     {
         macos::recorder::load_recording_preview_stream(path, max_width, max_frames, on_frame)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::media::load_recording_preview_stream(path, max_width, max_frames, on_frame)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (path, max_width, max_frames, on_frame);
         Err(PlatformError::Unimplemented("recording preview decoding"))
@@ -112,7 +126,11 @@ pub fn load_recording_preview_frames(
     {
         macos::recorder::load_recording_preview_frames(path, max_width, max_frames)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::media::load_recording_preview_frames(path, max_width, max_frames)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (path, max_width, max_frames);
         Err(PlatformError::Unimplemented("recording preview decoding"))
@@ -162,7 +180,11 @@ pub fn export_mp4_to_gif(
     {
         macos::recorder::export_mp4_to_gif(src_mp4, dst_gif, options, cancel, on_progress)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::media::export_mp4_to_gif(src_mp4, dst_gif, options, cancel, on_progress)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (src_mp4, dst_gif, options, cancel, on_progress);
         Err(PlatformError::Unimplemented("MP4-to-GIF export"))
@@ -182,7 +204,11 @@ pub fn trim_recording(
     {
         macos::recorder::trim_recording(src_path, dst_path, format, start_ms, end_ms)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::media::trim_recording(src_path, dst_path, format, start_ms, end_ms)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (src_path, dst_path, format, start_ms, end_ms);
         Err(PlatformError::Unimplemented("recording trimming"))

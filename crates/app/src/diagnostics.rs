@@ -59,20 +59,30 @@ fn resolve_sentry_dsn() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Default local rolling log file path (`~/Library/Logs/Apus/apus.log` on macOS).
+/// Default local rolling log file path (`~/Library/Logs/Apus/apus.log` on macOS,
+/// `%LOCALAPPDATA%\Apus\Logs\apus.log` on Windows).
 #[must_use]
 pub fn log_file_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     #[cfg(target_os = "macos")]
     {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(home)
             .join("Library")
             .join("Logs")
             .join("Apus")
             .join("apus.log")
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
+        let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(local_app_data)
+            .join("Apus")
+            .join("Logs")
+            .join("apus.log")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(home)
             .join(".local")
             .join("state")

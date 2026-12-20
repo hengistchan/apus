@@ -113,3 +113,46 @@ jobs:
 
       - name: End-to-end release bundle, link, OCR worker, and memory verification
         run: ./scripts/verify-macos-e2e.sh
+
+  windows-workspace:
+    name: Workspace Check, Test & Package (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-workspace-windows
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Check workspace benchmark targets
+        run: cargo check --workspace --benches
+      - name: Verify apus-core has zero UI framework or OS dependencies
+        shell: pwsh
+        run: |
+          $tree = cargo tree -p apus-core | Out-String
+          Write-Host $tree
+          if ($tree -match 'nsh-|gpui|objc2|core-graphics|raw-window-handle') {
+            Write-Error "ERROR: apus-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
+            exit 1
+          }
+      - name: Verify apus-platform has zero UI framework dependencies
+        shell: pwsh
+        run: |
+          $tree = cargo tree -p apus-platform | Out-String
+          if ($tree -match 'nsh-|gpui') {
+            Write-Error "ERROR: apus-platform must not depend on NSH or GPUI UI framework crates."
+            exit 1
+          }
+      - name: Package Windows release archive
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apus-windows-x64
+          path: dist/windows/*.zip

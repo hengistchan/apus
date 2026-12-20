@@ -51,7 +51,16 @@ fn main() -> ExitCode {
         exit
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // Wired once `nsh-platform-windows` (v0.10.1+) is enabled in Cargo.toml.
+        tracing::error!(
+            "Apus Windows runner requires enabling nsh-platform-windows in crates/app/Cargo.toml"
+        );
+        ExitCode::FAILURE
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         tracing::error!("Apus NSH desktop runner currently supports macOS only");
         ExitCode::FAILURE

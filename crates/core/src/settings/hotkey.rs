@@ -528,23 +528,81 @@ impl Hotkey {
         hotkey.is_valid().then_some(hotkey)
     }
 
-    /// Compact macOS-style shortcut badge (e.g. `"⌘⇧X"`, `"⌥⇧R"`, `"F1"`).
+    /// Compact platform-appropriate shortcut badge (e.g. `"⌘⇧X"` on macOS,
+    /// `"Win+Shift+X"` / `"Ctrl+Shift+X"` on Windows).
     #[must_use]
     pub fn display_label(self) -> String {
-        let mut out = String::with_capacity(10);
+        #[cfg(target_os = "windows")]
+        {
+            self.display_label_windows()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut out = String::with_capacity(10);
+            if self.modifiers.cmd {
+                out.push('⌘');
+            }
+            if self.modifiers.ctrl {
+                out.push('⌃');
+            }
+            if self.modifiers.alt {
+                out.push('⌥');
+            }
+            if self.modifiers.shift {
+                out.push('⇧');
+            }
+            out.push_str(self.key.display_label());
+            out
+        }
+    }
+
+    /// Windows-style shortcut badge (e.g. `"Win+Shift+X"`, `"Ctrl+Shift+R"`, `"F1"`).
+    #[must_use]
+    pub fn display_label_windows(self) -> String {
+        let mut parts: Vec<&str> = Vec::with_capacity(5);
         if self.modifiers.cmd {
-            out.push('⌘');
+            parts.push("Win");
         }
         if self.modifiers.ctrl {
-            out.push('⌃');
+            parts.push("Ctrl");
         }
         if self.modifiers.alt {
-            out.push('⌥');
+            parts.push("Alt");
         }
         if self.modifiers.shift {
-            out.push('⇧');
+            parts.push("Shift");
         }
-        out.push_str(self.key.display_label());
-        out
+        parts.push(self.key.display_label());
+        parts.join("+")
+    }
+}
+
+#[cfg(test)]
+mod platform_label_tests {
+    use super::*;
+
+    #[test]
+    fn windows_display_label_formats_modifiers_with_plus() {
+        assert_eq!(
+            Hotkey::DEFAULT_CAPTURE.display_label_windows(),
+            "Win+Shift+X"
+        );
+        assert_eq!(
+            Hotkey::new(
+                HotkeyModifiers {
+                    cmd: false,
+                    ctrl: true,
+                    alt: false,
+                    shift: true,
+                },
+                HotkeyKey::R,
+            )
+            .display_label_windows(),
+            "Ctrl+Shift+R"
+        );
+        assert_eq!(
+            Hotkey::new(HotkeyModifiers::default(), HotkeyKey::F1).display_label_windows(),
+            "F1"
+        );
     }
 }

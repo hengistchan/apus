@@ -58,7 +58,23 @@ pub fn default_services() -> Result<PlatformServices, PlatformError> {
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        Ok(PlatformServices {
+            capturer: Arc::new(crate::windows::WinScreenCapturer::new()),
+            recorder: Arc::new(crate::windows::WinScreenRecorder::new()),
+            windows: Arc::new(crate::windows::WinWindowDetector),
+            ui_elements: Arc::new(crate::windows::WinUiElementDetector),
+            ocr: Arc::new(crate::windows::WinOcrEngine),
+            text_rasterizer: Arc::new(crate::windows::WinTextRasterizer),
+            clipboard: Arc::new(crate::windows::WinClipboardProvider),
+            permissions: Arc::new(crate::windows::WinPermissionChecker),
+            launch_at_login: Arc::new(crate::windows::WinLaunchAtLoginProvider),
+            input_monitor: Arc::new(crate::windows::WinInputActivityMonitor),
+        })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Err(PlatformError::Unimplemented(
             "platform backend not yet implemented for this OS",
@@ -80,6 +96,12 @@ pub fn system_locale() -> Option<String> {
             return Some(locale);
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(locale) = crate::windows::system::preferred_system_locale() {
+            return Some(locale);
+        }
+    }
     std::env::var("LC_ALL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -93,7 +115,11 @@ pub fn system_prefers_dark_mode() -> bool {
     {
         crate::macos::system_prefers_dark_mode()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::system::system_prefers_dark_mode()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         true
     }
