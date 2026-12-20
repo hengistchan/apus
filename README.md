@@ -1,68 +1,91 @@
 <div align="center">
 
+<img src="./docs/assets/icon-192.png" alt="Apus App Icon" width="96" height="96" />
+
 # Apus
 
 **Snap, record, annotate, extract text, and pin — in a blink.**
 
 An open-source, ultra-fast native desktop screenshot & screen recording app built with **Rust** and **Native Shell (NSH)**.<br/>
-Crafted for macOS 15+ today, architected cleanly for Windows, Linux, and future TSX extensibility.
+Crafted for **macOS 15+** today, architected cleanly for Windows, Linux, and future TSX extensibility.
 
-[English](./README.md) · [简体中文](./README.zh-CN.md)
+[![Version](https://img.shields.io/badge/version-v0.1.0-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
+[![macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181b.svg?style=flat-square&logo=apple&logoColor=white)](#quick-start)
+[![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.10-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#architecture)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6.svg?style=flat-square)](./LICENSE-MIT)
 
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE-MIT)
-[![Platform: macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181B.svg)](#quick-start)
-[![Built with Rust & NSH](https://img.shields.io/badge/Rust-NSH-orange.svg)](#architecture)
+**[English](./README.md)** · [简体中文](./README.zh-CN.md)
 
-<br/>
-
-<img src="./docs/assets/hero.jpg" alt="Apus — Snap, Record, Annotate & Pin at 120fps" width="860" />
+[Install](#-quick-start) · [Features](#-features) · [Shortcuts](#%EF%B8%8F-shortcuts) · [Memory & Performance](#-lean-by-design) · [Architecture](#%EF%B8%8F-architecture)
 
 </div>
 
 ---
 
-## Why Apus?
+## At a Glance
 
-Most capture tools either feel sluggish (Electron wrappers, heavy standalone editor windows) or lock everyday essentials like screen recording, scrolling capture, offline OCR, and floating pins behind paywalls.
+Apus lives quietly in your menu bar with **zero Dock clutter**. Hit one hotkey to freeze every monitor at native Retina sharpness or start a hardware-accelerated recording — without ever opening a heavy standalone editor window.
 
-**Apus** lives quietly in your menu bar with zero Dock clutter. Hit one hotkey to freeze every monitor at native Retina sharpness or start a hardware-accelerated MP4 / GIF screen recording. Snap to any window at 120fps, annotate with vector shapes or smooth Gaussian blur, stitch long scrolling pages, extract text with offline Apple Vision OCR, or pin a capture right on top of your workspace — all without ever leaving the screen you're working on.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🎬 Crash-Resilient 120fps Recording</strong><br/>
+      <code>SCStream</code> + <code>AVAssetWriter</code> fMP4 with 10s periodic fragments, H.264/HEVC at <strong>30/60/120 FPS</strong> (ProMotion), compact GIFs, audio &amp; mic, click ripples, and Keystroke HUD.
+    </td>
+    <td width="50%" valign="top">
+      <strong>🎯 Native Retina &amp; Smart Snap</strong><br/>
+      Per-display <code>ScreenCaptureKit</code> capture with Display P3 ICC export, 120fps window &amp; optional <code>AXUIElement</code> snap, and a GPU-rendered circular pixel loupe.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>✏️ Inline Toolbar &amp; 4-Way Redaction</strong><br/>
+      Compact frosted-glass capsule beneath your selection with vector shapes, step markers, IME-aware text, Gaussian blur &amp; mosaic (area or brush), and full Undo/Redo.
+    </td>
+    <td width="50%" valign="top">
+      <strong>📜 Scroll, Offline OCR &amp; Smart Pin</strong><br/>
+      Bidirectional scrolling capture with live side-pane preview, offline Apple Vision OCR in an isolated worker process, and 120fps cursor-anchored floating pins.
+    </td>
+  </tr>
+</table>
 
 ---
 
-## What It Does
+## ✨ Features
 
-### 🎬 Hardware-Accelerated Screen Recording (MP4 & GIF)
-Press `⌘⇧R` (or pick **Record Screen** from the menu bar) to select any window or region with Smart Snap and configure recording inline:
-- **MP4 (H.264 / HEVC) at 30 / 60 FPS**: Uses macOS 15+ `ScreenCaptureKit` (`SCStream` + `SCRecordingOutput`) for zero-copy hardware Media Engine encoding. Switch between universal **H.264** and compact high-clarity **HEVC** right in the setup bar.
-- **Crisp, Compact GIFs at 10 / 15 FPS**: GPU-side hardware downscaling with cursor capture, frame-delta dirty-rectangle compression, and Wu's Minimum-Variance + Oklab palette optimization keep GIFs sharp and lightweight.
-- **System Audio & Microphone**: Capture system audio (with automatic self-audio exclusion to prevent feedback loops) and toggle microphone input with progressive permission prompting.
-- **Presentation Overlays (Clicks & Keystrokes)**: Optional live animated click highlight ripples and an adaptive-width floating Keystroke HUD pill (capped at 80% of the recording region / 560px with smooth fade-out) recorded right into your MP4/GIF (honoring macOS Reduce Motion).
-- **Floating Recording HUD, Timeline Trim & Instant Preview**: A minimal floating pill shows live elapsed time and Stop (`■`) outside your capture region (press `⌘⇧R` again anytime to stop globally). Stopping opens a native preview modal with instant streaming Frame 0 playback, interactive **In/Out timeline Trim handles** (lossless MP4 Passthrough + GIF frame trimming), **Open in Player**, **Save to Disk (`⌘S`)**, **Copy to Clipboard (`⌘C`)**, or **Discard (`Esc`)**.
+### 🎬 Hardware-Accelerated Screen Recording (fMP4 & GIF)
+Press `⌘⇧R` (or choose **Record Screen** from the menu bar) to select any window or region with Smart Snap and configure recording inline:
+
+- **fMP4 (H.264 / HEVC) at 30 / 60 / 120 FPS**: Powered by macOS 15+ `ScreenCaptureKit` (`SCStream` + `AVAssetWriter`) with hardware Media Engine encoding and **ProMotion 120 FPS** support.
+- **Crash-Resilient Fragments & Error Telemetry**: Writes periodic 10s `moof` + `mdat` movie fragments so completed segments stay playable even after unexpected interruption. `SCStreamDelegate` captures unexpected stream errors, logs frame/audio drop counts, and surfaces non-fatal warnings directly in the preview modal alongside salvaged footage.
+- **Crisp, Compact GIFs (10 / 15 FPS)**: GPU-side downscaling with cursor capture, frame-delta dirty-rectangle compression, Lanczos-3 scaling, and Wu + Oklab palette optimization.
+- **System Audio, Microphone & Presentation Overlays**: Self-audio exclusion prevents feedback loops; optional click highlight ripples and an adaptive-width Keystroke HUD pill record cleanly into MP4/GIF (honoring macOS Reduce Motion).
+- **Floating HUD, Inline Trim & Instant Preview**: Minimal pill with elapsed timer and Stop (`■`) outside the capture region. Stopping opens a native preview modal with streaming Frame 0 playback, **In/Out timeline Trim handles** (lossless MP4 passthrough + GIF frame trimming), **Open in Player**, **Save (`⌘S`)**, **Copy (`⌘C`)**, or **Discard (`Esc`)**.
 
 ### 🎯 Instant Multi-Monitor Capture & Smart Snap
-- **Per-Display Retina Freeze**: Captures all connected displays in parallel via `ScreenCaptureKit` at each screen's native `backingScaleFactor` — no blurry scaling on mixed 1x/2x setups, no stale cursor baked in.
-- **120fps Window & UI-Element Snap**: Window geometry is snapshotted once at trigger time for zero-latency hovering. Enable optional Accessibility (`AXUIElement`) snap in Preferences for button-level precision — Apus degrades gracefully when it's off.
-- **GPU-Rendered Circular Pixel Loupe**: Anti-aliased circular magnifier with a high-contrast outer-black / inner-white reticle, monospace `#HEX (x, y)` readout, automatic 4-quadrant edge flipping, and one-key color copying (`C`).
+- **Per-Display Retina Freeze**: Captures every connected display in parallel via `ScreenCaptureKit` at its native `backingScaleFactor` — crisp on mixed 1x/2x setups, with Display P3 ICC profile preservation on PNG export.
+- **120fps Window & UI-Element Snap**: Window geometry is snapshotted once at trigger time for zero-latency hovering. Enable optional Accessibility (`AXUIElement`) snap in Preferences for button-level precision.
+- **Circular Pixel Loupe**: Anti-aliased magnifier with high-contrast outer-black / inner-white reticle, `#HEX (x, y)` readout, 4-quadrant auto-flip, and one-key copy (`C`).
 
 <div align="center">
   <img src="./docs/assets/smart-snap-loupe.png" alt="Apus Smart Snap and Circular Pixel Loupe" width="820" />
 </div>
 
-### ✏️ Lightweight Inline Toolbar & Full Annotation Suite
-No heavy standalone editor window. Everything sits in a compact frosted-glass capsule right beneath your selection — automatically flipping above or docking inside near screen edges, with customizable tool order in Preferences.
+### ✏️ Lightweight Inline Toolbar & Annotations
+No heavy standalone editor. Everything lives in a frosted-glass capsule right beneath your selection — auto-flipping near screen edges, with customizable tool order in Preferences.
+
+- **Vector & Text Tools**: Arrow, Rectangle, Ellipse, Line, Freehand Pen, Highlighter, Numbered Steps, IME-aware Text, and Spotlight cutouts — with secondary drag/resize editing and Undo/Redo (`⌘Z` / `⌘⇧Z`).
+- **4-Way Redaction**: Switch between pixelated mosaic and smooth Gaussian blur in both area-drag and freehand brush modes.
 
 <div align="center">
   <img src="./docs/assets/annotations-toolbar.png" alt="Apus Inline Frosted-Glass Toolbar and Annotations" width="820" />
 </div>
 
-- **Rich Vector & Text Annotations**: Arrow, Rectangle, Ellipse, Line, Freehand Pen, Highlighter, Numbered Step markers, IME-aware Text, and Spotlight cutouts — with preset colors, stroke widths (`S / M / L`), secondary drag/resize editing on committed shapes, and full Undo / Redo (`⌘Z` / `⌘⇧Z`).
-- **4-Way Redaction (Pixelate × Gaussian Blur, Area × Brush)**: Switch effortlessly between classic pixelated mosaic and smooth WeChat/Feishu-style Gaussian blur — either by dragging a region or painting freehand with a brush.
-
 ### 📜 Bidirectional Scrolling Screenshot
-Capture long web pages, chats, or code files seamlessly: `SCStream` streams live frames off the main thread while Apus's background `ScrollStitcher` aligns upward and downward scrolling automatically, then lets you save, copy, or pin the stitched result.
+Capture long web pages, chats, or code files seamlessly: `SCStream` streams frames off the main thread while `ScrollStitcher` aligns **upward and downward** scrolling automatically, with a live `O(1)` tail-window side preview pane and Lanczos-3 downsampling. Save, copy, or pin the stitched result in one click.
 
 ### 🔍 In-Selection Offline OCR
-Press `O` (or click **OCR**) to run Apple Vision (`VNRecognizeTextRequest`) completely offline in ~150ms. Text blocks light up directly on top of your frozen selection — click or drag-select across English, Simplified/Traditional Chinese, or code, and hit `⌘C` to copy.
+Press `O` to run Apple Vision (`VNRecognizeTextRequest`) completely offline. Text blocks highlight directly over your selection — click or drag-select across English, Simplified/Traditional Chinese, or code, and press `⌘C` to copy.
 
 <div align="center">
   <img src="./docs/assets/in-selection-ocr.png" alt="Apus In-Selection Offline OCR" width="820" />
@@ -70,117 +93,123 @@ Press `O` (or click **OCR**) to run Apple Vision (`VNRecognizeTextRequest`) comp
 
 ### 📌 Smart Pin-to-Screen
 Press `P` to float any capture as a borderless, always-on-top reference window:
-- **Cursor-Anchored 120fps Zoom**: Trackpad **two-finger pinch**, mouse scroll wheel, or drag any edge/corner with locked aspect ratio — smoothly anchored under your cursor without stutter.
-- **Opacity**: Hold `⌘ + Scroll` (or `[` / `]`) to dial transparency.
-- **Direct In-Pin OCR**: Press `O` on any floating pin to select and copy text straight off it.
-- **Clean Chrome**: Right-click or hover the minimal `⋯` pill for quick actions; double-click or press `Esc` to dismiss.
+- **Cursor-Anchored 120fps Zoom**: Two-finger pinch, scroll wheel, or drag any edge/corner with locked aspect ratio.
+- **Opacity Control**: `⌘ + Scroll` (or `[` / `]`) to dial transparency.
+- **In-Pin OCR**: Press `O` on any pin to select and copy text straight off it.
+- **Minimal Chrome**: Right-click or hover `⋯` for quick actions; double-click or `Esc` to dismiss.
 
-### ⚙️ Native macOS Preferences
-A clean, bilingual (English / 简体中文, auto-following macOS locale) Preferences window with dark & light modes, live global hotkey switching, toolbar customization, custom save directory picker, **Launch at Login (`SMAppService`)**, **in-app Update Check**, and progressive privacy permission controls.
-
-<div align="center">
-  <img src="./docs/assets/preferences-general.png" alt="Apus General Preferences" width="405" />
-  &nbsp;
-  <img src="./docs/assets/preferences-permissions.png" alt="Apus Permissions Preferences" width="405" />
-</div>
+### ⚡ Lean by Design
+Apus uses a 4-layer memory reclamation strategy so heavy captures never leave permanent bloat in your menu bar:
+1. **Bounded Caches**: Global NSH image cache capped at `64 MiB` (`256 MiB` default reduced), recording preview decode capped at `40 MiB` (`960px` max width), and on-demand GIF export (no speculative prebake).
+2. **Isolated OCR Worker**: Apple Vision runs in a dedicated `--vision-worker` subprocess that exits after 25s idle — keeping 50–140 MB of Espresso/BNNS weights out of the main process.
+3. **Explicit Eviction on Close**: Closing Overlay, Pin, Scroll, or Recording Preview drops backing buffers immediately and clears NSH's image cache via `nsh_core::image::budget().clear()`.
+4. **OS Page Reclamation**: Debounced `malloc_zone_pressure_relief(NULL, 0)` returns freed dirty pages back to macOS 550ms after teardown.
 
 ---
 
-## Shortcuts Cheat Sheet
+## ⌨️ Shortcuts
+
+<details>
+<summary><b>Click to expand shortcuts cheat sheet</b></summary>
+
+<br/>
 
 | Context | Action | Shortcut |
 | :--- | :--- | :--- |
-| **Global** | Freeze all displays & start screenshot | `⌘⇧X` *(customizable in Preferences)* |
-| **Global** | Select region & start screen recording | `⌘⇧R` *(customizable in Preferences)* |
+| **Global** | Freeze all displays & start screenshot | `⌘⇧X` *(customizable)* |
+| **Global** | Select region & start screen recording | `⌘⇧R` *(customizable)* |
 | **Capture Overlay** | Copy hovered pixel `#HEX` | `C` |
 | **Capture Overlay** | In-selection offline OCR | `O` |
 | **Capture Overlay** | Pin selection to screen | `P` |
 | **Capture Overlay** | Copy image (or selected OCR text) | `⌘C` / `Enter` |
 | **Capture Overlay** | Save PNG to default / custom folder | `⌘S` |
 | **Capture Overlay** | Undo / Redo annotation | `⌘Z` / `⌘⇧Z` |
-| **Capture Overlay** | Cancel while hovering, before the drag starts | `Right-click` |
+| **Capture Overlay** | Cancel while hovering before dragging | `Right-click` |
 | **Capture Overlay** | Exit OCR / cancel capture | `Esc` |
-| **Recording Preview** | Play / Pause preview | `Space` |
-| **Recording Preview** | Save recording / Copy file to clipboard | `⌘S` / `⌘C` |
+| **Recording Preview** | Play / Pause | `Space` |
+| **Recording Preview** | Step ±100ms / ±1s | `←` / `→` (`Shift` for ±1s) |
+| **Recording Preview** | Set In / Out trim bound | `[` / `]` |
+| **Recording Preview** | Save / Copy recording | `⌘S` / `⌘C` |
 | **Recording Preview** | Discard & close | `Esc` |
-| **Smart Pin** | Cursor-anchored zoom | Two-finger pinch / `Scroll` / drag edge |
+| **Smart Pin** | Cursor-anchored zoom | Pinch / `Scroll` / drag edge |
 | **Smart Pin** | Adjust opacity | `⌘ + Scroll` or `[` / `]` |
 | **Smart Pin** | Reset 100% scale & opacity | `0` |
-| **Smart Pin** | Open quick actions menu | `Right-click` |
+| **Smart Pin** | Quick actions menu | `Right-click` |
+
+</details>
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
-### Install via Homebrew (Recommended · macOS 15+)
+### Homebrew (Recommended · macOS 15+)
 ```bash
 brew tap hengistchan/apus https://github.com/hengistchan/apus
 brew trust hengistchan/apus   # required on Homebrew 7+
 brew install --cask apus
 ```
-To upgrade later:
+Upgrade anytime:
 ```bash
 brew upgrade --cask apus
 ```
 
 ### Build from Source
-- **macOS 15+** (Apple Silicon or Intel)
-- **Rust** toolchain (edition 2024)
+Requires **macOS 15+** (Apple Silicon or Intel) and **Rust** (edition 2024).
 
 ```bash
 git clone https://github.com/hengistchan/apus.git
 cd apus
 
-# Launch the menu-bar app
+# Launch menu-bar app
 cargo run -p apus-app
-```
 
-### Build a Standalone `.app` Bundle
-```bash
-# Produces target/bundle/Apus.app (LSUIElement menu-bar app + ad-hoc signing)
+# Or build a standalone signed .app bundle -> target/bundle/Apus.app
 ./scripts/bundle-macos.sh
 ```
 
-> **Tip on Permissions**: Apus only asks for **Screen Recording** on first capture. **Accessibility** (for UI-element Smart Snap) and **Microphone** (for voice recording) are completely opt-in and only requested when you turn them on.
+> **Progressive Permissions**: Only **Screen Recording** is requested on first capture. **Accessibility** (UI-element Smart Snap) and **Microphone** (voice recording) are strictly opt-in.
 
 ---
 
-## Architecture
+## 🏗️ Architecture
 
-Apus enforces a strict, clean crate DAG so platform backends stay isolated and domain logic stays 100% testable without a display server:
+Apus enforces a strict DAG so core logic stays 100% pure Rust and platform backends remain isolated:
 
 ```text
-nsh.json        # NSH v0.10.0 app manifest (overlay & screenSaver window level policy, accessory mode, TSX extension hook)
+nsh.json        # NSH v0.10.0 manifest (overlay/screenSaver levels, accessory mode, TSX hook)
 crates/
-├── core/       # Pure Rust domain logic (coords, Smart Snap, annotations, scroll stitching, GIF delta/quantizer, OCR/Pin state)
-├── platform/   # Cross-platform OS traits + macOS 15+ backend (ScreenCaptureKit, SCRecordingOutput, AVPlayer audio preview, objc2, Vision)
-└── app/        # Native Shell (NSH v0.10.0) Pure Rust views (overlay, pin, scroll, modular recording/preview, settings), shared icons.rs, AppBridge & nsh-testing UI tests
-scripts/
-└── bundle-macos.sh
+├── core/       # Pure Rust domain logic (coords, Smart Snap, annotations, scroll stitching, GIF quantizer, fMP4 box utils)
+├── platform/   # OS traits + macOS 15+ backend (ScreenCaptureKit, AVAssetWriter fMP4, AVPlayer preview, Vision worker, objc2)
+└── app/        # NSH v0.10.0 Pure Rust views (overlay, pin, scroll, recording/preview, settings), AppBridge & nsh-testing suites
+scripts/        # macOS bundling, signing, icon generation & E2E verification
 ```
 
-```bash
-# Run all unit tests + NSH headless UI tests
-cargo test --workspace
+<details>
+<summary><b>Development & Verification Commands</b></summary>
 
-# Check formatting, strict Clippy lints, benchmark targets & shell scripts
+```bash
+# Formatting, strict Clippy, unit + headless UI tests, benchmark targets
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo check --workspace --benches
 bash -n scripts/*.sh
 
-# Run Criterion benchmarks & release macOS hardware perf tests
+# Automated E2E memory profiling suite (Flows A–D)
+cargo test -p apus-app --test e2e_memory -- --nocapture --test-threads=1
+
+# Benchmarks & release hardware perf tests
 cargo bench -p apus-core
 cargo bench -p apus-app
 cargo test -p apus-platform --release -- --ignored --nocapture
 ```
 
-`apus-app` runs in Pure Rust mode on **Native Shell (NSH) 0.10.0** via `nsh-platform-macos` (AppKit + Core Animation + CoreText), with `apus_root()` (`crates/app/src/lib.rs`), `AppBridge` (`crates/app/src/bridge.rs`), and `nsh.json` structured so future TSX views or community extensions can bind cleanly via `#[native_module("apus/native")]` without rewriting core or platform code.
+</details>
 
-Want to contribute a **Windows** or **Linux** backend? All OS integrations sit behind clean traits in `crates/platform/src/traits.rs` — see [CONTRIBUTING.md](./CONTRIBUTING.md) and [AGENTS.md](./AGENTS.md).
+Want to contribute a **Windows** or **Linux** backend? All OS integrations live behind traits in [`crates/platform/src/traits.rs`](./crates/platform/src/traits.rs). See [CONTRIBUTING.md](./CONTRIBUTING.md) and [AGENTS.md](./AGENTS.md).
 
 ---
 
-## License
+## 📄 License
 
 Dual-licensed under either [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE), at your option.
