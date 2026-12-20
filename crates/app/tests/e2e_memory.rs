@@ -1040,6 +1040,7 @@ impl Component for FlowDComp {
             format: RecordingFormat::Mp4,
             duration_secs: 6,
             scale_factor: 2.0,
+            warning: None,
         }));
         let fin_err: Signal<Option<String>> = signal(None);
         let session_sig = bridge.recording_session_signal();

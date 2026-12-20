@@ -253,14 +253,14 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                         let result = blocking(move || {
                             let handle = rec_slot.lock().ok().and_then(|mut g| g.take());
                             match handle {
-                                Some(rec) => rec.stop(),
-                                None => Ok(PathBuf::new()),
+                                Some(rec) => rec.stop_with_warning(),
+                                None => Ok((PathBuf::new(), None)),
                             }
                         })
                         .await;
 
                         if active_session_id.get_untracked() != Some(my_session_id) {
-                            if let Ok(Ok(orphan)) = result
+                            if let Ok(Ok((orphan, _))) = result
                                 && !orphan.as_os_str().is_empty()
                             {
                                 let _ = std::fs::remove_file(orphan);
@@ -269,17 +269,26 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                         }
 
                         match result {
-                            Ok(Ok(path)) if !path.as_os_str().is_empty() => {
-                                tracing::info!(
-                                    path = %path.display(),
-                                    "screen recording finalized; opening NSH preview"
-                                );
+                            Ok(Ok((path, warning))) if !path.as_os_str().is_empty() => {
+                                if let Some(ref msg) = warning {
+                                    tracing::warn!(
+                                        path = %path.display(),
+                                        error = %msg,
+                                        "screen recording finalized with warning; opening salvaged NSH preview"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        path = %path.display(),
+                                        "screen recording finalized; opening NSH preview"
+                                    );
+                                }
                                 completed_recording.set(Some(CompletedRecording {
                                     session_id: my_session_id,
                                     temp_path: path,
                                     format,
                                     duration_secs,
                                     scale_factor,
+                                    warning,
                                 }));
                             }
                             Ok(Ok(_)) => {

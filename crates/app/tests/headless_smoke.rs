@@ -426,6 +426,7 @@ impl Component for RecordingPreviewFixture {
             format: RecordingFormat::Mp4,
             duration_secs: 4,
             scale_factor: 2.0,
+            warning: None,
         };
         recording_preview_content(rec, bridge)
     }
@@ -558,6 +559,7 @@ fn headless_recording_host_preview_transitions_emit_no_disposed_binding_errors()
                 format: RecordingFormat::Mp4,
                 duration_secs: 3,
                 scale_factor: 2.0,
+                warning: None,
             }));
             let fin_err: Signal<Option<String>> = signal(None);
             let session_sig = bridge.recording_session_signal();

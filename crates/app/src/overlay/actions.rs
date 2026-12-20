@@ -11,7 +11,7 @@ use apus_core::coords::LogicalPoint;
 use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
 use apus_core::ocr::{NormalizedTextBlock, OcrLayerState};
 use apus_core::pin::PinState;
-use apus_core::recording::{RecordingFormat, VideoCodec};
+use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 use apus_platform::{PermissionStatus, save_rgba_as_png_with_profile};
 use nsh_core::prelude::blocking;
 
@@ -392,26 +392,9 @@ impl OverlayController {
         });
     }
 
-    /// Toggles frame rate (`30/60` for MP4, `10/15` for GIF).
+    /// Cycles frame rate (`30/60/120` for MP4, `10/15` for GIF).
     pub fn toggle_recording_fps(&self) {
-        self.recording_options.update(|opt| {
-            opt.fps = match opt.format {
-                RecordingFormat::Mp4 => {
-                    if opt.fps >= 60 {
-                        30
-                    } else {
-                        60
-                    }
-                }
-                RecordingFormat::Gif => {
-                    if opt.fps >= 15 {
-                        10
-                    } else {
-                        15
-                    }
-                }
-            };
-        });
+        self.recording_options.update(RecordingOptions::cycle_fps);
     }
 
     /// Toggles system audio capture.

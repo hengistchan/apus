@@ -64,6 +64,8 @@ pub struct CompletedRecording {
     pub duration_secs: u64,
     /// Originating display's backing scale factor for crisp GIF downscaling.
     pub scale_factor: f64,
+    /// Optional non-fatal stream warning if recording was interrupted mid-session.
+    pub warning: Option<String>,
 }
 
 /// GIF resolution/quality preset selectable in the Preview modal.
@@ -370,7 +372,7 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
     let playback_rate = signal(1.0_f32);
     let decoding = signal(true);
     let exporting = signal(false);
-    let status_note: Signal<Option<String>> = signal(None);
+    let status_note: Signal<Option<String>> = signal(rec.warning.clone());
     let format = signal(rec.format);
     let gif_fps = signal(15u32);
     let gif_quality = signal(GifQualityPreset::default());
