@@ -110,7 +110,7 @@ capture_scene() {
   local pid=$!
 
   local wid=""
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 60); do
     if ! kill -0 "$pid" 2>/dev/null; then
       echo "error: scene '$scene' exited early" >&2
       return 1

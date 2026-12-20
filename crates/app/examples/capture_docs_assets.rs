@@ -84,7 +84,7 @@ impl Component for DocsSceneApp {
                 let mp4_path = std::env::temp_dir()
                     .join(format!("apus-docs-preview-{}.mp4", std::process::id()));
                 let _ =
-                    apus_platform::media::write_synthetic_mp4_fixture(&mp4_path, 960, 540, 90, 30);
+                    apus_platform::media::write_synthetic_mp4_fixture(&mp4_path, 960, 540, 30, 10);
                 let rec = CompletedRecording {
                     session_id: 1,
                     temp_path: mp4_path,

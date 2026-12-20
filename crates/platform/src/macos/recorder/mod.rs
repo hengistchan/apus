@@ -149,25 +149,92 @@ pub fn write_synthetic_mp4_fixture(
             }
             let stride = CVPixelBufferGetBytesPerRow(&pb);
             let base = CVPixelBufferGetBaseAddress(&pb).cast::<u8>();
-            let bar_x = ((frame_idx * 32) % width.max(1)) as usize;
+            let w_f = width.max(1) as f32;
+            let h_f = height.max(1) as f32;
+            let card_x0 = width as usize / 8;
+            let card_x1 = width as usize * 7 / 8;
+            let card_y0 = height as usize / 7;
+            let card_y1 = height as usize * 6 / 7;
+            let bar_x = (card_x0 + ((frame_idx as usize * 24) % (card_x1 - card_x0).max(1)))
+                .min(card_x1.saturating_sub(4));
             for y in 0..height as usize {
+                let ny = y as f32 / h_f;
                 let row = std::slice::from_raw_parts_mut(base.add(y * stride), width as usize * 4);
                 for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let in_bar = x >= bar_x && x < (bar_x + 96).min(width as usize);
-                    let checker = ((x / 32) + (y / 32)) % 2 == 0;
-                    if in_bar {
-                        px[0] = 240;
-                        px[1] = 120;
-                        px[2] = 40;
-                    } else if checker {
-                        px[0] = 36;
-                        px[1] = 38;
-                        px[2] = 42;
-                    } else {
-                        px[0] = 200;
-                        px[1] = 204;
-                        px[2] = 210;
+                    let nx = x as f32 / w_f;
+                    let glow =
+                        (1.0 - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4).max(0.0);
+                    let mut r = 10.0 + nx * 12.0 + glow * 16.0;
+                    let mut g = 14.0 + ny * 18.0 + glow * 46.0;
+                    let mut b = 26.0 + ny * 26.0 + glow * 88.0;
+
+                    let in_card = x >= card_x0 && x < card_x1 && y >= card_y0 && y < card_y1;
+                    if in_card {
+                        let border =
+                            x == card_x0 || x + 1 == card_x1 || y == card_y0 || y + 1 == card_y1;
+                        if border {
+                            r = 56.0;
+                            g = 189.0;
+                            b = 248.0;
+                        } else {
+                            r = 17.0 + ny * 8.0;
+                            g = 22.0 + ny * 12.0;
+                            b = 34.0 + ny * 16.0;
+                            let title_h = (height as usize / 14).max(16);
+                            if y < card_y0 + title_h {
+                                r = 24.0;
+                                g = 30.0;
+                                b = 44.0;
+                                let dy = y as i32 - (card_y0 + title_h / 2) as i32;
+                                for (dx_off, (cr, cg, cb)) in [
+                                    (22usize, (255.0, 95.0, 86.0)),
+                                    (42usize, (255.0, 189.0, 46.0)),
+                                    (62usize, (39.0, 201.0, 63.0)),
+                                ] {
+                                    let dx = x as i32 - (card_x0 + dx_off) as i32;
+                                    if dx * dx + dy * dy <= 36 {
+                                        r = cr;
+                                        g = cg;
+                                        b = cb;
+                                    }
+                                }
+                            } else {
+                                let code_top = card_y0 + title_h + 16;
+                                if y >= code_top {
+                                    let rel_y = y - code_top;
+                                    let line_idx = rel_y / 28;
+                                    let in_line = (rel_y % 28) < 10 && line_idx < 9;
+                                    if in_line {
+                                        let line_start = card_x0 + 36;
+                                        let line_len = 140 + ((line_idx * 97) % 340);
+                                        if x >= line_start && x < line_start + line_len {
+                                            if x < line_start + 74 {
+                                                r = 56.0;
+                                                g = 189.0;
+                                                b = 248.0;
+                                            } else if line_idx % 3 == 0 {
+                                                r = 125.0;
+                                                g = 211.0;
+                                                b = 252.0;
+                                            } else {
+                                                r = 203.0;
+                                                g = 213.0;
+                                                b = 225.0;
+                                            }
+                                        }
+                                    }
+                                }
+                                if x >= bar_x && x < bar_x + 4 {
+                                    r = 56.0;
+                                    g = 189.0;
+                                    b = 248.0;
+                                }
+                            }
+                        }
                     }
+                    px[0] = b.clamp(0.0, 255.0) as u8;
+                    px[1] = g.clamp(0.0, 255.0) as u8;
+                    px[2] = r.clamp(0.0, 255.0) as u8;
                     px[3] = 255;
                 }
             }
@@ -510,26 +577,97 @@ pub(crate) mod tests {
                 );
                 let stride = CVPixelBufferGetBytesPerRow(&pb);
                 let base = CVPixelBufferGetBaseAddress(&pb).cast::<u8>();
-                let bar_x = ((frame_idx * 32) % width) as usize;
+                let w_f = width.max(1) as f32;
+                let h_f = height.max(1) as f32;
+                let card_x0 = width as usize / 8;
+                let card_x1 = width as usize * 7 / 8;
+                let card_y0 = height as usize / 7;
+                let card_y1 = height as usize * 6 / 7;
+                let bar_x = (card_x0 + ((frame_idx as usize * 24) % (card_x1 - card_x0).max(1)))
+                    .min(card_x1.saturating_sub(4));
                 for y in 0..height as usize {
+                    let ny = y as f32 / h_f;
                     let row =
                         std::slice::from_raw_parts_mut(base.add(y * stride), width as usize * 4);
                     for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let in_bar = x >= bar_x && x < (bar_x + 96).min(width as usize);
-                        let checker = ((x / 32) + (y / 32)) % 2 == 0;
-                        if in_bar {
-                            px[0] = 240;
-                            px[1] = 120;
-                            px[2] = 40;
-                        } else if checker {
-                            px[0] = 36;
-                            px[1] = 38;
-                            px[2] = 42;
-                        } else {
-                            px[0] = 200;
-                            px[1] = 204;
-                            px[2] = 210;
+                        let nx = x as f32 / w_f;
+                        // Deep charcoal-navy macOS backdrop with subtle sky-blue ambient glow.
+                        let glow = (1.0 - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4)
+                            .max(0.0);
+                        let mut r = 10.0 + nx * 12.0 + glow * 16.0;
+                        let mut g = 14.0 + ny * 18.0 + glow * 46.0;
+                        let mut b = 26.0 + ny * 26.0 + glow * 88.0;
+
+                        let in_card = x >= card_x0 && x < card_x1 && y >= card_y0 && y < card_y1;
+                        if in_card {
+                            let border = x == card_x0
+                                || x + 1 == card_x1
+                                || y == card_y0
+                                || y + 1 == card_y1;
+                            if border {
+                                r = 56.0;
+                                g = 189.0;
+                                b = 248.0;
+                            } else {
+                                r = 17.0 + ny * 8.0;
+                                g = 22.0 + ny * 12.0;
+                                b = 34.0 + ny * 16.0;
+
+                                // Window title bar strip.
+                                let title_h = (height as usize / 14).max(16);
+                                if y < card_y0 + title_h {
+                                    r = 24.0;
+                                    g = 30.0;
+                                    b = 44.0;
+                                    let dy = y as i32 - (card_y0 + title_h / 2) as i32;
+                                    for (dx_off, (cr, cg, cb)) in [
+                                        (22usize, (255.0, 95.0, 86.0)),
+                                        (42usize, (255.0, 189.0, 46.0)),
+                                        (62usize, (39.0, 201.0, 63.0)),
+                                    ] {
+                                        let dx = x as i32 - (card_x0 + dx_off) as i32;
+                                        if dx * dx + dy * dy <= 36 {
+                                            r = cr;
+                                            g = cg;
+                                            b = cb;
+                                        }
+                                    }
+                                } else {
+                                    // Stylized code lines inside the floating card.
+                                    let rel_y = y - (card_y0 + title_h + 16);
+                                    let line_idx = rel_y / 28;
+                                    let in_line = (rel_y % 28) < 10 && line_idx < 9;
+                                    if in_line {
+                                        let line_start = card_x0 + 36;
+                                        let line_len = 140 + ((line_idx * 97) % 340);
+                                        if x >= line_start && x < line_start + line_len {
+                                            if x < line_start + 74 {
+                                                r = 56.0;
+                                                g = 189.0;
+                                                b = 248.0;
+                                            } else if line_idx % 3 == 0 {
+                                                r = 125.0;
+                                                g = 211.0;
+                                                b = 252.0;
+                                            } else {
+                                                r = 203.0;
+                                                g = 213.0;
+                                                b = 225.0;
+                                            }
+                                        }
+                                    }
+                                    // Subtle moving progress sweep so each frame is distinct.
+                                    if x >= bar_x && x < bar_x + 4 {
+                                        r = 56.0;
+                                        g = 189.0;
+                                        b = 248.0;
+                                    }
+                                }
+                            }
                         }
+                        px[0] = b.clamp(0.0, 255.0) as u8;
+                        px[1] = g.clamp(0.0, 255.0) as u8;
+                        px[2] = r.clamp(0.0, 255.0) as u8;
                         px[3] = 255;
                     }
                 }
