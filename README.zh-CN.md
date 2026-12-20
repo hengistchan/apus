@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/assets/icon-192.png" alt="Apus 应用图标" width="96" height="96" />
+<img src="./docs/assets/icon-192.png" alt="Apus 应用图标" width="84" height="84" />
 
 # Apus
 
@@ -17,6 +17,10 @@
 [English](./README.md) · **[简体中文](./README.zh-CN.md)**
 
 [安装](#-快速上手) · [核心能力](#-核心能力) · [快捷键](#%EF%B8%8F-快捷键速查) · [内存与性能](#-轻量克制的内存设计) · [架构](#%EF%B8%8F-架构概览)
+
+<br/>
+
+<img src="./docs/assets/hero.jpg" alt="Apus — 120fps 截图、录屏、标注与贴图" width="860" />
 
 </div>
 
@@ -62,6 +66,10 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 - **系统音频、麦克风与演示高亮**：自动排除应用自身音频杜绝啸叫；可选点击波纹高亮与自适应宽度按键回显（Keystroke HUD），自动遵循「减弱动态效果」。
 - **极简悬浮条、时间轴裁剪 & 录后即时预览**：录制中在选区外显示时长与停止（`■`）胶囊；停止后弹出原生预览窗，支持流式首帧秒开、**首尾裁剪手柄**（MP4 无损秒裁 / GIF 帧区间裁剪）、**用播放器打开**、**保存（`⌘S`）**、**复制（`⌘C`）**或**放弃（`Esc`）**。
 
+<div align="center">
+  <img src="./docs/assets/recording-preview.png" alt="Apus v0.1.0 录屏预览与时间轴裁剪" width="760" />
+</div>
+
 ### 🎯 瞬时多屏冻结与智能吸附
 - **多屏混合 DPI 原生高清**：并行抓取每块显示器的物理像素画面，自动适配 1x / 2x 混合缩放，导出 PNG 时保留 Display P3 ICC 色彩配置。
 - **120fps 窗口与控件级吸附**：触发瞬间缓存 Z-Order 几何信息，移动鼠标零延迟吸附；按需开启辅助功能权限后解锁 `AXUIElement` 控件级精准吸附。
@@ -97,6 +105,17 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 - **透明度调节**：`⌘ + 滚轮`（或 `[` / `]`）实时调整透明度。
 - **贴图内直接 OCR**：对桌面悬浮贴图按 `O` 即可选字复制。
 - **极简交互**：右键或悬停 `⋯` 展开微工具栏，双击或 `Esc` 关闭。
+
+<div align="center">
+  <img src="./docs/assets/smart-pin.png" alt="Apus v0.1.0 悬浮贴图" width="460" />
+</div>
+
+### ⚙️ macOS 原生偏好设置
+双语（简体中文 / English）原生偏好设置窗口，支持深浅色主题、全局快捷键热切换、工具栏自定义、sRGB / Display P3 色彩配置、保存目录选择、**登录时启动**、**应用内检查更新**与渐进式权限管理。
+
+<div align="center">
+  <img src="./docs/assets/preferences-general.png" alt="Apus v0.1.0 偏好设置" width="520" />
+</div>
 
 ### ⚡ 轻量克制的内存设计
 Apus 内置 4 层内存回收闭环，避免重操作后常驻内存虚高：

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/assets/icon-192.png" alt="Apus App Icon" width="96" height="96" />
+<img src="./docs/assets/icon-192.png" alt="Apus App Icon" width="84" height="84" />
 
 # Apus
 
@@ -17,6 +17,10 @@ Crafted for **macOS 15+** today, architected cleanly for Windows, Linux, and fut
 **[English](./README.md)** · [简体中文](./README.zh-CN.md)
 
 [Install](#-quick-start) · [Features](#-features) · [Shortcuts](#%EF%B8%8F-shortcuts) · [Memory & Performance](#-lean-by-design) · [Architecture](#%EF%B8%8F-architecture)
+
+<br/>
+
+<img src="./docs/assets/hero.jpg" alt="Apus — Snap, Record, Annotate & Pin at 120fps" width="860" />
 
 </div>
 
@@ -62,6 +66,10 @@ Press `⌘⇧R` (or choose **Record Screen** from the menu bar) to select any wi
 - **System Audio, Microphone & Presentation Overlays**: Self-audio exclusion prevents feedback loops; optional click highlight ripples and an adaptive-width Keystroke HUD pill record cleanly into MP4/GIF (honoring macOS Reduce Motion).
 - **Floating HUD, Inline Trim & Instant Preview**: Minimal pill with elapsed timer and Stop (`■`) outside the capture region. Stopping opens a native preview modal with streaming Frame 0 playback, **In/Out timeline Trim handles** (lossless MP4 passthrough + GIF frame trimming), **Open in Player**, **Save (`⌘S`)**, **Copy (`⌘C`)**, or **Discard (`Esc`)**.
 
+<div align="center">
+  <img src="./docs/assets/recording-preview.png" alt="Apus v0.1.0 Recording Preview & Timeline Trim" width="760" />
+</div>
+
 ### 🎯 Instant Multi-Monitor Capture & Smart Snap
 - **Per-Display Retina Freeze**: Captures every connected display in parallel via `ScreenCaptureKit` at its native `backingScaleFactor` — crisp on mixed 1x/2x setups, with Display P3 ICC profile preservation on PNG export.
 - **120fps Window & UI-Element Snap**: Window geometry is snapshotted once at trigger time for zero-latency hovering. Enable optional Accessibility (`AXUIElement`) snap in Preferences for button-level precision.
@@ -97,6 +105,17 @@ Press `P` to float any capture as a borderless, always-on-top reference window:
 - **Opacity Control**: `⌘ + Scroll` (or `[` / `]`) to dial transparency.
 - **In-Pin OCR**: Press `O` on any pin to select and copy text straight off it.
 - **Minimal Chrome**: Right-click or hover `⋯` for quick actions; double-click or `Esc` to dismiss.
+
+<div align="center">
+  <img src="./docs/assets/smart-pin.png" alt="Apus v0.1.0 Floating Smart Pin" width="460" />
+</div>
+
+### ⚙️ Native macOS Preferences
+Clean bilingual (English / 简体中文) Preferences with dark & light modes, live global hotkey switching, toolbar customization, Display P3 / sRGB color profile selector, custom save directory picker, **Launch at Login**, **in-app Update Check**, and progressive privacy permission controls.
+
+<div align="center">
+  <img src="./docs/assets/preferences-general.png" alt="Apus v0.1.0 Preferences" width="520" />
+</div>
 
 ### ⚡ Lean by Design
 Apus uses a 4-layer memory reclamation strategy so heavy captures never leave permanent bloat in your menu bar:
