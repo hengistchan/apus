@@ -685,9 +685,9 @@ pub(super) fn start_mp4_recording(
 }
 
 impl MacMp4Recording {
-    fn stop_stream_internal(&mut self) -> Result<(), PlatformError> {
+    fn stop_stream_internal(&mut self) -> Result<Option<String>, PlatformError> {
         if self.stopped.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return Ok(None);
         }
         let (stop_tx, stop_rx) = mpsc::channel::<Result<(), String>>();
         let stop_block = RcBlock::new(move |error: *mut NSError| {
@@ -801,22 +801,40 @@ impl MacMp4Recording {
                 )));
             }
         }
-        tracing::info!(
-            target: "apus::record",
-            written_video_frames = written_video,
-            dropped_video_frames = dropped_video,
-            dropped_audio_samples = dropped_audio,
-            stream_error = recorded_stream_err.as_deref().unwrap_or("none"),
-            "finalized SCStream + AVAssetWriter fMP4 recording"
-        );
-        Ok(())
+        let warning = if let Some(ref err_msg) = recorded_stream_err {
+            tracing::warn!(
+                target: "apus::record",
+                written_video_frames = written_video,
+                dropped_video_frames = dropped_video,
+                dropped_audio_samples = dropped_audio,
+                stream_error = %err_msg,
+                "finalized SCStream + AVAssetWriter fMP4 recording with stream error"
+            );
+            Some(format!("Recording interrupted: {err_msg}"))
+        } else {
+            tracing::info!(
+                target: "apus::record",
+                written_video_frames = written_video,
+                dropped_video_frames = dropped_video,
+                dropped_audio_samples = dropped_audio,
+                stream_error = "none",
+                "finalized SCStream + AVAssetWriter fMP4 recording"
+            );
+            None
+        };
+        Ok(warning)
     }
 }
 
 impl ActiveRecording for MacMp4Recording {
     fn stop(mut self: Box<Self>) -> Result<PathBuf, PlatformError> {
-        self.stop_stream_internal()?;
+        let _ = self.stop_stream_internal()?;
         Ok(self.output_path.clone())
+    }
+
+    fn stop_with_warning(mut self: Box<Self>) -> Result<(PathBuf, Option<String>), PlatformError> {
+        let warning = self.stop_stream_internal()?;
+        Ok((self.output_path.clone(), warning))
     }
 
     fn cancel(mut self: Box<Self>) {

@@ -163,6 +163,13 @@ pub trait ActiveRecording: Send {
     /// Stops recording, flushes the output file to disk, and returns its path.
     fn stop(self: Box<Self>) -> Result<PathBuf, PlatformError>;
 
+    /// Stops recording, flushes any salvaged output file to disk, and returns
+    /// `(path, warning)` where `warning` describes a non-fatal mid-recording
+    /// stream interruption (if one occurred).
+    fn stop_with_warning(self: Box<Self>) -> Result<(PathBuf, Option<String>), PlatformError> {
+        self.stop().map(|path| (path, None))
+    }
+
     /// Stops recording and deletes any partial output file.
     fn cancel(self: Box<Self>);
 }

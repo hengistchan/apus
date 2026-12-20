@@ -51,6 +51,7 @@ impl Component for BenchPreviewFixture {
             format: RecordingFormat::Mp4,
             duration_secs: 5,
             scale_factor: 2.0,
+            warning: None,
         };
         recording_preview_content(rec, bridge)
     }
