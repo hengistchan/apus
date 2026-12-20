@@ -10,6 +10,7 @@ export interface Copy {
     features: string;
     architecture: string;
     shortcuts: string;
+    docs: string;
     download: string;
     github: string;
   };
@@ -111,6 +112,7 @@ export const COPY: Record<Locale, Copy> = {
       features: 'Features',
       architecture: 'Architecture',
       shortcuts: 'Shortcuts',
+      docs: 'Docs',
       download: 'Download',
       github: 'GitHub',
     },
@@ -331,6 +333,7 @@ export const COPY: Record<Locale, Copy> = {
       features: '特性',
       architecture: '架构',
       shortcuts: '快捷键',
+      docs: '文档',
       download: '下载',
       github: 'GitHub',
     },

@@ -10,12 +10,14 @@ import {
   Moon,
   Pin,
   ScanText,
+  Search,
   ShieldCheck,
   Sparkles,
   Sun,
   Terminal,
   Video,
   Wand2,
+  ZoomIn,
 } from 'lucide-react';
 import {
   BREW_COMMAND,
@@ -27,6 +29,10 @@ import {
   type ShortcutTab,
   type StageKey,
 } from './i18n';
+import { DOCS_UI, DOC_ORDER, type DocSlug } from './docsData';
+import { DocsView } from './components/DocsView';
+import { LightboxModal, type LightboxImage } from './components/LightboxModal';
+import { SearchModal } from './components/SearchModal';
 
 const STAGE_ORDER: Array<{ key: StageKey; icon: typeof Sparkles }> = [
   { key: 'snap', icon: Sparkles },
@@ -44,14 +50,63 @@ function detectInitialLocale(): Locale {
   return lang.startsWith('zh') ? 'zh' : 'en';
 }
 
+function parseDocHash(): DocSlug | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.hash.match(/^#\/docs(?:\/([a-z0-9-]+))?/i);
+  if (!match) return null;
+  const raw = (match[1] || 'install') as DocSlug;
+  return DOC_ORDER.includes(raw) ? raw : 'install';
+}
+
 export default function App() {
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
   const [dark, setDark] = useState(true);
   const [stage, setStage] = useState<StageKey>('snap');
   const [shortcutTab, setShortcutTab] = useState<ShortcutTab>('global');
   const [copied, setCopied] = useState(false);
+  const [activeDoc, setActiveDoc] = useState<DocSlug | null>(parseDocHash);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
 
   const t = COPY[locale];
+  const docsUi = DOCS_UI[locale];
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setActiveDoc(parseDocHash());
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const navigateToDoc = (slug: DocSlug, sectionId?: string) => {
+    window.location.hash = `#/docs/${slug}`;
+    setActiveDoc(slug);
+    if (sectionId) {
+      window.setTimeout(() => {
+        document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const navigateHome = () => {
+    window.location.hash = '#/';
+    setActiveDoc(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   useEffect(() => {
     const root = document.documentElement;
@@ -83,7 +138,14 @@ export default function App() {
       {/* 1. Sticky Glass Nav */}
       <header className="glass-nav sticky top-0 z-50">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
-          <a href="#" className="flex items-center gap-2.5 font-semibold tracking-tight">
+          <a
+            href="#/"
+            onClick={(e) => {
+              e.preventDefault();
+              navigateHome();
+            }}
+            className="flex items-center gap-2.5 font-semibold tracking-tight"
+          >
             <img
               src="./assets/icon-64.png"
               alt="Apus"
@@ -92,25 +154,80 @@ export default function App() {
             <span className="text-[15px]">Apus</span>
           </a>
 
-          <nav className="hidden items-center gap-6 text-sm text-[var(--text-secondary)] md:flex">
-            <a href="#workflow" className="transition hover:text-[var(--text-primary)]">
+          <nav className="hidden items-center gap-5 text-sm text-[var(--text-secondary)] md:flex">
+            <a
+              href="#workflow"
+              onClick={() => {
+                if (activeDoc) setActiveDoc(null);
+              }}
+              className="transition hover:text-[var(--text-primary)]"
+            >
               {t.nav.workflow}
             </a>
-            <a href="#features" className="transition hover:text-[var(--text-primary)]">
+            <a
+              href="#features"
+              onClick={() => {
+                if (activeDoc) setActiveDoc(null);
+              }}
+              className="transition hover:text-[var(--text-primary)]"
+            >
               {t.nav.features}
             </a>
-            <a href="#architecture" className="transition hover:text-[var(--text-primary)]">
+            <a
+              href="#architecture"
+              onClick={() => {
+                if (activeDoc) setActiveDoc(null);
+              }}
+              className="transition hover:text-[var(--text-primary)]"
+            >
               {t.nav.architecture}
             </a>
-            <a href="#shortcuts" className="transition hover:text-[var(--text-primary)]">
+            <a
+              href="#shortcuts"
+              onClick={() => {
+                if (activeDoc) setActiveDoc(null);
+              }}
+              className="transition hover:text-[var(--text-primary)]"
+            >
               {t.nav.shortcuts}
             </a>
-            <a href="#download" className="transition hover:text-[var(--text-primary)]">
+            <a
+              href="#/docs/install"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateToDoc('install');
+              }}
+              className={`transition hover:text-[var(--text-primary)] ${
+                activeDoc ? 'font-medium text-[var(--text-primary)]' : ''
+              }`}
+            >
+              {t.nav.docs}
+            </a>
+            <a
+              href="#download"
+              onClick={() => {
+                if (activeDoc) setActiveDoc(null);
+              }}
+              className="transition hover:text-[var(--text-primary)]"
+            >
               {t.nav.download}
             </a>
           </nav>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              aria-label={docsUi.searchButton}
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{docsUi.searchButton}</span>
+              <kbd className="hidden rounded border border-[var(--border)] px-1 font-mono text-[10px] sm:inline">
+                ⌘K
+              </kbd>
+            </button>
+
             <a
               href={REPO_URL}
               target="_blank"
@@ -143,6 +260,15 @@ export default function App() {
       </header>
 
       <main>
+        {activeDoc ? (
+          <DocsView
+            slug={activeDoc}
+            locale={locale}
+            onNavigate={navigateToDoc}
+            onOpenImage={setLightboxImage}
+          />
+        ) : (
+        <>
         {/* 2. Hero + Interactive macOS Capture Stage */}
         <section className="relative overflow-hidden pt-16 pb-20 sm:pt-24 sm:pb-28">
           <div className="grid-backdrop pointer-events-none absolute inset-0 opacity-60" />
@@ -243,20 +369,35 @@ export default function App() {
                 </div>
 
                 {/* Stage Viewport */}
-                <div className="relative aspect-[16/10] w-full overflow-hidden bg-black/90">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxImage({
+                      src: activeStage.image,
+                      alt: activeStage.alt,
+                      caption: activeStage.caption,
+                    })
+                  }
+                  className="group relative block w-full bg-zinc-950/90 p-3 text-left sm:p-4"
+                  aria-label={docsUi.zoomHint}
+                >
                   <AnimatePresence mode="wait">
                     <motion.img
                       key={stage}
                       src={activeStage.image}
                       alt={activeStage.alt}
-                      initial={{ opacity: 0, scale: 1.015 }}
+                      initial={{ opacity: 0, scale: 1.01 }}
                       animate={{ opacity: 1, scale: 1 }}
                       exit={{ opacity: 0, scale: 0.99 }}
-                      transition={{ duration: 0.28, ease: 'easeOut' }}
-                      className="h-full w-full object-contain"
+                      transition={{ duration: 0.25, ease: 'easeOut' }}
+                      className="mx-auto h-auto max-h-[680px] w-full rounded-xl object-contain ring-1 ring-white/10"
                     />
                   </AnimatePresence>
-                </div>
+                  <span className="absolute right-6 bottom-6 inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-black/75 px-2.5 py-1 text-[11px] font-medium text-white opacity-0 backdrop-blur-sm transition group-hover:opacity-100">
+                    <ZoomIn className="h-3.5 w-3.5" />
+                    {docsUi.zoomHint}
+                  </span>
+                </button>
 
                 {/* Interactive frosted-glass toolbar switcher */}
                 <div className="border-t border-[var(--border)] p-4">
@@ -357,13 +498,27 @@ export default function App() {
                     {t.bento.cards.recording.desc}
                   </p>
                 </div>
-                <div className="border-t border-[var(--border)] bg-black/80">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxImage({
+                      src: './assets/recording-preview.png',
+                      alt: t.bento.cards.recording.title,
+                      caption: t.bento.cards.recording.desc,
+                    })
+                  }
+                  className="group relative block w-full border-t border-[var(--border)] bg-zinc-950/90 p-3 text-left"
+                  aria-label={docsUi.zoomHint}
+                >
                   <img
                     src="./assets/recording-preview.png"
                     alt={t.bento.cards.recording.title}
-                    className="h-64 w-full object-cover object-top sm:h-72"
+                    className="h-auto w-full rounded-lg object-contain ring-1 ring-white/10"
                   />
-                </div>
+                  <span className="absolute right-5 bottom-5 inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-black/75 px-2 py-1 text-[10px] font-medium text-white opacity-0 backdrop-blur-sm transition group-hover:opacity-100">
+                    <ZoomIn className="h-3 w-3" />
+                  </span>
+                </button>
               </article>
 
               {/* Side Card: Smart Pin */}
@@ -377,13 +532,27 @@ export default function App() {
                     {t.bento.cards.pin.desc}
                   </p>
                 </div>
-                <div className="border-t border-[var(--border)] bg-black/80">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxImage({
+                      src: './assets/smart-pin.png',
+                      alt: t.bento.cards.pin.title,
+                      caption: t.bento.cards.pin.desc,
+                    })
+                  }
+                  className="group relative block w-full border-t border-[var(--border)] bg-zinc-950/90 p-3 text-left"
+                  aria-label={docsUi.zoomHint}
+                >
                   <img
                     src="./assets/smart-pin.png"
                     alt={t.bento.cards.pin.title}
-                    className="h-64 w-full object-cover object-center sm:h-72"
+                    className="h-auto w-full rounded-lg object-contain ring-1 ring-white/10"
                   />
-                </div>
+                  <span className="absolute right-5 bottom-5 inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-black/75 px-2 py-1 text-[10px] font-medium text-white opacity-0 backdrop-blur-sm transition group-hover:opacity-100">
+                    <ZoomIn className="h-3 w-3" />
+                  </span>
+                </button>
               </article>
 
               {/* Row 2: 3 equal cards */}
@@ -397,13 +566,24 @@ export default function App() {
                     {t.bento.cards.snap.desc}
                   </p>
                 </div>
-                <div className="border-t border-[var(--border)] bg-black/80">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxImage({
+                      src: './assets/smart-snap-loupe.png',
+                      alt: t.bento.cards.snap.title,
+                      caption: t.bento.cards.snap.desc,
+                    })
+                  }
+                  className="group relative block w-full border-t border-[var(--border)] bg-zinc-950/90 p-3 text-left"
+                  aria-label={docsUi.zoomHint}
+                >
                   <img
                     src="./assets/smart-snap-loupe.png"
                     alt={t.bento.cards.snap.title}
-                    className="h-44 w-full object-cover"
+                    className="h-auto w-full rounded-lg object-contain ring-1 ring-white/10"
                   />
-                </div>
+                </button>
               </article>
 
               <article className="surface-card overflow-hidden rounded-2xl md:col-span-4">
@@ -416,13 +596,24 @@ export default function App() {
                     {t.bento.cards.annotate.desc}
                   </p>
                 </div>
-                <div className="border-t border-[var(--border)] bg-black/80">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxImage({
+                      src: './assets/annotations-toolbar.png',
+                      alt: t.bento.cards.annotate.title,
+                      caption: t.bento.cards.annotate.desc,
+                    })
+                  }
+                  className="group relative block w-full border-t border-[var(--border)] bg-zinc-950/90 p-3 text-left"
+                  aria-label={docsUi.zoomHint}
+                >
                   <img
                     src="./assets/annotations-toolbar.png"
                     alt={t.bento.cards.annotate.title}
-                    className="h-44 w-full object-cover"
+                    className="h-auto w-full rounded-lg object-contain ring-1 ring-white/10"
                   />
-                </div>
+                </button>
               </article>
 
               <article className="surface-card overflow-hidden rounded-2xl md:col-span-4">
@@ -435,13 +626,24 @@ export default function App() {
                     {t.bento.cards.ocr.desc}
                   </p>
                 </div>
-                <div className="border-t border-[var(--border)] bg-black/80">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxImage({
+                      src: './assets/in-selection-ocr.png',
+                      alt: t.bento.cards.ocr.title,
+                      caption: t.bento.cards.ocr.desc,
+                    })
+                  }
+                  className="group relative block w-full border-t border-[var(--border)] bg-zinc-950/90 p-3 text-left"
+                  aria-label={docsUi.zoomHint}
+                >
                   <img
                     src="./assets/in-selection-ocr.png"
                     alt={t.bento.cards.ocr.title}
-                    className="h-44 w-full object-cover"
+                    className="h-auto w-full rounded-lg object-contain ring-1 ring-white/10"
                   />
-                </div>
+                </button>
               </article>
 
               {/* Wide Card: Preferences */}
@@ -458,13 +660,24 @@ export default function App() {
                       {t.bento.cards.preferences.desc}
                     </p>
                   </div>
-                  <div className="border-t border-[var(--border)] bg-black/80 md:col-span-7 md:border-t-0 md:border-l">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLightboxImage({
+                        src: './assets/preferences-general.png',
+                        alt: t.bento.cards.preferences.title,
+                        caption: t.bento.cards.preferences.desc,
+                      })
+                    }
+                    className="group relative block w-full border-t border-[var(--border)] bg-zinc-950/90 p-3 text-left md:col-span-7 md:border-t-0 md:border-l"
+                    aria-label={docsUi.zoomHint}
+                  >
                     <img
                       src="./assets/preferences-general.png"
                       alt={t.bento.cards.preferences.title}
-                      className="h-64 w-full object-cover object-top"
+                      className="h-auto w-full rounded-lg object-contain ring-1 ring-white/10"
                     />
-                  </div>
+                  </button>
                 </div>
               </article>
             </div>
@@ -655,6 +868,8 @@ export default function App() {
             </div>
           </div>
         </section>
+        </>
+        )}
       </main>
 
       <footer className="border-t border-[var(--border)] py-8">
@@ -670,6 +885,19 @@ export default function App() {
           </a>
         </div>
       </footer>
+
+      <SearchModal
+        open={searchOpen}
+        locale={locale}
+        onClose={() => setSearchOpen(false)}
+        onSelect={navigateToDoc}
+      />
+
+      <LightboxModal
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+        closeLabel={docsUi.close}
+      />
     </div>
   );
 }
