@@ -379,35 +379,27 @@ pub(crate) mod tests {
         fps: i32,
         fragment_secs: Option<i64>,
     ) {
-        write_synthetic_video_opts(
-            path,
-            width,
-            height,
-            frames,
-            fps,
-            fragment_secs,
-            false,
-            false,
-        );
+        write_synthetic_mp4_with_snapshot(path, width, height, frames, fps, fragment_secs, None);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_synthetic_video_opts(
+    /// Writes a synthetic H.264 MP4 using `AVAssetWriter`. When `pre_finish_snapshot`
+    /// is provided, copies the in-progress file on disk right before calling
+    /// `markAsFinished` / `finishWritingWithCompletionHandler` to simulate a
+    /// sudden mid-recording crash (`SIGKILL` / power loss).
+    fn write_synthetic_mp4_with_snapshot(
         path: &Path,
         width: u32,
         height: u32,
         frames: u32,
         fps: i32,
         fragment_secs: Option<i64>,
-        use_mov: bool,
-        realtime: bool,
+        pre_finish_snapshot: Option<&Path>,
     ) {
         use objc2_av_foundation::{
             AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor,
-            AVAssetWriterStatus, AVFileTypeMPEG4, AVFileTypeQuickTimeMovie,
-            AVVideoAllowFrameReorderingKey, AVVideoCodecKey, AVVideoCompressionPropertiesKey,
-            AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey, AVVideoMaxKeyFrameIntervalKey,
-            AVVideoWidthKey,
+            AVAssetWriterStatus, AVFileTypeMPEG4, AVVideoAllowFrameReorderingKey, AVVideoCodecKey,
+            AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey,
+            AVVideoMaxKeyFrameIntervalKey, AVVideoWidthKey,
         };
         use objc2_core_foundation::CFRetained;
         use objc2_core_video::CVPixelBufferPool;
@@ -421,22 +413,18 @@ pub(crate) mod tests {
         // SAFETY: Standard `AVAssetWriter` setup on a test worker thread with
         // valid output settings and `CVPixelBufferPool` buffers.
         unsafe {
-            let file_type = if use_mov {
-                AVFileTypeQuickTimeMovie.expect("AVFileTypeQuickTimeMovie")
-            } else {
-                AVFileTypeMPEG4.expect("AVFileTypeMPEG4")
-            };
-            let writer = AVAssetWriter::assetWriterWithURL_fileType_error(&url, file_type)
-                .expect("AVAssetWriter should initialize");
+            let writer = AVAssetWriter::assetWriterWithURL_fileType_error(
+                &url,
+                AVFileTypeMPEG4.expect("AVFileTypeMPEG4"),
+            )
+            .expect("AVAssetWriter should initialize");
             if let Some(secs) = fragment_secs {
-                let frag = CMTime {
+                writer.setMovieFragmentInterval(CMTime {
                     value: secs,
                     timescale: 1,
                     flags: CMTimeFlags::Valid,
                     epoch: 0,
-                };
-                writer.setMovieFragmentInterval(frag);
-                writer.setInitialMovieFragmentInterval(frag);
+                });
             }
 
             let codec_key = AVVideoCodecKey.expect("AVVideoCodecKey");
@@ -476,7 +464,7 @@ pub(crate) mod tests {
                 AVMediaTypeVideo.expect("AVMediaTypeVideo"),
                 Some(&output_settings),
             );
-            input.setExpectsMediaDataInRealTime(realtime);
+            input.setExpectsMediaDataInRealTime(false);
 
             let px_key: &NSString =
                 &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString);
@@ -554,9 +542,21 @@ pub(crate) mod tests {
                     epoch: 0,
                 };
                 assert!(adaptor.appendPixelBuffer_withPresentationTime(&pb, pts));
-                if fragment_secs.is_some() && frame_idx % (fps.max(1) as u32) == 0 {
-                    std::thread::sleep(Duration::from_millis(15));
+            }
+
+            if let Some(snapshot_path) = pre_finish_snapshot {
+                // Allow the async VideoToolbox encoder & muxer queue to flush
+                // at least one fragment to disk before simulating a crash.
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 0 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
+                std::fs::copy(path, snapshot_path)
+                    .expect("copy in-progress fragmented mp4 snapshot");
             }
 
             input.markAsFinished();
@@ -653,86 +653,51 @@ pub(crate) mod tests {
         );
     }
 
-    fn top_level_mp4_boxes(bytes: &[u8]) -> Vec<String> {
-        let mut boxes = Vec::new();
-        let mut offset = 0usize;
-        while let Some(header) = bytes.get(offset..offset.saturating_add(8)) {
-            let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-            let fourcc = String::from_utf8_lossy(&header[4..8]).into_owned();
-            boxes.push(format!("{fourcc}({size32})"));
-            let next = match size32 {
-                0 => bytes.len(),
-                1 => {
-                    let Some(ext) = bytes.get(offset + 8..offset + 16) else {
-                        break;
-                    };
-                    let size64 = u64::from_be_bytes([
-                        ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
-                    ]);
-                    let Ok(len) = usize::try_from(size64) else {
-                        break;
-                    };
-                    if len < 16 {
-                        break;
-                    }
-                    let Some(end) = offset.checked_add(len) else {
-                        break;
-                    };
-                    if end > bytes.len() {
-                        break;
-                    }
-                    end
-                }
-                n if n < 8 => break,
-                n => {
-                    let Some(end) = offset.checked_add(n as usize) else {
-                        break;
-                    };
-                    if end > bytes.len() {
-                        break;
-                    }
-                    end
-                }
-            };
-            offset = next;
-        }
-        boxes
-    }
-
     #[test]
-    fn fragmented_mp4_contains_moof_and_trims_cleanly() {
+    fn fragmented_mp4_survives_interruption_and_trims_cleanly() {
         let pid = std::process::id();
         let dir = std::env::temp_dir();
         let src_mp4 = dir.join(format!("apus-fmp4-src-{pid}.mp4"));
+        let crash_snapshot = dir.join(format!("apus-fmp4-crash-{pid}.mp4"));
         let trimmed_mp4 = dir.join(format!("apus-fmp4-trimmed-{pid}.mp4"));
 
-        // 180 frames @ 15fps = 12.0s with 1s keyframes and 1s movie fragment interval.
-        write_synthetic_video_opts(&src_mp4, 320, 180, 180, 15, Some(1), false, false);
-        let bytes = std::fs::read(&src_mp4).expect("read fragmented mp4");
-        if !apus_core::recording::mp4_contains_moof_box(&bytes) {
-            let mov_file = dir.join(format!("apus-fmp4-mov-{pid}.mov"));
-            write_synthetic_video_opts(&mov_file, 320, 180, 180, 15, Some(1), true, false);
-            let mov_bytes = std::fs::read(&mov_file).expect("read mov");
-            let _ = std::fs::remove_file(&mov_file);
-            panic!(
-                "mp4(12s)={:?}, mov(12s)={:?}",
-                top_level_mp4_boxes(&bytes),
-                top_level_mp4_boxes(&mov_bytes),
-            );
-        }
+        // 60 frames @ 15fps = 4.0s with 1s movie fragment interval. Snapshot
+        // the file before `finishWriting` to verify crash-interrupted playback.
+        write_synthetic_mp4_with_snapshot(
+            &src_mp4,
+            320,
+            180,
+            60,
+            15,
+            Some(1),
+            Some(&crash_snapshot),
+        );
+
+        let mut recovered_frames = Vec::new();
+        let recovered_ms = load_recording_preview_stream(&crash_snapshot, 320, 30, |frame| {
+            recovered_frames.push(frame);
+            true
+        })
+        .expect("fragmented MP4 snapshot taken before finishWriting should still be playable");
+        assert!(
+            recovered_ms >= 900 && !recovered_frames.is_empty(),
+            "expected >= 900ms and decoded frames from interrupted fMP4, got duration_ms={recovered_ms}, frames={}",
+            recovered_frames.len()
+        );
 
         trim_recording(
             &src_mp4,
             &trimmed_mp4,
             apus_core::recording::RecordingFormat::Mp4,
             200,
-            1_800,
+            2_500,
         )
-        .expect("trim_recording should handle fragmented MP4 inputs");
+        .expect("trim_recording should handle movie-fragmented MP4 inputs");
         let trimmed_meta = std::fs::metadata(&trimmed_mp4).expect("trimmed mp4 metadata");
         assert!(trimmed_meta.len() > 0, "trimmed mp4 should be non-empty");
 
         let _ = std::fs::remove_file(&src_mp4);
+        let _ = std::fs::remove_file(&crash_snapshot);
         let _ = std::fs::remove_file(&trimmed_mp4);
     }
 }

@@ -305,9 +305,9 @@ pub(super) fn start_mp4_recording(
                     err.localizedDescription()
                 ))
             })?;
-        // Flush self-contained fMP4 fragments (`moof` + `mdat`) periodically so
-        // completed segments remain playable if the process crashes or is killed
-        // mid-recording, and finalization finishes without rewriting the file.
+        // Flush movie fragments periodically so completed segments remain
+        // playable if the process crashes or is unexpectedly killed
+        // mid-recording before `finishWritingWithCompletionHandler` runs.
         writer.setMovieFragmentInterval(CMTime {
             value: DEFAULT_MP4_FRAGMENT_INTERVAL_SECS,
             timescale: 1,
