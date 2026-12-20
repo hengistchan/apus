@@ -14,7 +14,7 @@ pub mod permissions;
 pub mod recorder;
 pub mod system;
 pub mod text;
-pub mod windows;
+pub mod window_detector;
 
 pub use accessibility::WinUiElementDetector;
 pub use capture::{WinRegionFrameStream, WinScreenCapturer};
@@ -26,4 +26,4 @@ pub use ocr::WinOcrEngine;
 pub use permissions::WinPermissionChecker;
 pub use recorder::{WinActiveRecording, WinScreenRecorder};
 pub use text::WinTextRasterizer;
-pub use windows::WinWindowDetector;
+pub use window_detector::WinWindowDetector;
