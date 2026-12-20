@@ -11,7 +11,9 @@ pub struct WinActiveRecording;
 
 impl ActiveRecording for WinActiveRecording {
     fn stop(self: Box<Self>) -> Result<PathBuf, PlatformError> {
-        Err(PlatformError::Unimplemented("windows screen recording stop"))
+        Err(PlatformError::Unimplemented(
+            "windows screen recording stop",
+        ))
     }
 
     fn cancel(self: Box<Self>) {}

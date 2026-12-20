@@ -19,9 +19,7 @@ impl ClipboardProvider for WinClipboardProvider {
     }
 
     fn write_text(&self, _text: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::Unimplemented(
-            "windows clipboard text write",
-        ))
+        Err(PlatformError::Unimplemented("windows clipboard text write"))
     }
 
     fn write_file_url(&self, _path: &Path) -> Result<(), PlatformError> {

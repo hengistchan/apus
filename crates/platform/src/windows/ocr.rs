@@ -15,6 +15,8 @@ impl OcrEngine for WinOcrEngine {
         _rgba: &[u8],
         _size: PhysicalSize,
     ) -> Result<Vec<OcrBlock>, PlatformError> {
-        Err(PlatformError::Unimplemented("windows OCR (Windows.Media.Ocr)"))
+        Err(PlatformError::Unimplemented(
+            "windows OCR (Windows.Media.Ocr)",
+        ))
     }
 }
