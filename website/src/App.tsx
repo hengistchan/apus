@@ -58,9 +58,30 @@ function parseDocHash(): DocSlug | null {
   return DOC_ORDER.includes(raw) ? raw : 'install';
 }
 
+function detectInitialDark(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const saved = window.localStorage.getItem('apus-theme');
+    if (saved === 'dark') return true;
+    if (saved === 'light') return false;
+  } catch {
+    // Ignore storage access errors in restricted browsing contexts.
+  }
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
+}
+
 export default function App() {
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
-  const [dark, setDark] = useState(true);
+  const [dark, setDark] = useState<boolean>(detectInitialDark);
+  const [hasThemeOverride, setHasThemeOverride] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const saved = window.localStorage.getItem('apus-theme');
+      return saved === 'dark' || saved === 'light';
+    } catch {
+      return false;
+    }
+  });
   const [stage, setStage] = useState<StageKey>('snap');
   const [shortcutTab, setShortcutTab] = useState<ShortcutTab>('global');
   const [copied, setCopied] = useState(false);
@@ -70,6 +91,29 @@ export default function App() {
 
   const t = COPY[locale];
   const docsUi = DOCS_UI[locale];
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || hasThemeOverride || !window.matchMedia) {
+      return;
+    }
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [hasThemeOverride]);
+
+  const toggleTheme = () => {
+    setDark((prev) => {
+      const next = !prev;
+      setHasThemeOverride(true);
+      try {
+        window.localStorage.setItem('apus-theme', next ? 'dark' : 'light');
+      } catch {
+        // Ignore storage write errors.
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     const onHashChange = () => {
@@ -249,7 +293,7 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setDark((prev) => !prev)}
+              onClick={toggleTheme}
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               aria-label="Toggle theme"
             >

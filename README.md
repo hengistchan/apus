@@ -16,7 +16,7 @@ Crafted for **macOS 15+** today, architected cleanly for Windows, Linux, and fut
 
 **[English](./README.md)** · [简体中文](./README.zh-CN.md)
 
-[Install](#-quick-start) · [Features](#-features) · [Shortcuts](#%EF%B8%8F-shortcuts) · [Memory & Performance](#-lean-by-design) · [Architecture](#%EF%B8%8F-architecture)
+[Website](https://apus.rivus.cc/) · [Install](#-quick-start) · [Features](#-features) · [Shortcuts](#%EF%B8%8F-shortcuts) · [Memory & Performance](#-lean-by-design) · [Architecture](#%EF%B8%8F-architecture)
 
 <br/>
 
