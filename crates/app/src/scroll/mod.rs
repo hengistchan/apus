@@ -330,6 +330,7 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                     // and only remount this subtree when `has_preview` or `scrollable`
                     // flips so rapid progress ticks update the image in place.
                     let scroll_ref_load = scroll_ref_well;
+                    let owner_load = nsh_core::prelude::Owner::current();
                     let img_el = view()
                         .relative()
                         .w(move || {
@@ -372,6 +373,9 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                                 move |_: &nsh_core::geometry::Size<
                                     nsh_core::geometry::DevicePixels,
                                 >| {
+                                    if !owner_load.is_live() {
+                                        return;
+                                    }
                                     if let Some(cur) = preview_src_sig.get_untracked() {
                                         settled_preview_src.set(Some(cur));
                                     }

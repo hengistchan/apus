@@ -142,9 +142,27 @@ impl PrefsState {
 
     /// Spawns a Preferences-scoped async task under the window-root [`Owner`].
     fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.owner.run(|| {
             drop(spawn(future));
         });
+    }
+
+    /// Releases background resources (global shortcut suspension guard and any
+    /// in-flight update download cancellation flag) during `Owner` teardown
+    /// without touching reactive signals whose owner is already `Disposing`.
+    pub(crate) fn cleanup_on_close(&self) {
+        let guard = self
+            .hotkey_suspension
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(guard);
+        if let Ok(cancel) = self.update_cancel.lock() {
+            cancel.store(true, Ordering::Release);
+        }
     }
 
     /// Switches the active Preferences tab and cancels any active hotkey recording.
@@ -202,7 +220,9 @@ impl PrefsState {
     /// Cancels an in-progress shortcut recording and restores global shortcuts
     /// automatically when the RAII [`ShortcutSuspensionGuard`] drops.
     pub(crate) fn cancel_recording_hotkey(&self) {
-        self.recording_target.set(None);
+        if self.owner.is_live() {
+            self.recording_target.set(None);
+        }
         let guard = self
             .hotkey_suspension
             .lock()
@@ -605,11 +625,14 @@ impl PrefsState {
 
     /// Cancels an active update download.
     pub(crate) fn cancel_update_install(&self) {
-        let next_seq = self.update_seq.get_untracked().wrapping_add(1);
-        self.update_seq.set(next_seq);
         if let Ok(guard) = self.update_cancel.lock() {
             guard.store(true, Ordering::Release);
         }
+        if !self.owner.is_live() {
+            return;
+        }
+        let next_seq = self.update_seq.get_untracked().wrapping_add(1);
+        self.update_seq.set(next_seq);
         if let UpdateCheckState::Downloading(info) = self.update_state.get_untracked() {
             self.update_state.set(UpdateCheckState::Available(info));
         }

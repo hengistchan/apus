@@ -116,6 +116,8 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
     let active_flag = Arc::new(AtomicBool::new(false));
     let started_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
+    let host_owner = nsh_core::prelude::Owner::current();
+
     // Synchronize platform `ScreenRecorder` lifecycle with `bridge.recording_session_signal()`.
     {
         let bridge_eff = bridge.clone();
@@ -195,7 +197,8 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                         let started = blocking(move || recorder.start_recording(request)).await;
                         match started {
                             Ok(Ok(handle)) => {
-                                if active_bg.load(Ordering::Acquire)
+                                if host_owner.is_live()
+                                    && active_bg.load(Ordering::Acquire)
                                     && active_session_id.get_untracked() == Some(my_session_id)
                                 {
                                     if let Ok(mut guard) = rec_slot.lock() {
@@ -207,13 +210,17 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                             }
                             Ok(Err(err)) => {
                                 tracing::error!(error = %err, "failed to start screen recording");
-                                if active_session_id.get_untracked() == Some(my_session_id) {
+                                if host_owner.is_live()
+                                    && active_session_id.get_untracked() == Some(my_session_id)
+                                {
                                     recording_error.set(Some(err.to_string()));
                                 }
                             }
                             Err(join_err) => {
                                 tracing::error!(error = %join_err, "recording startup task failed");
-                                if active_session_id.get_untracked() == Some(my_session_id) {
+                                if host_owner.is_live()
+                                    && active_session_id.get_untracked() == Some(my_session_id)
+                                {
                                     recording_error.set(Some(join_err.to_string()));
                                 }
                             }
@@ -259,7 +266,9 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                         })
                         .await;
 
-                        if active_session_id.get_untracked() != Some(my_session_id) {
+                        if !host_owner.is_live()
+                            || active_session_id.get_untracked() != Some(my_session_id)
+                        {
                             if let Ok(Ok((orphan, _))) = result
                                 && !orphan.as_os_str().is_empty()
                             {

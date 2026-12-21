@@ -90,6 +90,9 @@ impl PinController {
     }
 
     fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.owner.run(|| {
             drop(spawn(future));
         });
@@ -105,13 +108,17 @@ impl PinController {
         self.toast_seq.set(next_seq);
         self.toast.set(Some(message.into()));
 
+        if !self.owner.is_live() {
+            return;
+        }
+        let owner = self.owner;
         let toast_sig = self.toast;
         let seq_sig = self.toast_seq;
-        self.owner.run(|| {
+        owner.run(|| {
             drop(set_timeout(
                 Duration::from_millis(TOAST_AUTO_DISMISS_MS),
                 move || {
-                    if seq_sig.get_untracked() == next_seq {
+                    if owner.is_live() && seq_sig.get_untracked() == next_seq {
                         toast_sig.set(None);
                     }
                 },
@@ -212,13 +219,17 @@ impl PinController {
     fn schedule_zoom_log(&self, scale_pct: u32) {
         let next_seq = self.zoom_log_seq.get_untracked().wrapping_add(1);
         self.zoom_log_seq.set(next_seq);
+        if !self.owner.is_live() {
+            return;
+        }
+        let owner = self.owner;
         let seq_sig = self.zoom_log_seq;
         let pin_id = self.pin_id;
-        self.owner.run(|| {
+        owner.run(|| {
             drop(set_timeout(
                 Duration::from_millis(LIFECYCLE_SETTLE_MS),
                 move || {
-                    if seq_sig.get_untracked() == next_seq {
+                    if owner.is_live() && seq_sig.get_untracked() == next_seq {
                         tracing::info!(
                             target: "apus::pin",
                             pin_id,
@@ -232,6 +243,9 @@ impl PinController {
     }
 
     pub(super) fn sync_bounds_change(&self, bounds: LogicalRect) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.sync_from_layout(bounds.width, bounds.height);
         let new_origin = LogicalPoint::new(bounds.x, bounds.y);
         let moved = self.last_origin.get_untracked().is_some_and(|prev| {
@@ -241,13 +255,14 @@ impl PinController {
             self.last_origin.set(Some(new_origin));
             let next_seq = self.drag_log_seq.get_untracked().wrapping_add(1);
             self.drag_log_seq.set(next_seq);
+            let owner = self.owner;
             let seq_sig = self.drag_log_seq;
             let pin_id = self.pin_id;
-            self.owner.run(|| {
+            owner.run(|| {
                 drop(set_timeout(
                     Duration::from_millis(LIFECYCLE_SETTLE_MS),
                     move || {
-                        if seq_sig.get_untracked() == next_seq {
+                        if owner.is_live() && seq_sig.get_untracked() == next_seq {
                             tracing::info!(
                                 target: "apus::pin",
                                 pin_id,
@@ -356,13 +371,17 @@ impl PinController {
         self.double_click_seq.set(next_seq);
         self.double_click_armed.set(true);
 
+        if !self.owner.is_live() {
+            return;
+        }
+        let owner = self.owner;
         let armed_sig = self.double_click_armed;
         let seq_sig = self.double_click_seq;
-        self.owner.run(|| {
+        owner.run(|| {
             drop(set_timeout(
                 Duration::from_millis(DOUBLE_CLICK_ARM_MS),
                 move || {
-                    if seq_sig.get_untracked() == next_seq {
+                    if owner.is_live() && seq_sig.get_untracked() == next_seq {
                         armed_sig.set(false);
                     }
                 },

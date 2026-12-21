@@ -162,8 +162,8 @@ pub fn write_synthetic_mp4_fixture(
                 let row = std::slice::from_raw_parts_mut(base.add(y * stride), width as usize * 4);
                 for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let nx = x as f32 / w_f;
-                    let glow =
-                        (1.0 - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4).max(0.0);
+                    let glow = (1.0 - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4)
+                        .max(0.0);
                     let mut r = 10.0 + nx * 12.0 + glow * 16.0;
                     let mut g = 14.0 + ny * 18.0 + glow * 46.0;
                     let mut b = 26.0 + ny * 26.0 + glow * 88.0;
@@ -592,7 +592,8 @@ pub(crate) mod tests {
                     for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let nx = x as f32 / w_f;
                         // Deep charcoal-navy macOS backdrop with subtle sky-blue ambient glow.
-                        let glow = (1.0 - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4)
+                        let glow = (1.0
+                            - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4)
                             .max(0.0);
                         let mut r = 10.0 + nx * 12.0 + glow * 16.0;
                         let mut g = 14.0 + ny * 18.0 + glow * 46.0;
