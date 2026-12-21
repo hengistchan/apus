@@ -9,7 +9,7 @@
 基于 **Rust** 与 **Native Shell (NSH)** 打造的开源、原生极速桌面截图与录屏应用。<br/>
 为 **macOS 15+** 深度打磨，架构上已为 Windows / Linux 跨平台后端与未来 TSX 扩展做好准备。
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
+[![Version](https://img.shields.io/badge/version-v0.1.3-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181b.svg?style=flat-square&logo=apple&logoColor=white)](#快速上手)
 [![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.10-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#架构概览)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6.svg?style=flat-square)](./LICENSE-MIT)
@@ -67,7 +67,7 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 - **极简悬浮条、时间轴裁剪 & 录后即时预览**：录制中在选区外显示时长与停止（`■`）胶囊；停止后弹出原生预览窗，支持流式首帧秒开、**首尾裁剪手柄**（MP4 无损秒裁 / GIF 帧区间裁剪）、**用播放器打开**、**保存（`⌘S`）**、**复制（`⌘C`）**或**放弃（`Esc`）**。
 
 <div align="center">
-  <img src="./docs/assets/recording-preview.png" alt="Apus v0.1.0 录屏预览与时间轴裁剪" width="760" />
+  <img src="./docs/assets/recording-preview.png" alt="Apus v0.1.3 录屏预览与时间轴裁剪" width="760" />
 </div>
 
 ### 🎯 瞬时多屏冻结与智能吸附
@@ -107,14 +107,14 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 - **极简交互**：右键或悬停 `⋯` 展开微工具栏，双击或 `Esc` 关闭。
 
 <div align="center">
-  <img src="./docs/assets/smart-pin.png" alt="Apus v0.1.0 悬浮贴图" width="460" />
+  <img src="./docs/assets/smart-pin.png" alt="Apus v0.1.3 悬浮贴图" width="460" />
 </div>
 
 ### ⚙️ macOS 原生偏好设置
 双语（简体中文 / English）原生偏好设置窗口，支持深浅色主题、全局快捷键热切换、工具栏自定义、sRGB / Display P3 色彩配置、保存目录选择、**登录时启动**、**应用内检查更新**与渐进式权限管理。
 
 <div align="center">
-  <img src="./docs/assets/preferences-general.png" alt="Apus v0.1.0 偏好设置" width="520" />
+  <img src="./docs/assets/preferences-general.png" alt="Apus v0.1.3 偏好设置" width="520" />
 </div>
 
 ### ⚡ 轻量克制的内存设计
@@ -186,7 +186,7 @@ cargo run -p apus-app
 ./scripts/bundle-macos.sh
 ```
 
-> **渐进式权限**：首次截图或录屏仅请求**屏幕录制**权限；**辅助功能**（控件级智能吸附）与**麦克风**（录屏人声采集）均为按需开启。
+> **渐进式权限与持久化签名**：首次截图或录屏仅请求**屏幕录制**权限；**辅助功能**（控件级智能吸附）与**麦克风**（录屏人声采集）均为按需开启。自 `v0.1.3` 起发布包统一使用固定证书签名，授权一次后后续升级不再丢失权限；若从旧版（`<= v0.1.2`）升级遇到权限失效，只需在「偏好设置 → 权限」点击一键重置并重新注册，打开开关后重启 Apus 即可，无需手动删旧添新。
 
 ---
 

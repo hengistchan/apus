@@ -140,10 +140,10 @@ export const TRANSLATIONS = {
       sourceBundleTitle: '打包独立 Apus.app',
       permTitle: '渐进式隐私权限，按需开启',
       permBody:
-        '首次截屏或录屏时仅请求「屏幕录制」权限；「辅助功能」（控件级智能吸附）与「麦克风」（录屏人声）默认关闭，仅在你主动开启对应功能时才弹窗授权，绝不越权打扰。',
+        '首次截屏或录屏时仅请求「屏幕录制」权限；「辅助功能」与「麦克风」按需开启。自 v0.1.3 起发布包使用固定证书签名，授权后升级自动保留权限；偏好设置亦支持一键重置重注册与状态实时刷新。',
       updateTitle: '应用内检查更新 ↔ 浏览器闭环',
       updateBody:
-        '安装后可随时在 Apus 菜单栏点击「检查更新」（内置 macOS scutil --proxy 系统代理识别），自动检测 GitHub Releases 新版本，并通过浏览器下载 DMG 或终端执行 brew update && brew upgrade --cask hengistchan/apus/apus 一键升级。',
+        '安装后可随时在 Apus 菜单栏点击「检查更新」（内置 macOS 系统代理识别与 Ed25519 签名校验），支持应用内一键下载安装升级，也可通过 brew update && brew upgrade --cask hengistchan/apus/apus 更新。',
     },
     shortcuts: {
       eyebrow: '键盘优先',
@@ -349,10 +349,10 @@ export const TRANSLATIONS = {
       sourceBundleTitle: 'Build a standalone Apus.app bundle',
       permTitle: 'Progressive privacy permissions',
       permBody:
-        'Apus only asks for Screen Recording on your first capture. Accessibility (UI-element Smart Snap) and Microphone (voice recording) stay completely opt-in and are never requested until you enable them.',
+        'Apus only asks for Screen Recording on your first capture; Accessibility and Microphone stay strictly opt-in. Starting with v0.1.3, releases use a persistent signing certificate so macOS preserves permissions across future updates, with one-click reset & live status refresh in Preferences.',
       updateTitle: 'In-app Update Check ↔ Browser loop',
       updateBody:
-        'Use "Check for Updates" from the Apus menu bar anytime (with built-in macOS scutil --proxy awareness) to detect new GitHub Releases, then upgrade via browser DMG download or brew update && brew upgrade --cask hengistchan/apus/apus.',
+        'Use "Check for Updates" from the Apus menu bar anytime (with built-in macOS proxy awareness and Ed25519 signature verification) for one-click in-app updates, or upgrade via brew update && brew upgrade --cask hengistchan/apus/apus.',
     },
     shortcuts: {
       eyebrow: 'Keyboard-First',

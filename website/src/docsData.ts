@@ -128,8 +128,8 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
     group: 'quick-start',
     title: 'Install & Permissions',
     summary:
-      'Install Apus v0.1.0 on macOS 15+ via Homebrew Cask or signed DMG, and configure progressive Screen Recording and Accessibility permissions.',
-    badge: 'v0.1.0',
+      'Install Apus v0.1.3 on macOS 15+ via Homebrew Cask or signed DMG, and configure progressive Screen Recording and Accessibility permissions.',
+    badge: 'v0.1.3',
     sections: [
       {
         id: 'requirements',
@@ -162,13 +162,13 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
           {
             type: 'code',
             lang: 'bash',
-            code: 'brew tap hengistchan/apus https://github.com/hengistchan/apus\nbrew trust hengistchan/apus\nbrew install --cask apus',
+            code: 'brew tap hengistchan/apus https://github.com/hengistchan/apus\nbrew trust hengistchan/apus\nbrew install --cask apus\n\n# Upgrade later via Homebrew (or use Ed25519-verified in-app auto-update):\nbrew update && brew upgrade --cask hengistchan/apus/apus',
           },
           {
             type: 'callout',
             variant: 'tip',
             title: 'Direct DMG Downloads',
-            body: 'Prefer a standalone installer? Download Apus-v0.1.0-macos-arm64.dmg (Apple Silicon) or Apus-v0.1.0-macos-x64.dmg (Intel) directly from GitHub Releases and drag Apus.app into /Applications.',
+            body: 'Prefer a standalone installer? Download Apus-v0.1.3-macos-arm64.dmg (Apple Silicon) or Apus-v0.1.3-macos-x64.dmg (Intel) directly from GitHub Releases and drag Apus.app into /Applications.',
           },
         ],
       },
@@ -724,9 +724,9 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
             type: 'list',
             ordered: true,
             items: [
-              'Open System Settings → Privacy & Security → Screen & System Audio Recording.',
-              'Ensure Apus is toggled ON.',
-              'Quit and relaunch Apus so macOS applies the updated TCC grant.',
+              'Open Apus Preferences → Permissions and click “Reset & Re-register” (clears stale TCC records and automatically registers the current Apus.app — no manual remove/add needed).',
+              'Toggle Apus ON in System Settings → Privacy & Security (badges in Preferences refresh automatically).',
+              'Click Restart Apus to apply the updated grant. Starting with v0.1.3, releases use a persistent signing certificate so future updates preserve permissions automatically.',
             ],
           },
         ],
@@ -762,8 +762,8 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
     group: 'quick-start',
     title: '安装与权限',
     summary:
-      '在 macOS 15+ 上通过 Homebrew Cask 或签名 DMG 安装 Apus v0.1.0，并了解渐进式屏幕录制与辅助功能权限策略。',
-    badge: 'v0.1.0',
+      '在 macOS 15+ 上通过 Homebrew Cask 或签名 DMG 安装 Apus v0.1.3，并了解渐进式屏幕录制与辅助功能权限策略。',
+    badge: 'v0.1.3',
     sections: [
       {
         id: 'requirements',
@@ -796,13 +796,13 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
           {
             type: 'code',
             lang: 'bash',
-            code: 'brew tap hengistchan/apus https://github.com/hengistchan/apus\nbrew trust hengistchan/apus\nbrew install --cask apus',
+            code: 'brew tap hengistchan/apus https://github.com/hengistchan/apus\nbrew trust hengistchan/apus\nbrew install --cask apus\n\n# 后续升级（也支持在菜单栏「检查更新」中一键完成 Ed25519 验签自动升级）：\nbrew update && brew upgrade --cask hengistchan/apus/apus',
           },
           {
             type: 'callout',
             variant: 'tip',
             title: '直接下载 DMG 安装包',
-            body: '也可以前往 GitHub Releases 直接下载 Apus-0.1.0-arm64.dmg（Apple Silicon）或 Apus-0.1.0-x86_64.dmg（Intel），拖入 /Applications 即可使用。',
+            body: '也可以前往 GitHub Releases 直接下载 Apus-v0.1.3-macos-arm64.dmg（Apple Silicon）或 Apus-v0.1.3-macos-x64.dmg（Intel），拖入 /Applications 即可使用。',
           },
         ],
       },
@@ -1188,7 +1188,7 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: '当屏幕录制权限未开启或应用更新后 TCC 授权失效时，macOS 只会返回桌面壁纸。请前往「系统设置 → 隐私与安全性 → 录屏与系统录音」，确认 Apus 已开启后重启应用。',
+            text: '当屏幕录制权限未开启，或从旧版（<= v0.1.2）升级导致 TCC 授权失效时，macOS 只会返回桌面壁纸。打开「Apus 偏好设置 → 权限」点击「重置并重新注册权限」（会自动清理旧记录并注册当前 Apus.app，无需手动删旧添新），在系统设置中打开开关待状态自动变绿后点击「重启 Apus」即可。自 v0.1.3 起已启用固定证书签名，后续升级将自动保留权限。',
           },
         ],
       },

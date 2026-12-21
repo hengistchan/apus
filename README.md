@@ -9,7 +9,7 @@
 An open-source, ultra-fast native desktop screenshot & screen recording app built with **Rust** and **Native Shell (NSH)**.<br/>
 Crafted for **macOS 15+** today, architected cleanly for Windows, Linux, and future TSX extensibility.
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
+[![Version](https://img.shields.io/badge/version-v0.1.3-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181b.svg?style=flat-square&logo=apple&logoColor=white)](#quick-start)
 [![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.10-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#architecture)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6.svg?style=flat-square)](./LICENSE-MIT)
@@ -67,7 +67,7 @@ Press `⌘⇧R` (or choose **Record Screen** from the menu bar) to select any wi
 - **Floating HUD, Inline Trim & Instant Preview**: Minimal pill with elapsed timer and Stop (`■`) outside the capture region. Stopping opens a native preview modal with streaming Frame 0 playback, **In/Out timeline Trim handles** (lossless MP4 passthrough + GIF frame trimming), **Open in Player**, **Save (`⌘S`)**, **Copy (`⌘C`)**, or **Discard (`Esc`)**.
 
 <div align="center">
-  <img src="./docs/assets/recording-preview.png" alt="Apus v0.1.0 Recording Preview & Timeline Trim" width="760" />
+  <img src="./docs/assets/recording-preview.png" alt="Apus v0.1.3 Recording Preview & Timeline Trim" width="760" />
 </div>
 
 ### 🎯 Instant Multi-Monitor Capture & Smart Snap
@@ -107,14 +107,14 @@ Press `P` to float any capture as a borderless, always-on-top reference window:
 - **Minimal Chrome**: Right-click or hover `⋯` for quick actions; double-click or `Esc` to dismiss.
 
 <div align="center">
-  <img src="./docs/assets/smart-pin.png" alt="Apus v0.1.0 Floating Smart Pin" width="460" />
+  <img src="./docs/assets/smart-pin.png" alt="Apus v0.1.3 Floating Smart Pin" width="460" />
 </div>
 
 ### ⚙️ Native macOS Preferences
 Clean bilingual (English / 简体中文) Preferences with dark & light modes, live global hotkey switching, toolbar customization, Display P3 / sRGB color profile selector, custom save directory picker, **Launch at Login**, **in-app Update Check**, and progressive privacy permission controls.
 
 <div align="center">
-  <img src="./docs/assets/preferences-general.png" alt="Apus v0.1.0 Preferences" width="520" />
+  <img src="./docs/assets/preferences-general.png" alt="Apus v0.1.3 Preferences" width="520" />
 </div>
 
 ### ⚡ Lean by Design
@@ -186,7 +186,7 @@ cargo run -p apus-app
 ./scripts/bundle-macos.sh
 ```
 
-> **Progressive Permissions**: Only **Screen Recording** is requested on first capture. **Accessibility** (UI-element Smart Snap) and **Microphone** (voice recording) are strictly opt-in.
+> **Progressive Permissions & Persistent Signing**: Only **Screen Recording** is requested on first capture. **Accessibility** (UI-element Smart Snap) and **Microphone** (voice recording) are strictly opt-in. Starting with `v0.1.3`, releases are signed with a persistent certificate so macOS preserves grants across future updates. Upgrading from an older ad-hoc build (`<= v0.1.2`)? Open **Preferences → Permissions**, click **Reset & Re-register**, toggle the switches on (status updates automatically), and click **Restart Apus**.
 
 ---
 
