@@ -203,7 +203,7 @@ pub(crate) fn render_permissions_tab(state: PrefsState) -> AnyElement {
                     theme_sig,
                     move || state_reset.reset_permission_records(),
                 ))
-                .child(outline_button(
+                .child(primary_button(
                     "restart-app",
                     t.btn_restart_app,
                     false,

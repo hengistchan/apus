@@ -714,7 +714,9 @@ impl PrefsState {
         });
     }
 
-    /// Clears stale macOS TCC permission records for Apus.
+    /// Clears stale macOS TCC permission records for Apus and immediately
+    /// re-registers the current bundle so users do not have to manually remove
+    /// old entries and re-add Apus in System Settings.
     pub(crate) fn reset_permission_records(&self) {
         let lang = self.bridge.current_language();
         let t = strings(lang);
@@ -723,7 +725,21 @@ impl PrefsState {
             return;
         };
         match services.permissions.reset_permission_records() {
-            Ok(()) => self.status_note.set(Some(t.perm_reset_done.to_string())),
+            Ok(()) => {
+                // Re-register the current bundle with Screen Recording (and
+                // Accessibility if Smart Snap is enabled) right after clearing
+                // stale entries so System Settings displays the fresh app.
+                let _ = services.permissions.request_screen_recording();
+                if self
+                    .bridge
+                    .settings_signal()
+                    .get_untracked()
+                    .ui_element_snap
+                {
+                    let _ = services.permissions.request_accessibility();
+                }
+                self.status_note.set(Some(t.perm_reset_done.to_string()));
+            }
             Err(err) => self
                 .status_note
                 .set(Some(format!("{}: {err}", t.perm_reset_failed))),

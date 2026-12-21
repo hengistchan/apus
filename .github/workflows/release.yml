@@ -70,6 +70,7 @@ jobs:
 
       - name: Import signing certificate
         env:
+          APUS_REQUIRE_SIGNING: "1"
           APUS_SIGN_CERT_P12_BASE64: ${{ secrets.APUS_SIGN_CERT_P12_BASE64 }}
           APUS_SIGN_CERT_PASSWORD: ${{ secrets.APUS_SIGN_CERT_PASSWORD }}
         run: ./scripts/ci-import-signing-cert.sh
