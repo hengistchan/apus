@@ -178,6 +178,28 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
         }
     });
 
+    // Auto-refresh permission badges while the Permissions tab is open so users
+    // see grants immediately after toggling switches in macOS System Settings.
+    if bridge.services.is_some() {
+        let state_poll = state.clone();
+        let poll_owner = nsh_core::prelude::Owner::current();
+        drop(nsh_core::prelude::set_interval(
+            std::time::Duration::from_millis(1500),
+            move || {
+                if !poll_owner.is_live() {
+                    return;
+                }
+                if state_poll.active_tab.get_untracked() == PreferencesTab::Permissions
+                    && (!state_poll.screen_recording_granted.get_untracked()
+                        || !state_poll.accessibility_granted.get_untracked()
+                        || !state_poll.microphone_granted.get_untracked())
+                {
+                    state_poll.refresh_permission_statuses();
+                }
+            },
+        ));
+    }
+
     let theme_sig = bridge.theme_pref_signal();
     let active_tab_sig = state.active_tab;
     let state_keys = state.clone();

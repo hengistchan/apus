@@ -9,6 +9,10 @@ set -euo pipefail
 CERT_CN="Apus Self-Signed Code Signing"
 
 if [ -z "${APUS_SIGN_CERT_P12_BASE64:-}" ] || [ -z "${APUS_SIGN_CERT_PASSWORD:-}" ]; then
+    if [ "${APUS_REQUIRE_SIGNING:-0}" = "1" ]; then
+        echo "::error::Signing certificate secrets (APUS_SIGN_CERT_P12_BASE64 / APUS_SIGN_CERT_PASSWORD) are required for releases."
+        exit 1
+    fi
     echo "::warning::Signing certificate secrets are missing; falling back to ad-hoc signing (macOS permissions will reset on update)."
     exit 0
 fi
