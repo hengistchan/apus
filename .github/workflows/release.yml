@@ -110,11 +110,11 @@ jobs:
             "${DIST_DIR}/${DMG_NAME}"
 
           # 3. Ed25519-sign the updater ZIP (<zip>.sig, hex) for in-app updates
-          if [ -n "${APUS_UPDATE_PRIVATE_KEY:-}" ]; then
-            cargo run -q --release -p apus-platform --example update_sign -- sign "${DIST_DIR}/${ZIP_NAME}"
-          else
-            echo "::warning::APUS_UPDATE_PRIVATE_KEY is not set; in-app update signature skipped."
+          if [ -z "${APUS_UPDATE_PRIVATE_KEY:-}" ]; then
+            echo "::error::APUS_UPDATE_PRIVATE_KEY secret is required to sign release updates."
+            exit 1
           fi
+          cargo run -q --release -p apus-platform --example update_sign -- sign "${DIST_DIR}/${ZIP_NAME}"
 
           # 4. Stable, version-less aliases for the website's permanent download links
           cp "${DIST_DIR}/${DMG_NAME}" "${DIST_DIR}/Apus-macos-${ARCH}.dmg"
@@ -184,7 +184,7 @@ jobs:
             brew trust hengistchan/apus   # required on Homebrew 7+
             brew install --cask apus
             ```
-            To upgrade later: `brew upgrade --cask apus`
+            To upgrade later: `brew update && brew upgrade --cask hengistchan/apus/apus`
 
             ### Manual Downloads (macOS 15+)
             - **Apple Silicon (M1/M2/M3/M4)**: `Apus-${{ steps.release.outputs.tag }}-macos-arm64.dmg` (or `.zip`)
@@ -218,7 +218,8 @@ jobs:
             # Updater signature must be published and be 64 bytes of hex.
             SIG="$(curl -fsSL "${BASE}/Apus-${TAG}-macos-${ARCH}.zip.sig" || true)"
             if ! echo "$SIG" | grep -Eq '^[0-9a-f]{128}$'; then
-              echo "::warning::Updater signature missing or malformed for ${ARCH}; in-app update will be unavailable."
+              echo "::error::Updater signature missing or malformed for ${ARCH}."
+              exit 1
             fi
             # Permanent version-less download link must resolve for stable releases.
             if [ "${{ steps.release.outputs.prerelease }}" = "false" ]; then

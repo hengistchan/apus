@@ -641,7 +641,8 @@ impl PrefsState {
     /// Copies the Homebrew cask upgrade command to the system clipboard.
     pub(crate) fn copy_brew_upgrade(&self) {
         let lang = self.bridge.current_language();
-        self.bridge.copy_text("brew upgrade --cask apus");
+        self.bridge
+            .copy_text("brew update && brew upgrade --cask hengistchan/apus/apus");
         self.status_note
             .set(Some(strings(lang).updates_brew_copied.to_string()));
     }

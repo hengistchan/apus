@@ -143,7 +143,7 @@ export const TRANSLATIONS = {
         '首次截屏或录屏时仅请求「屏幕录制」权限；「辅助功能」（控件级智能吸附）与「麦克风」（录屏人声）默认关闭，仅在你主动开启对应功能时才弹窗授权，绝不越权打扰。',
       updateTitle: '应用内检查更新 ↔ 浏览器闭环',
       updateBody:
-        '安装后可随时在 Apus 菜单栏点击「检查更新」（内置 macOS scutil --proxy 系统代理识别），自动检测 GitHub Releases 新版本，并通过浏览器下载 DMG 或终端执行 brew upgrade --cask apus 一键升级。',
+        '安装后可随时在 Apus 菜单栏点击「检查更新」（内置 macOS scutil --proxy 系统代理识别），自动检测 GitHub Releases 新版本，并通过浏览器下载 DMG 或终端执行 brew update && brew upgrade --cask hengistchan/apus/apus 一键升级。',
     },
     shortcuts: {
       eyebrow: '键盘优先',
@@ -352,7 +352,7 @@ export const TRANSLATIONS = {
         'Apus only asks for Screen Recording on your first capture. Accessibility (UI-element Smart Snap) and Microphone (voice recording) stay completely opt-in and are never requested until you enable them.',
       updateTitle: 'In-app Update Check ↔ Browser loop',
       updateBody:
-        'Use "Check for Updates" from the Apus menu bar anytime (with built-in macOS scutil --proxy awareness) to detect new GitHub Releases, then upgrade via browser DMG download or brew upgrade --cask apus.',
+        'Use "Check for Updates" from the Apus menu bar anytime (with built-in macOS scutil --proxy awareness) to detect new GitHub Releases, then upgrade via browser DMG download or brew update && brew upgrade --cask hengistchan/apus/apus.',
     },
     shortcuts: {
       eyebrow: 'Keyboard-First',
