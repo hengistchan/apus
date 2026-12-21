@@ -212,7 +212,7 @@ pub fn write_synthetic_mp4_fixture(
                                                 r = 56.0;
                                                 g = 189.0;
                                                 b = 248.0;
-                                            } else if line_idx % 3 == 0 {
+                                            } else if line_idx.is_multiple_of(3) {
                                                 r = 125.0;
                                                 g = 211.0;
                                                 b = 252.0;
@@ -646,7 +646,7 @@ pub(crate) mod tests {
                                                 r = 56.0;
                                                 g = 189.0;
                                                 b = 248.0;
-                                            } else if line_idx % 3 == 0 {
+                                            } else if line_idx.is_multiple_of(3) {
                                                 r = 125.0;
                                                 g = 211.0;
                                                 b = 252.0;
