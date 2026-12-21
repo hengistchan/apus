@@ -72,7 +72,7 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "apus-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "apus-core",
  "apus-platform",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "apus-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "criterion",
  "thiserror",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "apus-platform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "apus-core",
  "block2",
