@@ -112,7 +112,9 @@ impl ScrollHudState {
     /// Stops the capture stream immediately and dismisses the Scroll Capture session.
     pub fn cancel_and_close(&self, bridge: &AppBridge) {
         self.pipeline.clear();
-        self.preview_src.set(None);
+        if self.owner.is_live() {
+            self.preview_src.set(None);
+        }
         bridge.close_scroll();
     }
 
