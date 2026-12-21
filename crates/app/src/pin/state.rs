@@ -90,8 +90,25 @@ impl PinController {
     }
 
     fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.owner.run(|| {
             drop(spawn(future));
+        });
+    }
+
+    fn set_timeout_in_window(&self, delay: Duration, f: impl FnOnce() + 'static) {
+        if !self.owner.is_live() {
+            return;
+        }
+        let owner = self.owner;
+        owner.run(|| {
+            drop(set_timeout(delay, move || {
+                if owner.is_live() {
+                    f();
+                }
+            }));
         });
     }
 
@@ -101,21 +118,19 @@ impl PinController {
 
     /// Displays a transient status toast that auto-dismisses after [`TOAST_AUTO_DISMISS_MS`].
     pub(crate) fn show_toast(&self, message: impl Into<String>) {
+        if !self.owner.is_live() {
+            return;
+        }
         let next_seq = self.toast_seq.get_untracked().wrapping_add(1);
         self.toast_seq.set(next_seq);
         self.toast.set(Some(message.into()));
 
         let toast_sig = self.toast;
         let seq_sig = self.toast_seq;
-        self.owner.run(|| {
-            drop(set_timeout(
-                Duration::from_millis(TOAST_AUTO_DISMISS_MS),
-                move || {
-                    if seq_sig.get_untracked() == next_seq {
-                        toast_sig.set(None);
-                    }
-                },
-            ));
+        self.set_timeout_in_window(Duration::from_millis(TOAST_AUTO_DISMISS_MS), move || {
+            if seq_sig.get_untracked() == next_seq {
+                toast_sig.set(None);
+            }
         });
     }
 
@@ -210,28 +225,29 @@ impl PinController {
     }
 
     fn schedule_zoom_log(&self, scale_pct: u32) {
+        if !self.owner.is_live() {
+            return;
+        }
         let next_seq = self.zoom_log_seq.get_untracked().wrapping_add(1);
         self.zoom_log_seq.set(next_seq);
         let seq_sig = self.zoom_log_seq;
         let pin_id = self.pin_id;
-        self.owner.run(|| {
-            drop(set_timeout(
-                Duration::from_millis(LIFECYCLE_SETTLE_MS),
-                move || {
-                    if seq_sig.get_untracked() == next_seq {
-                        tracing::info!(
-                            target: "apus::pin",
-                            pin_id,
-                            scale_pct,
-                            "pin_zoom_settled"
-                        );
-                    }
-                },
-            ));
+        self.set_timeout_in_window(Duration::from_millis(LIFECYCLE_SETTLE_MS), move || {
+            if seq_sig.get_untracked() == next_seq {
+                tracing::info!(
+                    target: "apus::pin",
+                    pin_id,
+                    scale_pct,
+                    "pin_zoom_settled"
+                );
+            }
         });
     }
 
     pub(super) fn sync_bounds_change(&self, bounds: LogicalRect) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.sync_from_layout(bounds.width, bounds.height);
         let new_origin = LogicalPoint::new(bounds.x, bounds.y);
         let moved = self.last_origin.get_untracked().is_some_and(|prev| {
@@ -243,23 +259,18 @@ impl PinController {
             self.drag_log_seq.set(next_seq);
             let seq_sig = self.drag_log_seq;
             let pin_id = self.pin_id;
-            self.owner.run(|| {
-                drop(set_timeout(
-                    Duration::from_millis(LIFECYCLE_SETTLE_MS),
-                    move || {
-                        if seq_sig.get_untracked() == next_seq {
-                            tracing::info!(
-                                target: "apus::pin",
-                                pin_id,
-                                x = new_origin.x,
-                                y = new_origin.y,
-                                w = bounds.width,
-                                h = bounds.height,
-                                "pin_drag_settled"
-                            );
-                        }
-                    },
-                ));
+            self.set_timeout_in_window(Duration::from_millis(LIFECYCLE_SETTLE_MS), move || {
+                if seq_sig.get_untracked() == next_seq {
+                    tracing::info!(
+                        target: "apus::pin",
+                        pin_id,
+                        x = new_origin.x,
+                        y = new_origin.y,
+                        w = bounds.width,
+                        h = bounds.height,
+                        "pin_drag_settled"
+                    );
+                }
             });
         }
     }
@@ -352,21 +363,19 @@ impl PinController {
     /// Briefly disables native `window_drag` after a single click so a follow-up
     /// double-click is delivered to `on_press` instead of `NSWindow::zoom:`.
     pub(crate) fn arm_double_click_window(&self) {
+        if !self.owner.is_live() {
+            return;
+        }
         let next_seq = self.double_click_seq.get_untracked().wrapping_add(1);
         self.double_click_seq.set(next_seq);
         self.double_click_armed.set(true);
 
         let armed_sig = self.double_click_armed;
         let seq_sig = self.double_click_seq;
-        self.owner.run(|| {
-            drop(set_timeout(
-                Duration::from_millis(DOUBLE_CLICK_ARM_MS),
-                move || {
-                    if seq_sig.get_untracked() == next_seq {
-                        armed_sig.set(false);
-                    }
-                },
-            ));
+        self.set_timeout_in_window(Duration::from_millis(DOUBLE_CLICK_ARM_MS), move || {
+            if seq_sig.get_untracked() == next_seq {
+                armed_sig.set(false);
+            }
         });
     }
 
@@ -379,7 +388,7 @@ impl PinController {
     /// Synchronizes [`PinState`] scale and OCR projection after an external
     /// edge/corner drag resize.
     pub(super) fn sync_from_layout(&self, width: f64, height: f64) {
-        if width <= 1.0 || height <= 1.0 {
+        if !self.owner.is_live() || width <= 1.0 || height <= 1.0 {
             return;
         }
         let live = LogicalSize::new(width, height);

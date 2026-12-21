@@ -96,6 +96,8 @@ pub struct AppBridge {
     preferences_window: Signal<Option<WindowRef>>,
     /// Live [`WindowRef`]s for open Smart Pin panels, used by the stuck-overlay watchdog.
     pin_windows: Signal<Vec<(u64, WindowRef)>>,
+    /// Root reactive [`Owner`] that owns all [`AppBridge`] signals.
+    owner: Owner,
 }
 
 /// RAII guard releasing [`AppBridge::capture_in_flight`] even if the capture task is cancelled.
@@ -268,6 +270,7 @@ impl AppBridge {
             shortcut_generation: Arc::new(AtomicU64::new(0)),
             preferences_window: signal(None),
             pin_windows: signal_with(Vec::new(), SignalEquals::Never),
+            owner: Owner::current(),
         }
     }
 
@@ -334,11 +337,15 @@ impl AppBridge {
         updated
     }
 
-    /// Spawns an async task under a detached NSH [`Owner`] so closing a transient
-    /// window (such as the capture overlay) never cancels post-close work like
-    /// clipboard writes, save dialogs, or OS permission prompts.
+    /// Spawns an async task under the root [`AppBridge`] [`Owner`] so closing a
+    /// transient window (such as the capture overlay) never cancels post-close
+    /// work like clipboard writes, save dialogs, or OS permission prompts, while
+    /// tearing down the root app cleanly cancels in-flight bridge tasks.
     pub fn spawn_detached(&self, future: impl std::future::Future<Output = ()> + 'static) {
-        Owner::detached().run(|| {
+        if !self.owner.is_live() {
+            return;
+        }
+        self.owner.run(|| {
             drop(spawn(future));
         });
     }
@@ -715,10 +722,16 @@ impl AppBridge {
         {
             return;
         }
+        if !self.owner.is_live() {
+            return;
+        }
         let bridge = self.clone();
         let tracker = Arc::new(Mutex::new(StuckOverlayTracker::default()));
-        Owner::detached().run(|| {
+        self.owner.run(|| {
             drop(set_interval(Duration::from_secs(5), move || {
+                if !bridge.owner.is_live() {
+                    return;
+                }
                 if bridge.pins.get_untracked().is_empty() {
                     if let Ok(mut t) = tracker.lock() {
                         t.reset();

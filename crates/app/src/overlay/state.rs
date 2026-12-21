@@ -220,6 +220,9 @@ impl OverlayController {
 
     /// Spawns an overlay-scoped async task under the window-root [`Owner`].
     pub(crate) fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.owner.run(|| {
             drop(spawn(future));
         });

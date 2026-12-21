@@ -162,8 +162,8 @@ pub fn write_synthetic_mp4_fixture(
                 let row = std::slice::from_raw_parts_mut(base.add(y * stride), width as usize * 4);
                 for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let nx = x as f32 / w_f;
-                    let glow =
-                        (1.0 - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4).max(0.0);
+                    let glow = (1.0 - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4)
+                        .max(0.0);
                     let mut r = 10.0 + nx * 12.0 + glow * 16.0;
                     let mut g = 14.0 + ny * 18.0 + glow * 46.0;
                     let mut b = 26.0 + ny * 26.0 + glow * 88.0;
@@ -212,7 +212,7 @@ pub fn write_synthetic_mp4_fixture(
                                                 r = 56.0;
                                                 g = 189.0;
                                                 b = 248.0;
-                                            } else if line_idx % 3 == 0 {
+                                            } else if line_idx.is_multiple_of(3) {
                                                 r = 125.0;
                                                 g = 211.0;
                                                 b = 252.0;
@@ -592,7 +592,8 @@ pub(crate) mod tests {
                     for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let nx = x as f32 / w_f;
                         // Deep charcoal-navy macOS backdrop with subtle sky-blue ambient glow.
-                        let glow = (1.0 - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4)
+                        let glow = (1.0
+                            - ((nx - 0.5) * (nx - 0.5) + (ny - 0.45) * (ny - 0.45)) * 2.4)
                             .max(0.0);
                         let mut r = 10.0 + nx * 12.0 + glow * 16.0;
                         let mut g = 14.0 + ny * 18.0 + glow * 46.0;
@@ -634,25 +635,28 @@ pub(crate) mod tests {
                                     }
                                 } else {
                                     // Stylized code lines inside the floating card.
-                                    let rel_y = y - (card_y0 + title_h + 16);
-                                    let line_idx = rel_y / 28;
-                                    let in_line = (rel_y % 28) < 10 && line_idx < 9;
-                                    if in_line {
-                                        let line_start = card_x0 + 36;
-                                        let line_len = 140 + ((line_idx * 97) % 340);
-                                        if x >= line_start && x < line_start + line_len {
-                                            if x < line_start + 74 {
-                                                r = 56.0;
-                                                g = 189.0;
-                                                b = 248.0;
-                                            } else if line_idx % 3 == 0 {
-                                                r = 125.0;
-                                                g = 211.0;
-                                                b = 252.0;
-                                            } else {
-                                                r = 203.0;
-                                                g = 213.0;
-                                                b = 225.0;
+                                    let code_top = card_y0 + title_h + 16;
+                                    if y >= code_top {
+                                        let rel_y = y - code_top;
+                                        let line_idx = rel_y / 28;
+                                        let in_line = (rel_y % 28) < 10 && line_idx < 9;
+                                        if in_line {
+                                            let line_start = card_x0 + 36;
+                                            let line_len = 140 + ((line_idx * 97) % 340);
+                                            if x >= line_start && x < line_start + line_len {
+                                                if x < line_start + 74 {
+                                                    r = 56.0;
+                                                    g = 189.0;
+                                                    b = 248.0;
+                                                } else if line_idx.is_multiple_of(3) {
+                                                    r = 125.0;
+                                                    g = 211.0;
+                                                    b = 252.0;
+                                                } else {
+                                                    r = 203.0;
+                                                    g = 213.0;
+                                                    b = 225.0;
+                                                }
                                             }
                                         }
                                     }

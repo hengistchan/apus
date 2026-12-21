@@ -610,3 +610,70 @@ fn headless_recording_host_preview_transitions_emit_no_disposed_binding_errors()
     );
     Ok(())
 }
+
+#[test]
+fn headless_preferences_closes_without_signal_after_dispose_panic()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nsh_core::prelude::*;
+
+    struct PrefsLifecycleFixture;
+
+    impl Component for PrefsLifecycleFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let bridge = AppBridge::headless(AppSettings {
+                language: LanguagePreference::English,
+                ..AppSettings::default()
+            });
+            bridge.open_preferences();
+            let open_sig = bridge.preferences_open_signal();
+            let bridge_close = bridge.clone();
+            let bridge_reopen = bridge.clone();
+
+            view()
+                .size_full()
+                .child(
+                    view()
+                        .test_id("test-close-preferences")
+                        .on_press(move |_: &PressEvent| bridge_close.close_preferences())
+                        .child(text("Close")),
+                )
+                .child(
+                    view()
+                        .test_id("test-reopen-preferences")
+                        .on_press(move |_: &PressEvent| bridge_reopen.open_preferences())
+                        .child(text("Reopen")),
+                )
+                .child(when(
+                    move || open_sig.get(),
+                    move || preferences_content(bridge.clone()),
+                ))
+                .child(when(
+                    move || !open_sig.get(),
+                    || view().size_full().test_id("preferences-closed-verified"),
+                ))
+        }
+    }
+
+    let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<PrefsLifecycleFixture>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    cfg.viewport =
+        nsh_core::prelude::size(nsh_core::prelude::px(640.0), nsh_core::prelude::px(576.0));
+    let mut app = nsh_testing::Headless::start(cfg)?;
+
+    app.wait_for("Apus Preferences")?;
+    // Closing Preferences unmounts `preferences_content` and runs its `cleanup`
+    // callback while its Owner is in `Lifecycle::Disposing`.
+    app.press("id:test-close-preferences")?;
+    app.wait_for("id:preferences-closed-verified")?;
+    // Reopening confirms the engine thread survived teardown without panicking
+    // and can cleanly mount and close Preferences a second time.
+    app.press("id:test-reopen-preferences")?;
+    app.wait_for("Apus Preferences")?;
+    app.press("id:test-close-preferences")?;
+    app.wait_for("id:preferences-closed-verified")?;
+    Ok(())
+}

@@ -57,6 +57,9 @@ impl ScrollHudState {
     }
 
     fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.owner.run(|| {
             drop(spawn(future));
         });
@@ -109,7 +112,9 @@ impl ScrollHudState {
     /// Stops the capture stream immediately and dismisses the Scroll Capture session.
     pub fn cancel_and_close(&self, bridge: &AppBridge) {
         self.pipeline.clear();
-        self.preview_src.set(None);
+        if self.owner.is_live() {
+            self.preview_src.set(None);
+        }
         bridge.close_scroll();
     }
 
