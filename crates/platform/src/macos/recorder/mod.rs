@@ -635,25 +635,28 @@ pub(crate) mod tests {
                                     }
                                 } else {
                                     // Stylized code lines inside the floating card.
-                                    let rel_y = y - (card_y0 + title_h + 16);
-                                    let line_idx = rel_y / 28;
-                                    let in_line = (rel_y % 28) < 10 && line_idx < 9;
-                                    if in_line {
-                                        let line_start = card_x0 + 36;
-                                        let line_len = 140 + ((line_idx * 97) % 340);
-                                        if x >= line_start && x < line_start + line_len {
-                                            if x < line_start + 74 {
-                                                r = 56.0;
-                                                g = 189.0;
-                                                b = 248.0;
-                                            } else if line_idx.is_multiple_of(3) {
-                                                r = 125.0;
-                                                g = 211.0;
-                                                b = 252.0;
-                                            } else {
-                                                r = 203.0;
-                                                g = 213.0;
-                                                b = 225.0;
+                                    let code_top = card_y0 + title_h + 16;
+                                    if y >= code_top {
+                                        let rel_y = y - code_top;
+                                        let line_idx = rel_y / 28;
+                                        let in_line = (rel_y % 28) < 10 && line_idx < 9;
+                                        if in_line {
+                                            let line_start = card_x0 + 36;
+                                            let line_len = 140 + ((line_idx * 97) % 340);
+                                            if x >= line_start && x < line_start + line_len {
+                                                if x < line_start + 74 {
+                                                    r = 56.0;
+                                                    g = 189.0;
+                                                    b = 248.0;
+                                                } else if line_idx.is_multiple_of(3) {
+                                                    r = 125.0;
+                                                    g = 211.0;
+                                                    b = 252.0;
+                                                } else {
+                                                    r = 203.0;
+                                                    g = 213.0;
+                                                    b = 225.0;
+                                                }
                                             }
                                         }
                                     }
