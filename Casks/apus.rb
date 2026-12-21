@@ -14,9 +14,9 @@ cask "apus" do
 
   app "Apus.app"
 
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-cr", "#{appdir}/Apus.app"]
+  postflight_steps do
+    run "/usr/bin/xattr",
+        args: ["-cr", "{{appdir}}/Apus.app"]
   end
 
   zap trash: [
