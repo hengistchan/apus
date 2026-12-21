@@ -169,7 +169,7 @@ brew install --cask apus
 ```
 后续升级：
 ```bash
-brew upgrade --cask apus
+brew update && brew upgrade --cask hengistchan/apus/apus
 ```
 
 ### 从源码构建

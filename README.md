@@ -169,7 +169,7 @@ brew install --cask apus
 ```
 Upgrade anytime:
 ```bash
-brew upgrade --cask apus
+brew update && brew upgrade --cask hengistchan/apus/apus
 ```
 
 ### Build from Source

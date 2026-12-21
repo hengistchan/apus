@@ -38,6 +38,7 @@ rm -rf "$bak"
 if mv "$target" "$bak"; then
   if mv "$new" "$target"; then
     rm -rf "$bak"
+    /usr/bin/xattr -cr "$target" 2>/dev/null || true
   else
     mv "$bak" "$target"
   fi
@@ -163,6 +164,25 @@ fn stage_update(
     on_progress: &mut dyn FnMut(UpdateProgress),
     cancel: &AtomicBool,
 ) -> Result<StagedUpdate, PlatformError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(backend("update download cancelled"));
+    }
+
+    // Fail fast before downloading the full archive if this release has no signature.
+    let signature = curl_command(proxy)
+        .args(["--max-time", "30", sig_url])
+        .output()
+        .map_err(|e| backend(format!("cannot fetch signature: {e}")))?;
+    if !signature.status.success() {
+        return Err(backend("update signature is not published"));
+    }
+    let sig_hex = String::from_utf8_lossy(&signature.stdout)
+        .trim()
+        .to_string();
+    if sig_hex.is_empty() {
+        return Err(backend("update signature is empty"));
+    }
+
     let zip_path = work_dir.join("update.zip");
     let total = remote_content_length(zip_url, proxy);
 
@@ -211,20 +231,9 @@ fn stage_update(
     });
 
     // Authenticate before touching the archive contents.
-    let signature = curl_command(proxy)
-        .args(["--max-time", "30", sig_url])
-        .output()
-        .map_err(|e| backend(format!("cannot fetch signature: {e}")))?;
-    if !signature.status.success() {
-        return Err(backend("update signature is not published"));
-    }
     let zip_bytes =
         std::fs::read(&zip_path).map_err(|e| backend(format!("cannot read package: {e}")))?;
-    verify_update_signature(
-        public_key_hex,
-        &zip_bytes,
-        &String::from_utf8_lossy(&signature.stdout),
-    )?;
+    verify_update_signature(public_key_hex, &zip_bytes, &sig_hex)?;
     drop(zip_bytes);
 
     let extract_dir = work_dir.join("extracted");
