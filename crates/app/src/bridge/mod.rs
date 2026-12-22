@@ -43,7 +43,7 @@ use nsh_core::element::desktop::{
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::{
     Owner, ReadSignal, Signal, SignalEquals, blocking, pick_paths, pick_save_path,
-    set_clipboard_text, set_interval, signal, signal_with, spawn, try_os, untracked,
+    set_clipboard_text, set_interval, set_timeout, signal, signal_with, spawn, try_os, untracked,
 };
 
 use crate::diagnostics::{self, PinStuckOverlayReport};
@@ -360,7 +360,7 @@ impl AppBridge {
     pub fn bootstrap_shell(&self) {
         apply_theme_preference(self.theme_pref.get_untracked());
         self.sync_global_shortcuts();
-        self.sync_tray();
+        self.bootstrap_tray();
         self.start_pin_watchdog();
 
         // Prewarm ScreenCaptureKit display metadata (when permitted) and Apple
@@ -475,6 +475,41 @@ impl AppBridge {
                     "failed to register global record shortcut"
                 );
             }
+        });
+    }
+
+    /// Temporary workaround for `nsh-platform-macos` 0.10.0: `tray::set` creates the
+    /// `NSStatusItem` with `NSVariableStatusItemLength`, attaches `NSMenu`, and then
+    /// loads the SVG icon asynchronously. Registering the icon first without a menu
+    /// lets AppKit finish launching and size the status item before `sync_tray()`
+    /// attaches the `NSMenu` for the first time, preventing a fixed rightward offset
+    /// on the initial menu-bar click.
+    fn bootstrap_tray(&self) {
+        const TRAY_MENU_ATTACH_DELAY_MS: u64 = 250;
+
+        Owner::detached().run(|| {
+            set_tray(
+                tray()
+                    .icon(nsh_core::element::ImageSrc::svg_markup(
+                        crate::icons::TRAY_APUS_SVG,
+                    ))
+                    .tooltip("Apus"),
+            );
+        });
+
+        if !self.owner.is_live() {
+            return;
+        }
+        let bridge = self.clone();
+        self.owner.run(|| {
+            drop(set_timeout(
+                Duration::from_millis(TRAY_MENU_ATTACH_DELAY_MS),
+                move || {
+                    if bridge.owner.is_live() {
+                        bridge.sync_tray();
+                    }
+                },
+            ));
         });
     }
 
