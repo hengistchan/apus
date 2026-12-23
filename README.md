@@ -100,10 +100,11 @@ Press `O` to run Apple Vision (`VNRecognizeTextRequest`) completely offline. Tex
 </div>
 
 ### 📌 Smart Pin-to-Screen
-Press `P` to float any capture as a borderless, always-on-top reference window:
+Press `P` to float any capture as a borderless, always-on-top reference window. The menu-bar item **Pin Clipboard** and `apus://pin-clipboard` pin the current clipboard image or text card:
 - **Cursor-Anchored 120fps Zoom**: Two-finger pinch, scroll wheel, or drag any edge/corner with locked aspect ratio.
 - **Opacity Control**: `⌘ + Scroll` (or `[` / `]`) to dial transparency.
 - **In-Pin OCR**: Press `O` on any pin to select and copy text straight off it.
+- **Click-through**: Press `C` to let clicks pass through the pin, then unlock from the pill.
 - **Minimal Chrome**: Right-click or hover `⋯` for quick actions; double-click or `Esc` to dismiss.
 
 <div align="center">
@@ -154,6 +155,8 @@ Apus uses a 4-layer memory reclamation strategy so heavy captures never leave pe
 | **Smart Pin** | Adjust opacity | `⌘ + Scroll` or `[` / `]` |
 | **Smart Pin** | Reset 100% scale & opacity | `0` |
 | **Smart Pin** | Quick actions menu | `Right-click` |
+| **Smart Pin** | Toggle click-through | `C` |
+| **Smart Pin** | Pin clipboard image or text | Menu bar · Pin Clipboard |
 
 </details>
 
