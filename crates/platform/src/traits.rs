@@ -172,6 +172,31 @@ pub trait ActiveRecording: Send {
 
     /// Stops recording and deletes any partial output file.
     fn cancel(self: Box<Self>);
+
+    /// Pauses capturing new frames and audio into this recording session.
+    ///
+    /// Implementations should shift post-resume sample timestamps so paused
+    /// intervals do not introduce frozen gaps or A/V drift in the output file.
+    fn pause(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unimplemented("recording pause"))
+    }
+
+    /// Resumes a paused recording session.
+    fn resume(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unimplemented("recording resume"))
+    }
+
+    /// Returns `true` if this recording session is currently paused.
+    fn is_paused(&self) -> bool {
+        false
+    }
+
+    /// Returns the most recent normalized microphone input level in `[0.0, 1.0]`.
+    ///
+    /// Returns `0.0` when microphone capture is disabled or unsupported.
+    fn mic_level(&self) -> f32 {
+        0.0
+    }
 }
 
 /// Starts hardware-accelerated MP4 or animated GIF screen recordings.
@@ -214,6 +239,18 @@ pub struct OcrBlock {
     pub confidence: f32,
 }
 
+/// A QR code or barcode detected by [`OcrEngine::detect_barcodes_rgba`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarcodeDetection {
+    /// Decoded UTF-8 payload string.
+    pub payload: String,
+    /// Symbology identifier (e.g. `"QR"`, `"EAN13"`, `"Code128"`).
+    pub kind: String,
+    /// Normalized bounding box in `[0.0, 1.0]` relative to the cropped image
+    /// (top-left origin, Y downward).
+    pub normalized_bounds: LogicalRect,
+}
+
 /// Offline OCR engine (e.g. Apple Vision `VNRecognizeTextRequest` on macOS).
 pub trait OcrEngine: Send + Sync {
     /// Recognizes text in an RGBA8 image buffer.
@@ -222,6 +259,15 @@ pub trait OcrEngine: Send + Sync {
         rgba: &[u8],
         size: PhysicalSize,
     ) -> Result<Vec<OcrBlock>, PlatformError>;
+
+    /// Detects QR codes and barcodes in an RGBA8 image buffer.
+    fn detect_barcodes_rgba(
+        &self,
+        _rgba: &[u8],
+        _size: PhysicalSize,
+    ) -> Result<Vec<BarcodeDetection>, PlatformError> {
+        Ok(Vec::new())
+    }
 
     /// Optionally prewarms neural OCR models/lexicons in the background at
     /// app startup so the first user OCR request avoids cold-start latency.

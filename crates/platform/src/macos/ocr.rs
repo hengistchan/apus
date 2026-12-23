@@ -30,15 +30,16 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSArray, NSDictionary, NSString};
 use objc2_vision::{
-    VNImageOption, VNImageRequestHandler, VNRecognizeTextRequest, VNRequest,
-    VNRequestTextRecognitionLevel,
+    VNDetectBarcodesRequest, VNImageOption, VNImageRequestHandler, VNRecognizeTextRequest,
+    VNRequest, VNRequestTextRecognitionLevel,
 };
 
 use crate::error::PlatformError;
 use crate::ocr_worker::{
-    VISION_WORKER_FLAG, read_request, read_response, write_request, write_response,
+    VISION_WORKER_FLAG, VisionWorkerOp, read_barcode_response, read_response, read_typed_request,
+    write_barcode_request, write_barcode_response, write_request, write_response,
 };
-use crate::traits::{OcrBlock, OcrEngine};
+use crate::traits::{BarcodeDetection, OcrBlock, OcrEngine};
 
 const STDIN_FILENO: i32 = 0;
 const STDOUT_FILENO: i32 = 1;
@@ -115,6 +116,15 @@ impl WorkerHandle {
         read_response(&mut self.stdout)
     }
 
+    fn request_barcodes(
+        &mut self,
+        rgba: &[u8],
+        size: PhysicalSize,
+    ) -> io::Result<Result<Vec<BarcodeDetection>, PlatformError>> {
+        write_barcode_request(&mut self.stdin, size, rgba)?;
+        read_barcode_response(&mut self.stdout)
+    }
+
     fn shutdown(mut self) {
         drop(self.stdin);
         for _ in 0..10 {
@@ -185,14 +195,26 @@ pub fn run_vision_worker_loop() -> ExitCode {
     let mut writer = BufWriter::new(resp_file);
 
     while !reader.buffer().is_empty() || poll_stdin_ready(WORKER_IDLE_TIMEOUT_MS) {
-        let req = match read_request(&mut reader) {
+        let req = match read_typed_request(&mut reader) {
             Ok(Some(req)) => req,
             Ok(None) | Err(_) => break,
         };
-        let outcome = autoreleasepool(|_| {
-            recognize_rgba_in_process(&req.rgba, req.size).map_err(|err| err.to_string())
-        });
-        if write_response(&mut writer, &outcome).is_err() {
+        let write_result = match req.op {
+            VisionWorkerOp::RecognizeText => {
+                let outcome = autoreleasepool(|_| {
+                    recognize_rgba_in_process(&req.rgba, req.size).map_err(|err| err.to_string())
+                });
+                write_response(&mut writer, &outcome)
+            }
+            VisionWorkerOp::DetectBarcodes => {
+                let outcome = autoreleasepool(|_| {
+                    detect_barcodes_rgba_in_process(&req.rgba, req.size)
+                        .map_err(|err| err.to_string())
+                });
+                write_barcode_response(&mut writer, &outcome)
+            }
+        };
+        if write_result.is_err() {
             break;
         }
     }
@@ -225,10 +247,10 @@ fn poll_stdin_ready(timeout_ms: i32) -> bool {
     }
 }
 
-fn recognize_via_worker(
-    rgba: &[u8],
-    size: PhysicalSize,
-) -> Option<Result<Vec<OcrBlock>, PlatformError>> {
+fn with_vision_worker<T, F>(op_name: &str, mut f: F) -> Option<Result<T, PlatformError>>
+where
+    F: FnMut(&mut WorkerHandle) -> io::Result<Result<T, PlatformError>>,
+{
     let lock = WORKER_CLIENT.get_or_init(|| Mutex::new(None));
     let mut guard = lock
         .lock()
@@ -247,8 +269,9 @@ fn recognize_via_worker(
                 Ok(handle) => *guard = Some(handle),
                 Err(err) => {
                     tracing::warn!(
+                        op = op_name,
                         error = %err,
-                        "failed to spawn --vision-worker; falling back to in-process OCR"
+                        "failed to spawn --vision-worker; falling back to in-process Vision"
                     );
                     return None;
                 }
@@ -256,10 +279,11 @@ fn recognize_via_worker(
         }
 
         if let Some(handle) = guard.as_mut() {
-            match handle.request(rgba, size) {
+            match f(handle) {
                 Ok(result) => return Some(result),
                 Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
                     tracing::debug!(
+                        op = op_name,
                         error = %err,
                         "--vision-worker skipped oversized/invalid payload; falling back without recycling worker"
                     );
@@ -267,6 +291,7 @@ fn recognize_via_worker(
                 }
                 Err(err) => {
                     tracing::debug!(
+                        op = op_name,
                         attempt,
                         error = %err,
                         "--vision-worker IPC failed; recycling worker"
@@ -279,8 +304,25 @@ fn recognize_via_worker(
         }
     }
 
-    tracing::warn!("--vision-worker failed after retry; falling back to in-process OCR");
+    tracing::warn!(
+        op = op_name,
+        "--vision-worker failed after retry; falling back to in-process Vision"
+    );
     None
+}
+
+fn recognize_via_worker(
+    rgba: &[u8],
+    size: PhysicalSize,
+) -> Option<Result<Vec<OcrBlock>, PlatformError>> {
+    with_vision_worker("ocr", |handle| handle.request(rgba, size))
+}
+
+fn detect_barcodes_via_worker(
+    rgba: &[u8],
+    size: PhysicalSize,
+) -> Option<Result<Vec<BarcodeDetection>, PlatformError>> {
+    with_vision_worker("barcode", |handle| handle.request_barcodes(rgba, size))
 }
 
 /// macOS offline [`OcrEngine`] backed by Apple Vision `VNRecognizeTextRequest`.
@@ -318,6 +360,105 @@ impl OcrEngine for MacVisionOcrEngine {
 
         recognize_rgba_in_process(rgba, size)
     }
+
+    fn detect_barcodes_rgba(
+        &self,
+        rgba: &[u8],
+        size: PhysicalSize,
+    ) -> Result<Vec<BarcodeDetection>, PlatformError> {
+        if size.width == 0 || size.height == 0 {
+            return Ok(Vec::new());
+        }
+
+        if WORKER_ENABLED.load(Ordering::Acquire)
+            && let Some(result) = detect_barcodes_via_worker(rgba, size)
+        {
+            return result;
+        }
+
+        detect_barcodes_rgba_in_process(rgba, size)
+    }
+}
+
+fn normalize_symbology_name(raw: &str) -> String {
+    raw.strip_prefix("VNBarcodeSymbology")
+        .unwrap_or(raw)
+        .to_string()
+}
+
+fn detect_barcodes_rgba_in_process(
+    rgba: &[u8],
+    size: PhysicalSize,
+) -> Result<Vec<BarcodeDetection>, PlatformError> {
+    if size.width == 0 || size.height == 0 {
+        return Ok(Vec::new());
+    }
+
+    let started = Instant::now();
+    let cg_image = rgba_to_cg_image(rgba, size)?;
+
+    autoreleasepool(|_| {
+        // SAFETY: `VNDetectBarcodesRequest::new()` initializes a default request
+        // scanning all supported symbologies.
+        let request = unsafe { VNDetectBarcodesRequest::new() };
+        let options: Retained<NSDictionary<VNImageOption, AnyObject>> = NSDictionary::new();
+        // SAFETY: `cg_image` and `options` are valid retained CoreGraphics / Foundation objects.
+        let handler = unsafe {
+            VNImageRequestHandler::initWithCGImage_options(
+                VNImageRequestHandler::alloc(),
+                &cg_image,
+                &options,
+            )
+        };
+
+        let request_ref: &VNRequest = &request;
+        let requests: Retained<NSArray<VNRequest>> = NSArray::from_slice(&[request_ref]);
+
+        handler.performRequests_error(&requests).map_err(|err| {
+            PlatformError::Backend(format!("Vision barcode detection failed: {err}"))
+        })?;
+
+        // SAFETY: `request.results()` is called after `performRequests_error` succeeded.
+        let Some(observations) = (unsafe { request.results() }) else {
+            return Ok(Vec::new());
+        };
+
+        let mut detections = Vec::with_capacity(observations.len());
+        for obs in observations.iter() {
+            // SAFETY: `payloadStringValue()` returns an optional immutable `NSString`.
+            let Some(payload_ns) = (unsafe { obs.payloadStringValue() }) else {
+                continue;
+            };
+            let payload = payload_ns.to_string();
+            if payload.is_empty() {
+                continue;
+            }
+            // SAFETY: `symbology()` returns the observation's symbology identifier string.
+            let kind = normalize_symbology_name(&unsafe { obs.symbology() }.to_string());
+            // SAFETY: `boundingBox()` returns the normalized bottom-left CGRect in `[0, 1]`.
+            let bbox = unsafe { obs.boundingBox() };
+            let normalized_bounds = vision_normalized_to_top_left(
+                bbox.origin.x,
+                bbox.origin.y,
+                bbox.size.width,
+                bbox.size.height,
+            );
+            detections.push(BarcodeDetection {
+                payload,
+                kind,
+                normalized_bounds,
+            });
+        }
+
+        tracing::debug!(
+            width = size.width,
+            height = size.height,
+            barcodes = detections.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "Apple Vision barcode detection completed"
+        );
+        Ok(detections)
+    })
 }
 
 fn recognize_rgba_in_process(
@@ -503,6 +644,17 @@ mod tests {
         let rgba = vec![255u8; (size.width * size.height * 4) as usize];
         let result = engine.recognize_rgba(&rgba, size);
         assert!(result.is_ok(), "Apple Vision OCR failed: {result:?}");
+
+        // Barcode detection handles empty and blank images cleanly too.
+        let empty_barcodes = engine.detect_barcodes_rgba(&[], PhysicalSize::new(0, 0));
+        assert_eq!(empty_barcodes.ok(), Some(Vec::new()));
+        let blank_barcodes = engine.detect_barcodes_rgba(&rgba, size);
+        assert!(
+            blank_barcodes.is_ok(),
+            "Apple Vision barcode detection failed: {blank_barcodes:?}"
+        );
+        assert_eq!(normalize_symbology_name("VNBarcodeSymbologyQR"), "QR");
+        assert_eq!(normalize_symbology_name("CustomCode"), "CustomCode");
     }
 
     #[test]
