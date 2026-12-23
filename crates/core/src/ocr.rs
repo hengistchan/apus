@@ -15,6 +15,53 @@ pub struct NormalizedTextBlock {
     pub confidence: f32,
 }
 
+/// A recognized barcode or QR code in top-left normalized `[0.0, 1.0]` coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectedBarcode {
+    /// Decoded string payload (e.g. URL, plain text, or identifier).
+    pub payload: String,
+    /// Symbology identifier (e.g. `"QR"`, `"EAN-13"`, `"Code 128"`).
+    pub kind: String,
+    /// Bounding rectangle in `[0.0, 1.0]` relative to the cropped image
+    /// (top-left origin, Y downward).
+    pub normalized_bounds: LogicalRect,
+}
+
+impl DetectedBarcode {
+    /// Returns `true` only when `payload` is a safe `http://` or `https://` URL
+    /// with a non-empty host component and no embedded whitespace.
+    ///
+    /// Rejects dangerous schemes such as `javascript:`, `data:`, and `file:`.
+    #[must_use]
+    pub fn is_url(&self) -> bool {
+        let trimmed = self.payload.trim();
+        let rest = if let Some(after) = trimmed.strip_prefix("https://") {
+            after
+        } else if let Some(after) = trimmed.strip_prefix("http://") {
+            after
+        } else if let Some((scheme, after)) = trimmed.split_once("://") {
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return false;
+            }
+            after
+        } else {
+            return false;
+        };
+
+        if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        !authority.is_empty() && !authority.starts_with('.') && !authority.ends_with('.')
+    }
+
+    /// Projects [`Self::normalized_bounds`] onto `container` in logical coordinates.
+    #[must_use]
+    pub fn projected_bounds(&self, container: LogicalRect) -> LogicalRect {
+        project_normalized_rect(self.normalized_bounds, container)
+    }
+}
+
 /// A projected OCR text box ready for overlay hit-testing and rendering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrTextBox {
@@ -484,5 +531,34 @@ mod tests {
         assert!(state.on_pointer_up(LogicalPoint::new(60.0, 95.0)));
         assert!(state.marquee().is_none());
         assert_eq!(state.copy_text(), "Second");
+    }
+
+    #[test]
+    fn detected_barcode_is_url_allows_only_safe_http_https() {
+        let make = |payload: &str| DetectedBarcode {
+            payload: payload.to_string(),
+            kind: "QR".to_string(),
+            normalized_bounds: LogicalRect::new(0.1, 0.2, 0.3, 0.4),
+        };
+
+        assert!(make("https://example.com").is_url());
+        assert!(make("http://example.com/path?a=1#frag").is_url());
+        assert!(make("  HTTPS://Apus.dev/docs  ").is_url());
+
+        assert!(!make("javascript:alert(1)").is_url());
+        assert!(!make("data:text/html,<script>alert(1)</script>").is_url());
+        assert!(!make("file:///etc/passwd").is_url());
+        assert!(!make("ftp://example.com").is_url());
+        assert!(!make("https://").is_url());
+        assert!(!make("http:///path").is_url());
+        assert!(!make("https://example.com/has space").is_url());
+        assert!(!make("plain text").is_url());
+
+        let projected = make("https://example.com")
+            .projected_bounds(LogicalRect::new(100.0, 200.0, 200.0, 100.0));
+        assert!((projected.x - 120.0).abs() < 1e-9);
+        assert!((projected.y - 220.0).abs() < 1e-9);
+        assert!((projected.width - 60.0).abs() < 1e-9);
+        assert!((projected.height - 40.0).abs() < 1e-9);
     }
 }

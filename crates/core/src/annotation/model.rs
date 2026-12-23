@@ -965,6 +965,63 @@ fn min_distance_to_logical_polyline(p: LogicalPoint, points: &[LogicalPoint]) ->
     best_sq.sqrt()
 }
 
+/// Constrains a shape drag endpoint when `Shift` is held:
+/// - `Rectangle`, `Ellipse`, `Mosaic`, `Spotlight`: locks width and height to
+///   a square/circle bounding box using the larger axis delta.
+/// - `Line`, `Arrow`: snaps the vector angle to the nearest 45-degree increment
+///   while preserving length.
+/// - All other tools return `end` unchanged.
+#[must_use]
+pub fn constrain_shape_end(
+    tool: AnnotationTool,
+    start: LogicalPoint,
+    end: LogicalPoint,
+) -> LogicalPoint {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    if !dx.is_finite() || !dy.is_finite() {
+        return start;
+    }
+
+    match tool {
+        AnnotationTool::Rectangle
+        | AnnotationTool::Ellipse
+        | AnnotationTool::Mosaic
+        | AnnotationTool::Spotlight => {
+            let side = dx.abs().max(dy.abs());
+            let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+            let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+            LogicalPoint::new(start.x + side * sx, start.y + side * sy)
+        }
+        AnnotationTool::Line | AnnotationTool::Arrow => {
+            let dist = dx.hypot(dy);
+            if dist <= 1e-9 {
+                return start;
+            }
+            let angle = dy.atan2(dx);
+            let step = std::f64::consts::FRAC_PI_4;
+            let snapped = (angle / step).round() * step;
+            LogicalPoint::new(
+                start.x + dist * snapped.cos(),
+                start.y + dist * snapped.sin(),
+            )
+        }
+        AnnotationTool::Select
+        | AnnotationTool::Pen
+        | AnnotationTool::Highlighter
+        | AnnotationTool::Numbered
+        | AnnotationTool::Text => end,
+    }
+}
+
+/// Nudges a committed annotation by `(dx, dy)` logical points (ignoring
+/// non-finite offsets).
+pub fn nudge_shape(shape: &mut AnnotationShape, dx: f64, dy: f64) {
+    if dx.is_finite() && dy.is_finite() {
+        shape.translate(dx, dy);
+    }
+}
+
 /// Computes the two wing points of an arrowhead at `end` pointing away from `start`.
 #[must_use]
 pub fn arrow_head_wings(

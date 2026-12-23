@@ -13,6 +13,25 @@ pub enum RecordingFormat {
 }
 
 impl RecordingFormat {
+    /// Stable machine identifier persisted in config files.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Gif => "gif",
+        }
+    }
+
+    /// Parses a recording format from its persisted identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "mp4" => Some(Self::Mp4),
+            "gif" => Some(Self::Gif),
+            _ => None,
+        }
+    }
+
     /// File extension without leading dot.
     #[must_use]
     pub const fn extension(self) -> &'static str {
@@ -67,6 +86,25 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
+    /// Stable machine identifier persisted in config files.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+        }
+    }
+
+    /// Parses a video codec from its persisted identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "h264" | "h.264" | "avc" => Some(Self::H264),
+            "hevc" | "h265" | "h.265" => Some(Self::Hevc),
+            _ => None,
+        }
+    }
+
     /// Compact UI badge label.
     #[must_use]
     pub const fn label(self) -> &'static str {

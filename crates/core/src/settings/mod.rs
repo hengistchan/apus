@@ -5,10 +5,81 @@ use crate::annotation::{
     AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
 };
 use crate::image::RgbaColor;
+use crate::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 
+mod filename;
 mod hotkey;
 
+pub use filename::{CivilDateTime, DEFAULT_FILENAME_TEMPLATE, civil_from_unix, format_filename};
 pub use hotkey::{Hotkey, HotkeyKey, HotkeyModifiers};
+
+/// Minimum allowed JPEG export quality.
+pub const MIN_JPEG_QUALITY: u8 = 40;
+/// Maximum allowed JPEG export quality.
+pub const MAX_JPEG_QUALITY: u8 = 100;
+/// Default JPEG export quality.
+pub const DEFAULT_JPEG_QUALITY: u8 = 85;
+
+/// Image file format used when saving screenshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageExportFormat {
+    /// Lossless PNG (default).
+    #[default]
+    Png,
+    /// Lossy JPEG with configurable quality (`40..=100`).
+    Jpeg,
+    /// Modern WebP format.
+    Webp,
+}
+
+impl ImageExportFormat {
+    /// Returns all supported image export formats in display order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Png, Self::Jpeg, Self::Webp]
+    }
+
+    /// Stable machine identifier persisted in config files.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::Webp => "webp",
+        }
+    }
+
+    /// Parses an image export format from its persisted identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpeg" | "jpg" => Some(Self::Jpeg),
+            "webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+
+    /// File extension without leading dot.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+
+    /// Human-readable label shown in Preferences.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+        }
+    }
+}
 
 /// Color profile used when capturing and exporting PNG screenshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -249,6 +320,18 @@ pub struct AppSettings {
     pub annotation_style: AnnotationStyle,
     /// Ordered list of visible annotation tools in the inline capture toolbar.
     pub toolbar: ToolbarConfig,
+    /// Default file format used when saving screenshots.
+    pub save_format: ImageExportFormat,
+    /// JPEG export quality in `40..=100` (used when `save_format == Jpeg`).
+    pub jpeg_quality: u8,
+    /// Filename template supporting `{prefix}`, `{date}`, `{time}`, and `{unix}`.
+    pub filename_template: String,
+    /// Show a confirmation notification after saving a screenshot or recording.
+    pub save_notifications: bool,
+    /// Pre-recording countdown in seconds (`0` or `3`).
+    pub recording_countdown_secs: u8,
+    /// Persisted screen-recording preferences (format, codec, FPS, audio, overlays).
+    pub recording_options: RecordingOptions,
 }
 
 impl Default for AppSettings {
@@ -265,6 +348,12 @@ impl Default for AppSettings {
             diagnostics_enabled: true,
             annotation_style: AnnotationStyle::default(),
             toolbar: ToolbarConfig::default(),
+            save_format: ImageExportFormat::default(),
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_string(),
+            save_notifications: true,
+            recording_countdown_secs: 0,
+            recording_options: RecordingOptions::default(),
         }
     }
 }
@@ -459,8 +548,14 @@ impl AppSettings {
     /// Serializes settings into a human-readable `key=value` config string.
     #[must_use]
     pub fn to_config_string(&self) -> String {
+        let safe_template = sanitize_config_single_line(&self.filename_template);
+        let template_value = if safe_template.is_empty() {
+            DEFAULT_FILENAME_TEMPLATE
+        } else {
+            &safe_template
+        };
         let mut out = format!(
-            "# Apus user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\ncolor_profile={}\nui_element_snap={}\ndiagnostics_enabled={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\n",
+            "# Apus user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\ncolor_profile={}\nui_element_snap={}\ndiagnostics_enabled={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\nsave_format={}\njpeg_quality={}\nfilename_template={}\nsave_notifications={}\nrecording_countdown_secs={}\nrecording_format={}\nrecording_codec={}\nrecording_fps={}\nrecording_system_audio={}\nrecording_microphone={}\nrecording_shows_cursor={}\nrecording_click_highlight={}\nrecording_keystrokes={}\n",
             self.capture_hotkey.id(),
             self.record_hotkey.id(),
             self.save_location.id(),
@@ -480,6 +575,19 @@ impl AppSettings {
             self.annotation_style.brush_radius,
             self.annotation_style.spotlight_dim,
             self.toolbar.to_config_value(),
+            self.save_format.id(),
+            self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
+            template_value,
+            self.save_notifications,
+            normalize_countdown_secs(self.recording_countdown_secs),
+            self.recording_options.format.id(),
+            self.recording_options.codec.id(),
+            self.recording_options.fps,
+            self.recording_options.audio.capture_system_audio,
+            self.recording_options.audio.capture_microphone,
+            self.recording_options.shows_cursor,
+            self.recording_options.show_click_highlight,
+            self.recording_options.show_keystrokes,
         );
         if let Some(dir) = &self.custom_save_dir
             && !dir.trim().is_empty()
@@ -622,11 +730,89 @@ impl AppSettings {
                 "toolbar_tools" => {
                     settings.toolbar = ToolbarConfig::from_config_value(value);
                 }
+                "save_format" => {
+                    if let Some(fmt) = ImageExportFormat::from_id(value) {
+                        settings.save_format = fmt;
+                    }
+                }
+                "jpeg_quality" => {
+                    if let Ok(quality) = value.parse::<u8>() {
+                        settings.jpeg_quality = quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+                    }
+                }
+                "filename_template" => {
+                    let cleaned = sanitize_config_single_line(value);
+                    if !cleaned.is_empty() {
+                        settings.filename_template = cleaned;
+                    }
+                }
+                "save_notifications" => {
+                    if let Ok(flag) = value.parse::<bool>() {
+                        settings.save_notifications = flag;
+                    }
+                }
+                "recording_countdown_secs" => {
+                    if let Ok(secs) = value.parse::<u8>()
+                        && matches!(secs, 0 | 3)
+                    {
+                        settings.recording_countdown_secs = secs;
+                    }
+                }
+                "recording_format" => {
+                    if let Some(fmt) = RecordingFormat::from_id(value) {
+                        settings.recording_options.format = fmt;
+                    }
+                }
+                "recording_codec" => {
+                    if let Some(codec) = VideoCodec::from_id(value) {
+                        settings.recording_options.codec = codec;
+                    }
+                }
+                "recording_fps" => {
+                    if let Ok(fps) = value.parse::<u32>()
+                        && matches!(fps, 10 | 15 | 30 | 60 | 120)
+                    {
+                        settings.recording_options.fps = fps;
+                    }
+                }
+                "recording_system_audio" => {
+                    if let Ok(flag) = value.parse::<bool>() {
+                        settings.recording_options.audio.capture_system_audio = flag;
+                    }
+                }
+                "recording_microphone" => {
+                    if let Ok(flag) = value.parse::<bool>() {
+                        settings.recording_options.audio.capture_microphone = flag;
+                    }
+                }
+                "recording_shows_cursor" => {
+                    if let Ok(flag) = value.parse::<bool>() {
+                        settings.recording_options.shows_cursor = flag;
+                    }
+                }
+                "recording_click_highlight" => {
+                    if let Ok(flag) = value.parse::<bool>() {
+                        settings.recording_options.show_click_highlight = flag;
+                    }
+                }
+                "recording_keystrokes" => {
+                    if let Ok(flag) = value.parse::<bool>() {
+                        settings.recording_options.show_keystrokes = flag;
+                    }
+                }
                 _ => {}
             }
         }
         settings
     }
+}
+
+const fn normalize_countdown_secs(secs: u8) -> u8 {
+    if secs == 3 { 3 } else { 0 }
+}
+
+fn sanitize_config_single_line(raw: &str) -> String {
+    raw.replace(['\r', '\n'], "").trim().to_string()
 }
 
 #[cfg(test)]
@@ -706,6 +892,23 @@ mod tests {
                     ToolbarToolId::Text,
                 ],
             },
+            save_format: ImageExportFormat::Jpeg,
+            jpeg_quality: 92,
+            filename_template: "{prefix}_{date}_{time}".to_string(),
+            save_notifications: false,
+            recording_countdown_secs: 3,
+            recording_options: RecordingOptions {
+                format: RecordingFormat::Gif,
+                codec: VideoCodec::Hevc,
+                fps: 10,
+                audio: crate::recording::RecordingAudioConfig {
+                    capture_system_audio: false,
+                    capture_microphone: true,
+                },
+                shows_cursor: false,
+                show_click_highlight: true,
+                show_keystrokes: true,
+            },
         };
         let encoded = original.to_config_string();
         let decoded = AppSettings::from_config_string(&encoded);
@@ -728,6 +931,44 @@ mod tests {
         assert_eq!(partial.save_location, SaveLocation::Desktop);
         assert!(partial.ui_element_snap);
         assert_eq!(partial.annotation_style, AnnotationStyle::default());
+        // Legacy configs missing new keys keep exact defaults.
+        assert_eq!(partial.save_format, ImageExportFormat::Png);
+        assert_eq!(partial.jpeg_quality, DEFAULT_JPEG_QUALITY);
+        assert_eq!(partial.filename_template, DEFAULT_FILENAME_TEMPLATE);
+        assert!(partial.save_notifications);
+        assert_eq!(partial.recording_countdown_secs, 0);
+        assert_eq!(partial.recording_options, RecordingOptions::default());
+    }
+
+    #[test]
+    fn image_export_format_and_validation_rules() {
+        assert_eq!(ImageExportFormat::all().len(), 3);
+        assert_eq!(
+            ImageExportFormat::from_id("jpg"),
+            Some(ImageExportFormat::Jpeg)
+        );
+        assert_eq!(
+            ImageExportFormat::from_id("JPEG"),
+            Some(ImageExportFormat::Jpeg)
+        );
+        assert_eq!(ImageExportFormat::Jpeg.extension(), "jpg");
+        assert_eq!(ImageExportFormat::Png.label(), "PNG");
+        assert_eq!(ImageExportFormat::Webp.label(), "WebP");
+
+        // Clamping JPEG quality and rejecting unsupported countdown/FPS values.
+        let parsed = AppSettings::from_config_string(
+            "jpeg_quality=10\nrecording_countdown_secs=7\nrecording_fps=45\nfilename_template=   \n",
+        );
+        assert_eq!(parsed.jpeg_quality, MIN_JPEG_QUALITY);
+        assert_eq!(parsed.recording_countdown_secs, 0);
+        assert_eq!(
+            parsed.recording_options.fps,
+            RecordingOptions::default().fps
+        );
+        assert_eq!(parsed.filename_template, DEFAULT_FILENAME_TEMPLATE);
+
+        let high = AppSettings::from_config_string("jpeg_quality=255\n");
+        assert_eq!(high.jpeg_quality, MAX_JPEG_QUALITY);
     }
 
     #[test]

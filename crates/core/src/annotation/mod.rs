@@ -15,7 +15,8 @@ pub use layout::{
 };
 pub use model::{
     AnnotationHandle, AnnotationShape, AnnotationStyle, AnnotationTool, MosaicDrawMode,
-    MosaicStyle, ShapeFillMode, arrow_head_wings, contrasting_ink, simplify_polyline,
+    MosaicStyle, ShapeFillMode, arrow_head_wings, constrain_shape_end, contrasting_ink,
+    nudge_shape, simplify_polyline,
 };
 pub use raster::composite_annotations;
 
@@ -452,5 +453,78 @@ mod tests {
         // Outside both spotlights -> dimmed by 0.5 (~100).
         let idx_out = (2 * 80 + 2) * 4;
         assert!((98..=102).contains(&img.rgba[idx_out]));
+    }
+
+    #[test]
+    fn constrain_shape_end_locks_square_circle_and_45deg_angles() {
+        let start = LogicalPoint::new(100.0, 100.0);
+
+        // Square / circle locks to larger delta and preserves quadrant signs.
+        let sq = constrain_shape_end(
+            AnnotationTool::Rectangle,
+            start,
+            LogicalPoint::new(180.0, 130.0),
+        );
+        assert_eq!(sq, LogicalPoint::new(180.0, 180.0));
+
+        let neg_circle = constrain_shape_end(
+            AnnotationTool::Ellipse,
+            start,
+            LogicalPoint::new(60.0, 20.0),
+        );
+        assert_eq!(neg_circle, LogicalPoint::new(20.0, 20.0));
+
+        let mosaic_sq = constrain_shape_end(
+            AnnotationTool::Mosaic,
+            start,
+            LogicalPoint::new(120.0, 50.0),
+        );
+        assert_eq!(mosaic_sq, LogicalPoint::new(150.0, 50.0));
+
+        let spotlight_sq = constrain_shape_end(
+            AnnotationTool::Spotlight,
+            start,
+            LogicalPoint::new(40.0, 120.0),
+        );
+        assert_eq!(spotlight_sq, LogicalPoint::new(40.0, 160.0));
+
+        // Line / arrow snaps to nearest 45-degree angle preserving length.
+        let horiz =
+            constrain_shape_end(AnnotationTool::Line, start, LogicalPoint::new(200.0, 105.0));
+        assert!((horiz.y - 100.0).abs() < 1e-6);
+        assert!(horiz.x > 200.0);
+
+        let diag = constrain_shape_end(
+            AnnotationTool::Arrow,
+            start,
+            LogicalPoint::new(150.0, 145.0),
+        );
+        let dx = diag.x - start.x;
+        let dy = diag.y - start.y;
+        assert!((dx - dy).abs() < 1e-6);
+
+        // Non-geometric tools pass through unchanged.
+        let free = LogicalPoint::new(123.0, 456.0);
+        assert_eq!(constrain_shape_end(AnnotationTool::Pen, start, free), free);
+    }
+
+    #[test]
+    fn nudge_shape_translates_and_ignores_non_finite_deltas() {
+        let mut rect = AnnotationShape::Rectangle {
+            rect: LogicalRect::new(10.0, 20.0, 30.0, 40.0),
+            color: RgbaColor::new(255, 0, 0, 255),
+            stroke_width: 2.0,
+            fill_mode: ShapeFillMode::None,
+        };
+        nudge_shape(&mut rect, -5.0, 12.0);
+        assert_eq!(
+            rect.bounding_box(),
+            Some(LogicalRect::new(5.0, 32.0, 30.0, 40.0))
+        );
+        nudge_shape(&mut rect, f64::NAN, 10.0);
+        assert_eq!(
+            rect.bounding_box(),
+            Some(LogicalRect::new(5.0, 32.0, 30.0, 40.0))
+        );
     }
 }
