@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use apus_core::annotation::AnnotationTool;
+use apus_core::capture::{RecentCapture, RecentCaptureKind};
 use apus_core::coords::{LogicalPoint, PhysicalSize};
 use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
 use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState};
@@ -30,16 +31,40 @@ fn current_unix_secs() -> u64 {
 }
 
 /// Resolves the export filename, dialog filter label, and allowed extensions
-/// from `settings.save_format` and `settings.filename_template`.
+/// from `settings.save_format` and `settings.filename_template` using
+/// [`crate::bridge::local_utc_offset_secs`].
 #[must_use]
 pub(super) fn resolve_save_target(
     settings: &AppSettings,
     prefix: &str,
     unix_secs: u64,
 ) -> (String, &'static str, &'static [&'static str]) {
+    resolve_save_target_with_offset(
+        settings,
+        prefix,
+        unix_secs,
+        crate::bridge::local_utc_offset_secs(),
+    )
+}
+
+/// Resolves the export filename, dialog filter label, and allowed extensions
+/// for an explicit UTC offset in seconds.
+#[must_use]
+pub(super) fn resolve_save_target_with_offset(
+    settings: &AppSettings,
+    prefix: &str,
+    unix_secs: u64,
+    utc_offset_secs: i32,
+) -> (String, &'static str, &'static [&'static str]) {
     let format = settings.save_format;
     let ext = format.extension();
-    let filename = format_filename(&settings.filename_template, prefix, ext, unix_secs, 0);
+    let filename = format_filename(
+        &settings.filename_template,
+        prefix,
+        ext,
+        unix_secs,
+        utc_offset_secs,
+    );
     let (filter_name, extensions): (&'static str, &'static [&'static str]) = match format {
         ImageExportFormat::Png => ("PNG Image", &["png"]),
         ImageExportFormat::Jpeg => ("JPEG Image", &["jpg", "jpeg"]),
@@ -145,6 +170,7 @@ impl OverlayController {
         let bridge = self.bridge.clone();
         let bridge_task = bridge.clone();
         let scale = self.display.scale_factor;
+        let bridge_notify = bridge.clone();
         bridge.close_overlay();
         bridge.spawn_detached(async move {
             let res = blocking(move || {
@@ -156,16 +182,31 @@ impl OverlayController {
                 )
             })
             .await;
-            if let Ok(Err(err)) = res {
-                tracing::error!(error = %err, "failed to copy screenshot to clipboard");
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::error!(error = %err, "failed to copy screenshot to clipboard");
+                    bridge_notify.notify(
+                        "apus.copy.error",
+                        "Apus",
+                        &format!("Failed to copy image: {err}"),
+                    );
+                }
+                Err(join_err) => {
+                    tracing::error!(error = %join_err, "copy screenshot task failed");
+                    bridge_notify.notify(
+                        "apus.copy.error",
+                        "Apus",
+                        &format!("Failed to copy image: {join_err}"),
+                    );
+                }
             }
         });
     }
 
     /// Auto-saves the composited selection directly to the configured save
-    /// directory (`Cmd+S` / Save button) using `settings.save_format`,
-    /// `settings.jpeg_quality`, and `settings.filename_template`, then closes
-    /// the overlay.
+    /// directory (`Cmd+S` / Save button) using [`AppBridge::save_rgba_auto_image`],
+    /// then closes the overlay.
     pub fn save_png(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
@@ -173,39 +214,16 @@ impl OverlayController {
         let Some(img) = self.build_exported_rgba() else {
             return;
         };
-        let settings = self.bridge.settings_snapshot();
-        let (filename, _, _) = resolve_save_target(&settings, "Apus", current_unix_secs());
-        let dir = self.bridge.shared_settings.save_directory();
-        let path = unique_save_path(&dir, &filename);
         let scale = self.display.scale_factor;
-        let format = settings.save_format;
-        let jpeg_quality = settings.jpeg_quality;
-        let color_profile = settings.color_profile;
         let bridge = self.bridge.clone();
         bridge.close_overlay();
-        bridge.spawn_detached(async move {
-            let path_bg = path.clone();
-            let res = blocking(move || {
-                save_rgba_with_format(
-                    &img.rgba,
-                    img.size,
-                    scale,
-                    format,
-                    jpeg_quality,
-                    color_profile,
-                    &path_bg,
-                )
-            })
-            .await;
-            if let Ok(Err(err)) = res {
-                tracing::error!(error = %err, path = %path.display(), "failed to save screenshot");
-            }
-        });
+        let _ = bridge.save_rgba_auto_image("Apus", img.size, scale, Arc::from(img.rgba));
     }
 
     /// Prompts for a destination via the Save As dialog (`Shift+Cmd+S`) using
-    /// `settings.save_format` and `settings.filename_template`, then writes the
-    /// composited selection off-thread.
+    /// `settings.save_format` and `settings.filename_template`, writes the
+    /// composited selection off-thread, records it in recent captures, and
+    /// emits a desktop notification on completion/error.
     pub fn save_png_as(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
@@ -217,6 +235,7 @@ impl OverlayController {
         let bridge_task = bridge.clone();
         let settings = bridge.settings_snapshot();
         let scale = self.display.scale_factor;
+        let size = img.size;
         let (default_name, filter_name, extensions) =
             resolve_save_target(&settings, "Apus", current_unix_secs());
         bridge.close_overlay();
@@ -236,20 +255,57 @@ impl OverlayController {
                 let effective_format = format_for_save_path(&path, settings.save_format);
                 let jpeg_quality = settings.jpeg_quality;
                 let color_profile = settings.color_profile;
+                let display_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image")
+                    .to_string();
+                let path_bg = path.clone();
                 let res = blocking(move || {
                     save_rgba_with_format(
                         &img.rgba,
-                        img.size,
+                        size,
                         scale,
                         effective_format,
                         jpeg_quality,
                         color_profile,
-                        &path,
+                        &path_bg,
                     )
                 })
                 .await;
-                if let Ok(Err(err)) = res {
-                    tracing::error!(error = %err, "failed to save screenshot");
+                match res {
+                    Ok(Ok(())) => {
+                        bridge_task.record_recent_capture(RecentCapture {
+                            path: path.to_string_lossy().into_owned(),
+                            kind: RecentCaptureKind::Screenshot,
+                            timestamp_unix_secs: current_unix_secs(),
+                            width: size.width,
+                            height: size.height,
+                        });
+                        if settings.save_notifications {
+                            bridge_task.notify(
+                                "apus.save.ok",
+                                "Apus",
+                                &format!("Saved {display_name}"),
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::error!(error = %err, path = %path.display(), "failed to save screenshot");
+                        bridge_task.notify(
+                            "apus.save.error",
+                            "Apus",
+                            &format!("Failed to save {display_name}: {err}"),
+                        );
+                    }
+                    Err(join_err) => {
+                        tracing::error!(error = %join_err, path = %path.display(), "save screenshot task failed");
+                        bridge_task.notify(
+                            "apus.save.error",
+                            "Apus",
+                            &format!("Failed to save {display_name}: {join_err}"),
+                        );
+                    }
                 }
             }
         });
@@ -345,12 +401,14 @@ impl OverlayController {
     }
 
     /// Opens a detected barcode URL in the default browser **only** when
-    /// [`DetectedBarcode::is_url`] returns `true` (`http://` / `https://`).
+    /// [`DetectedBarcode::is_url`] returns `true` and the trimmed payload uses
+    /// canonical lowercase `https://` (matching [`open_url_in_browser`]).
     pub fn open_barcode_url(&self, barcode: &DetectedBarcode) -> bool {
-        if !barcode.is_url() {
+        let trimmed = barcode.payload.trim();
+        if !barcode.is_url() || !trimmed.starts_with("https://") {
             return false;
         }
-        match open_url_in_browser(&barcode.payload) {
+        match open_url_in_browser(trimmed) {
             Ok(()) => true,
             Err(err) => {
                 tracing::error!(error = %err, "failed to open barcode URL");
@@ -849,6 +907,18 @@ mod tests {
                     normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
                 };
                 assert!(!ctrl.open_barcode_url(&plain));
+                let http = DetectedBarcode {
+                    payload: "http://example.com/insecure".to_string(),
+                    kind: "QR".to_string(),
+                    normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
+                };
+                assert!(!ctrl.open_barcode_url(&http));
+                let uppercase_https = DetectedBarcode {
+                    payload: "HTTPS://example.com/upper".to_string(),
+                    kind: "QR".to_string(),
+                    normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
+                };
+                assert!(!ctrl.open_barcode_url(&uppercase_https));
                 view()
             }
         }

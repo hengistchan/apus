@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -65,9 +65,21 @@ fn resolve_forwarded_gif_options(
     (format == RecordingFormat::Gif).then_some(gif_options)
 }
 
-/// Trims a recorded file via [`trim_recording_with_gif_options`], preserving the
-/// user's selected GIF FPS, `max_width`, and `scale_factor` when `format` is
-/// [`RecordingFormat::Gif`].
+static TRIM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[must_use]
+fn trimmed_temp_path(ts: u64) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TRIM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("apus-trimmed-{pid}-{ts}-{seq}.mp4"))
+}
+
+/// Trims a recorded file via [`trim_recording_with_gif_options`].
+///
+/// Production export flows currently pass [`RecordingFormat::Mp4`] here
+/// (because GIF export runs through [`export_mp4_to_gif`]); the
+/// [`RecordingFormat::Gif`] branch is intentionally preserved so direct callers
+/// and tests forward GIF FPS, `max_width`, and `scale_factor` consistently.
 pub(super) fn trim_recording_with_options(
     src: &Path,
     dst: &Path,
@@ -675,7 +687,7 @@ impl PreviewController {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let trimmed_path = std::env::temp_dir().join(format!("apus-trimmed-{ts}.mp4"));
+        let trimmed_path = trimmed_temp_path(ts);
         let ctrl = self.clone();
         self.spawn_in_window(async move {
             let trimmed_bg = trimmed_path.clone();
@@ -828,5 +840,17 @@ mod tests {
             opts,
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn trimmed_temp_path_includes_pid_and_monotonic_seq() {
+        let p1 = trimmed_temp_path(1_700_000_000);
+        let p2 = trimmed_temp_path(1_700_000_000);
+        assert_ne!(p1, p2);
+        let pid_prefix = format!("apus-trimmed-{}-1700000000-", std::process::id());
+        let name1 = p1.file_name().and_then(|n| n.to_str()).expect("file name");
+        let name2 = p2.file_name().and_then(|n| n.to_str()).expect("file name");
+        assert!(name1.starts_with(&pid_prefix) && name1.ends_with(".mp4"));
+        assert!(name2.starts_with(&pid_prefix) && name2.ends_with(".mp4"));
     }
 }

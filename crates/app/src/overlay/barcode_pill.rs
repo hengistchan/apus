@@ -1,14 +1,18 @@
 //! Compact clickable floating pill rendered when Apple Vision detects one or
 //! more QR codes or barcodes inside the active selection.
 
+use apus_core::annotation::{AnnotationTool, ToolbarPlacement, compute_toolbar_layout_with_insets};
+use apus_core::capture::CapturePhase;
+use apus_core::coords::{LogicalRect, LogicalSize, SafeAreaInsets};
 use apus_core::ocr::DetectedBarcode;
 use nsh_core::prelude::{
     AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ParentElement, PointerEvents, PressEvent, Styled,
-    dynamic, image, px, rgba, text, view,
+    computed, dynamic, image, px, rgba, text, view,
 };
 
-use super::state::OverlayController;
+use super::state::{OcrUiState, OverlayController, ToastKind};
+use crate::bridge::OverlayMode;
 use crate::i18n::{resolve_language, strings};
 use crate::icons::{ICON_ARROW_UP_RIGHT, ICON_CLOSE, ICON_COPY, stroke_icon};
 use crate::theme::{floating_capsule_shadow_for, metrics, reduced_transparency_enabled};
@@ -46,17 +50,119 @@ fn barcode_kind_badge(kind: &str) -> &str {
     if trimmed.is_empty() { "Code" } else { trimmed }
 }
 
+/// Returns `true` only when `barcode` is a valid URL whose trimmed payload
+/// uses canonical lowercase `https://` (matching `open_url_in_browser`).
+#[must_use]
+pub(super) fn is_openable_barcode_url(barcode: &DetectedBarcode) -> bool {
+    barcode.is_url() && barcode.payload.trim().starts_with("https://")
+}
+
+/// Computes the bottom offset (in logical points) for the floating barcode pill,
+/// lifting it cleanly above the inline toolbar band and bottom resize handles
+/// whenever the active selection/toolbar occupies the bottom edge.
+#[must_use]
+pub(super) fn compute_barcode_pill_bottom_offset(
+    display_size: LogicalSize,
+    safe_area: SafeAreaInsets,
+    sel_rect: Option<LogicalRect>,
+    has_secondary_bar: bool,
+    visible_rows: usize,
+) -> f32 {
+    let base_bottom = safe_area.bottom + 20.0;
+    let Some(sel_rect) = sel_rect else {
+        return base_bottom as f32;
+    };
+    let rows = visible_rows.clamp(1, MAX_VISIBLE_BARCODES);
+    let capsule_chrome = f64::from(metrics::CAPSULE_PAD * 2.0 + 2.0);
+    let pill_h = capsule_chrome + (rows as f64) * 28.0 + (rows.saturating_sub(1) as f64) * 4.0;
+
+    let toolbar_h = f64::from(metrics::CAPSULE_BTN_SIZE + metrics::CAPSULE_PAD * 2.0 + 2.0);
+    let secondary_h = if has_secondary_bar { toolbar_h } else { 0.0 };
+    let layout = compute_toolbar_layout_with_insets(
+        sel_rect,
+        display_size,
+        LogicalSize::new(0.0, toolbar_h),
+        LogicalSize::new(0.0, secondary_h),
+        safe_area,
+    );
+
+    let toolbar_top = if has_secondary_bar {
+        layout.primary.y.min(layout.secondary.y)
+    } else {
+        layout.primary.y
+    };
+    let toolbar_bottom = if has_secondary_bar {
+        layout.primary.max_y().max(layout.secondary.max_y())
+    } else {
+        layout.primary.max_y()
+    };
+
+    let pill_bottom_y = display_size.height - base_bottom;
+    let pill_top_y = pill_bottom_y - pill_h;
+    let clearance = 8.0;
+
+    let overlaps_toolbar =
+        pill_top_y < toolbar_bottom + clearance && pill_bottom_y > toolbar_top - clearance;
+    let overlaps_bottom_handle = matches!(layout.placement, ToolbarPlacement::BelowSelection)
+        && pill_top_y < sel_rect.max_y() + clearance
+        && pill_bottom_y > sel_rect.max_y() - clearance;
+
+    if !overlaps_toolbar && !overlaps_bottom_handle {
+        return base_bottom as f32;
+    }
+
+    let avoid_top = match layout.placement {
+        ToolbarPlacement::BelowSelection => toolbar_top.min(sel_rect.max_y()),
+        ToolbarPlacement::InsideBottom | ToolbarPlacement::AboveSelection => toolbar_top,
+    };
+    let lifted_bottom = (display_size.height - avoid_top) + 12.0;
+    let max_bottom = (display_size.height - safe_area.top - 8.0 - pill_h).max(base_bottom);
+    lifted_bottom.clamp(base_bottom, max_bottom) as f32
+}
+
 /// Renders a clickable floating pill near the bottom center of the display
 /// whenever [`OverlayController::barcodes`] is non-empty.
 pub fn overlay_barcode_pill(ctrl: OverlayController) -> AnyElement {
     let barcodes_sig = ctrl.barcodes;
-    let bottom_offset = (ctrl.safe_area_insets().bottom as f32) + 20.0;
+    let session_sig = ctrl.session;
+    let ocr_sig = ctrl.ocr;
+    let tool_sig = ctrl.active_tool;
+    let display_size = LogicalSize::new(ctrl.display.bounds.width, ctrl.display.bounds.height);
+    let safe_area = ctrl.safe_area_insets();
+    let selected_rect = computed(move || {
+        let session = session_sig.get();
+        if session.phase() != CapturePhase::Selected {
+            return None;
+        }
+        session.selection().map(|sel| sel.rect())
+    });
 
     dynamic(move || {
         let items = barcodes_sig.get();
         if items.is_empty() {
             return view().into_element();
         }
+        let sel_rect = selected_rect.get();
+        let has_secondary_bar = if ctrl.mode == OverlayMode::Record {
+            false
+        } else if matches!(ocr_sig.get(), OcrUiState::Ready(_)) {
+            true
+        } else {
+            let active_tool = tool_sig.get();
+            let subbar_tool = if active_tool == AnnotationTool::Select {
+                ctrl.selected_shape_tool().unwrap_or(AnnotationTool::Select)
+            } else {
+                active_tool
+            };
+            subbar_tool != AnnotationTool::Select
+        };
+        let bottom_offset = compute_barcode_pill_bottom_offset(
+            display_size,
+            safe_area,
+            sel_rect,
+            has_secondary_bar,
+            items.len(),
+        );
         let theme = ctrl.bridge.surface_theme();
         let settings = ctrl.bridge.settings_signal().get_untracked();
         let s = strings(resolve_language(settings.language));
@@ -213,7 +319,7 @@ fn barcode_row(
                 ),
         );
 
-    if barcode.is_url() {
+    if is_openable_barcode_url(barcode) {
         let barcode_for_open = barcode.clone();
         let ctrl_open = ctrl.clone();
         let cta_bg = theme.cta_bg;
@@ -234,9 +340,16 @@ fn barcode_row(
                 .cursor(Cursor::Pointer)
                 .hover(move |st| st.bg(rgba(cta_hover)))
                 .active(move |st| st.bg(rgba(cta_press)))
-                .tooltip(tooltip_pill(&barcode.payload, theme))
+                .tooltip(tooltip_pill(barcode.payload.trim(), theme))
                 .on_press(move |_: &PressEvent| {
-                    let _ = ctrl_open.open_barcode_url(&barcode_for_open);
+                    if !ctrl_open.open_barcode_url(&barcode_for_open) {
+                        let lang = ctrl_open.bridge.current_language();
+                        ctrl_open.show_toast(
+                            strings(lang).pin_qr_open_failed,
+                            ToastKind::Error,
+                            2200,
+                        );
+                    }
                 })
                 .child(
                     image(stroke_icon(ICON_ARROW_UP_RIGHT, theme.cta_ink, 12))
@@ -252,4 +365,63 @@ fn barcode_row(
     }
 
     row.into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openable_barcode_url_requires_trimmed_lowercase_https() {
+        let mk = |payload: &str| DetectedBarcode {
+            payload: payload.to_string(),
+            kind: "QR".to_string(),
+            normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
+        };
+        assert!(is_openable_barcode_url(&mk("https://example.com/ok")));
+        assert!(is_openable_barcode_url(&mk("  https://example.com/trim  ")));
+        assert!(!is_openable_barcode_url(&mk("http://example.com/plain")));
+        assert!(!is_openable_barcode_url(&mk("HTTPS://example.com/upper")));
+        assert!(!is_openable_barcode_url(&mk("javascript:alert(1)")));
+        assert!(!is_openable_barcode_url(&mk("PLAIN-TEXT")));
+    }
+
+    #[test]
+    fn barcode_pill_lifts_above_bottom_toolbar_and_handles() {
+        let display = LogicalSize::new(960.0, 600.0);
+        let insets = SafeAreaInsets {
+            top: 38.0,
+            bottom: 12.0,
+            left: 0.0,
+            right: 0.0,
+        };
+        let base = (insets.bottom + 20.0) as f32;
+
+        // Selection well above bottom edge: stays at default base offset.
+        let mid_sel = LogicalRect::new(100.0, 100.0, 400.0, 250.0);
+        let mid_offset =
+            compute_barcode_pill_bottom_offset(display, insets, Some(mid_sel), true, 1);
+        assert!((mid_offset - base).abs() < f32::EPSILON);
+
+        // Full-screen selection (InsideBottom toolbar): lifts above primary + secondary bar.
+        let full_sel = LogicalRect::new(0.0, 0.0, 960.0, 600.0);
+        let full_offset =
+            compute_barcode_pill_bottom_offset(display, insets, Some(full_sel), true, 1);
+        assert!(
+            full_offset > 100.0,
+            "expected lifted pill above InsideBottom toolbar stack, got {full_offset}"
+        );
+
+        // Selection near bottom edge (BelowSelection primary overlaps default pill):
+        // lifts cleanly above sel_rect.max_y() to clear both toolbar and resize handles.
+        let low_sel = LogicalRect::new(100.0, 200.0, 400.0, 300.0);
+        let low_offset =
+            compute_barcode_pill_bottom_offset(display, insets, Some(low_sel), false, 1);
+        let pill_bottom_y = f64::from(display.height as f32 - low_offset);
+        assert!(
+            pill_bottom_y <= low_sel.max_y() - 10.0,
+            "expected pill bottom ({pill_bottom_y}) above selection bottom edge ({})",
+            low_sel.max_y()
+        );
+    }
 }

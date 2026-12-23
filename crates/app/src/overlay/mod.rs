@@ -1066,7 +1066,7 @@ mod tests {
         app.press_key("mod+s")?;
         app.wait_for("autosave-closed")?;
 
-        // Wait briefly for save_rgba_auto_png background thread to flush the PNG.
+        // Wait briefly for save_rgba_auto_image background thread to flush the PNG.
         let mut found_png = false;
         for _ in 0..40 {
             if std::fs::read_dir(&tmp)?
@@ -1266,15 +1266,24 @@ mod tests {
         app.set_viewport(size(px(960.0), px(600.0)))?;
         app.wait_for("rect=(60,50)")?;
 
+        // First nudge creates snapshot #1.
         app.press_key("right")?;
         app.wait_for("rect=(61,50)")?;
 
+        // Wait past the 400ms coalesce window so the next nudge creates snapshot #2.
+        std::thread::sleep(std::time::Duration::from_millis(420));
         app.press_key("shift+down")?;
         app.wait_for("rect=(61,60)")?;
 
+        // Rapid follow-up nudge within 400ms coalesces into snapshot #2.
+        app.press_key("right")?;
+        app.wait_for("rect=(62,60)")?;
+
+        // First Undo reverts both coalesced nudges back to snapshot #2's baseline.
         app.press_key("mod+z")?;
         app.wait_for("rect=(61,50)")?;
 
+        // Second Undo reverts the earlier nudge back to the original origin.
         app.press_key("mod+z")?;
         app.wait_for("rect=(60,50)")?;
         Ok(())
@@ -1310,6 +1319,11 @@ mod tests {
                         kind: "Code128".to_string(),
                         normalized_bounds: LogicalRect::new(0.4, 0.4, 0.2, 0.1),
                     },
+                    DetectedBarcode {
+                        payload: "http://example.com/insecure".to_string(),
+                        kind: "QR".to_string(),
+                        normalized_bounds: LogicalRect::new(0.6, 0.4, 0.2, 0.1),
+                    },
                 ]);
                 overlay_display_content(ctrl)
             }
@@ -1323,10 +1337,150 @@ mod tests {
         app.wait_for("id:barcode-copy-0")?;
         app.wait_for("id:barcode-open-0")?;
         app.wait_for("id:barcode-copy-1")?;
+        app.wait_for("id:barcode-copy-2")?;
         assert!(
             app.wait_for("id:barcode-open-1").is_err(),
             "plain-text barcode must not expose an Open URL button"
         );
+        assert!(
+            app.wait_for("id:barcode-open-2").is_err(),
+            "http:// barcode must not expose an Open URL button"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_shift_cleared_on_key_up_while_editing_and_barcodes_clear_on_outside_click()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::ocr::DetectedBarcode;
+        use nsh_core::prelude::Scope;
+
+        struct ShiftAndBarcodeHarness;
+        impl Component for ShiftAndBarcodeHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(bridge, OverlayMode::Screenshot, &frame, windows);
+                select_snap_region(&ctrl);
+
+                // Shift released during text editing still clears shift_held.
+                ctrl.set_shift_held(true);
+                ctrl.text_edit.set(Some(state::ActiveTextEdit {
+                    position: LogicalPoint::new(80.0, 80.0),
+                    text: "hello".to_string(),
+                    color: RgbaColor::new(255, 0, 0, 255),
+                    font_size: 16.0,
+                    editing_index: None,
+                }));
+                let mut shift_up = KeyEvent::default();
+                shift_up.key = "Shift".into();
+                shift_up.modifiers.shift = true;
+                ctrl.on_key_up(&shift_up);
+                assert!(!ctrl.shift_held.get_untracked());
+                ctrl.cancel_text_edit();
+
+                // Mouse leave clears shift_held when no draft is active, preserves during draft.
+                ctrl.set_shift_held(true);
+                ctrl.on_mouse_leave();
+                assert!(!ctrl.shift_held.get_untracked());
+                ctrl.set_shift_held(true);
+                ctrl.draft_shape.set(Some(AnnotationShape::Line {
+                    start: LogicalPoint::new(60.0, 50.0),
+                    end: LogicalPoint::new(90.0, 50.0),
+                    color: RgbaColor::new(255, 0, 0, 255),
+                    stroke_width: 2.0,
+                }));
+                ctrl.on_mouse_leave();
+                assert!(ctrl.shift_held.get_untracked());
+                ctrl.draft_shape.set(None);
+
+                // Barcode-only scan clears stale barcodes when clicking outside selection.
+                ctrl.barcodes.set(vec![DetectedBarcode {
+                    payload: "https://example.com".to_string(),
+                    kind: "QR".to_string(),
+                    normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
+                }]);
+                assert!(!ctrl.barcodes.get_untracked().is_empty());
+                ctrl.on_pointer_down(LogicalPoint::new(500.0, 400.0));
+                assert!(ctrl.barcodes.get_untracked().is_empty());
+
+                view()
+                    .test_id("shift-barcode-regression-ok")
+                    .w(px(64.0))
+                    .h(px(24.0))
+                    .child(nsh_core::prelude::text("ok"))
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            ShiftAndBarcodeHarness,
+        >()))?;
+        app.wait_for("id:shift-barcode-regression-ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_autosave_records_recent_capture() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        use nsh_core::prelude::Scope;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "apus-overlay-recent-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp)?;
+        let tmp_str = tmp.to_string_lossy().into_owned();
+
+        struct RecentHarness;
+        thread_local! {
+            static DIR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        }
+        DIR.with(|d| *d.borrow_mut() = tmp_str);
+
+        impl Component for RecentHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let save_dir = DIR.with(|d| d.borrow().clone());
+                let bridge = AppBridge::headless(AppSettings {
+                    custom_save_dir: Some(save_dir),
+                    ..AppSettings::default()
+                });
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(
+                    bridge.clone(),
+                    OverlayMode::Screenshot,
+                    &frame,
+                    windows,
+                );
+                select_snap_region(&ctrl);
+                ctrl.save_png();
+                assert_eq!(bridge.recent_captures_signal().get_untracked().len(), 1);
+                view()
+                    .test_id("recent-capture-ok")
+                    .w(px(64.0))
+                    .h(px(24.0))
+                    .child(nsh_core::prelude::text("ok"))
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            RecentHarness,
+        >()))?;
+        app.wait_for("id:recent-capture-ok")?;
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }
 }

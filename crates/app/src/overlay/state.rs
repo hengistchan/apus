@@ -170,6 +170,9 @@ pub struct OverlayController {
     pub(super) toast: Signal<Option<ToastState>>,
     /// Monotonic counter for toast auto-dismissal.
     toast_seq: Arc<AtomicU64>,
+    /// Last nudge target annotation index and timestamp used to coalesce rapid
+    /// arrow-key undo snapshots within `NUDGE_COALESCE_WINDOW`.
+    pub(super) last_nudge: Arc<Mutex<Option<(usize, Instant)>>>,
     /// Last timestamp an Accessibility UI-element hit-test ran (throttled to ~25Hz).
     pub(super) last_ax_probe: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Cached UI-element Smart Snap rectangle from the latest Accessibility probe.
@@ -223,6 +226,7 @@ impl OverlayController {
             recording_options: signal(settings.recording_options),
             toast: signal(None),
             toast_seq: Arc::new(AtomicU64::new(1)),
+            last_nudge: Arc::new(Mutex::new(None)),
             last_ax_probe: Arc::new(std::sync::Mutex::new(None)),
             cached_ax_rect: signal(None),
         }
@@ -311,6 +315,14 @@ impl OverlayController {
         }
     }
 
+    /// Breaks arrow-key nudge undo coalescing so the next nudge starts a fresh
+    /// undo snapshot.
+    pub(super) fn reset_nudge_coalesce(&self) {
+        if let Ok(mut guard) = self.last_nudge.lock() {
+            *guard = None;
+        }
+    }
+
     /// Persists the current [`RecordingOptions`] back into app settings.
     pub(super) fn persist_recording_options(&self) {
         let options = self.recording_options.get_untracked();
@@ -338,6 +350,7 @@ impl OverlayController {
         }
         self.draft_shape.set(None);
         self.clear_draft_last_point();
+        self.reset_nudge_coalesce();
         self.selected_annotation.set(None);
         self.editing_drag.set(None);
     }
@@ -354,6 +367,7 @@ impl OverlayController {
         self.style.update(|s| s.color = color);
         self.persist_annotation_style();
         if let Some(idx) = self.selected_annotation.get_untracked() {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
                 if let Some(shape) = stack.get_mut(idx) {
@@ -387,6 +401,7 @@ impl OverlayController {
         self.persist_annotation_style();
         let mut updated_blur = false;
         if let Some(idx) = self.selected_annotation.get_untracked() {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
                 if let Some(shape) = stack.get_mut(idx) {
@@ -436,6 +451,7 @@ impl OverlayController {
         self.style.update(|s| s.fill_mode = mode);
         self.persist_annotation_style();
         if let Some(idx) = self.selected_annotation.get_untracked() {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
                 if let Some(shape) = stack.get_mut(idx) {
@@ -575,6 +591,7 @@ impl OverlayController {
         self.selected_annotation.set(None);
         self.draft_shape.set(None);
         self.clear_draft_last_point();
+        self.reset_nudge_coalesce();
         self.annotations.update(|stack| {
             stack.undo();
         });
@@ -586,6 +603,7 @@ impl OverlayController {
         self.selected_annotation.set(None);
         self.draft_shape.set(None);
         self.clear_draft_last_point();
+        self.reset_nudge_coalesce();
         self.annotations.update(|stack| {
             stack.redo();
         });
@@ -593,13 +611,27 @@ impl OverlayController {
     }
 
     /// Nudges the currently selected committed annotation by `(dx, dy)` logical
-    /// points, recording an undo snapshot before mutating.
+    /// points, coalescing undo snapshots for rapid nudges on the same
+    /// annotation index within `400ms`.
     pub fn nudge_selected_annotation(&self, dx: f64, dy: f64) -> bool {
+        const NUDGE_COALESCE_WINDOW: Duration = Duration::from_millis(400);
+
         if self.is_locked_elsewhere() || self.text_edit.get_untracked().is_some() {
             return false;
         }
         let Some(idx) = self.selected_annotation.get_untracked() else {
             return false;
+        };
+        let now = Instant::now();
+        let should_snapshot = match self.last_nudge.lock() {
+            Ok(mut guard) => {
+                let coalesce = guard.is_some_and(|(prev_idx, prev_at)| {
+                    prev_idx == idx && now.duration_since(prev_at) < NUDGE_COALESCE_WINDOW
+                });
+                *guard = Some((idx, now));
+                !coalesce
+            }
+            Err(_) => true,
         };
         let mut nudged = false;
         let mut touched_blur = false;
@@ -607,7 +639,9 @@ impl OverlayController {
             if stack.get(idx).is_none() {
                 return;
             }
-            stack.snapshot_for_edit();
+            if should_snapshot {
+                stack.snapshot_for_edit();
+            }
             if let Some(shape) = stack.get_mut(idx) {
                 nudge_shape(shape, dx, dy);
                 nudged = true;
@@ -632,6 +666,7 @@ impl OverlayController {
             return false;
         };
         self.selected_annotation.set(None);
+        self.reset_nudge_coalesce();
         let mut removed = false;
         self.annotations.update(|stack| {
             removed = stack.remove(idx).is_some();
@@ -664,6 +699,7 @@ impl OverlayController {
             font_size: edit.font_size,
         };
         if let Some(idx) = edit.editing_index {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
                 if let Some(slot) = stack.get_mut(idx) {
@@ -671,6 +707,7 @@ impl OverlayController {
                 }
             });
         } else {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.push(shape);
             });

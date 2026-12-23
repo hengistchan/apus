@@ -133,12 +133,61 @@ struct CaptureStartContext {
     bridge: AppBridge,
     owner: Owner,
     active_session_id: Signal<Option<u64>>,
+    is_paused: Signal<bool>,
     recording_error: Signal<Option<String>>,
     active_handle: Arc<Mutex<Option<Box<dyn ActiveRecording>>>>,
     startup_done: Arc<AtomicBool>,
     active_flag: Arc<AtomicBool>,
     elapsed_tracker: Arc<Mutex<ElapsedTracker>>,
     is_paused_flag: Arc<AtomicBool>,
+}
+
+enum InstallOutcome {
+    Installed { pause_error: Option<String> },
+    Inactive(Box<dyn ActiveRecording>),
+    LockPoisoned(Box<dyn ActiveRecording>),
+}
+
+/// Stores a newly started recording handle under `active_handle`, reconciling
+/// any pause toggle that raced with asynchronous startup inside the same lock.
+fn install_started_handle(
+    active_handle: &Mutex<Option<Box<dyn ActiveRecording>>>,
+    active_flag: &AtomicBool,
+    is_paused_flag: &AtomicBool,
+    elapsed_tracker: &Mutex<ElapsedTracker>,
+    handle: Box<dyn ActiveRecording>,
+) -> InstallOutcome {
+    let Ok(mut guard) = active_handle.lock() else {
+        return InstallOutcome::LockPoisoned(handle);
+    };
+    if !active_flag.load(Ordering::Acquire) {
+        return InstallOutcome::Inactive(handle);
+    }
+    let mut pause_error = None;
+    if is_paused_flag.load(Ordering::Acquire)
+        && let Err(err) = handle.pause()
+    {
+        is_paused_flag.store(false, Ordering::Release);
+        if let Ok(mut tracker) = elapsed_tracker.lock() {
+            tracker.resume(Instant::now());
+        }
+        pause_error = Some(err.to_string());
+    }
+    *guard = Some(handle);
+    InstallOutcome::Installed { pause_error }
+}
+
+/// Reads the live microphone level without dropping to `0.0` on mutex contention.
+fn sample_mic_level_or_hold(
+    active_handle: &Mutex<Option<Box<dyn ActiveRecording>>>,
+    prev_level: f32,
+) -> f32 {
+    let raw = match active_handle.try_lock() {
+        Ok(guard) => guard.as_ref().map(|rec| rec.mic_level()).unwrap_or(0.0),
+        Err(std::sync::TryLockError::WouldBlock) => prev_level,
+        Err(std::sync::TryLockError::Poisoned(_)) => 0.0,
+    };
+    normalize_mic_level(raw)
 }
 
 impl CaptureStartContext {
@@ -151,6 +200,10 @@ impl CaptureStartContext {
         }
 
         let Some(services) = self.bridge.services.clone() else {
+            self.active_flag.store(false, Ordering::Release);
+            if let Ok(mut tracker) = self.elapsed_tracker.lock() {
+                tracker.reset();
+            }
             self.startup_done.store(true, Ordering::Release);
             if self.owner.is_live() && self.active_session_id.get_untracked() == Some(session.id) {
                 self.recording_error
@@ -190,14 +243,37 @@ impl CaptureStartContext {
             match started {
                 Ok(Ok(handle)) => {
                     if ctx.owner.is_live()
-                        && ctx.active_flag.load(Ordering::Acquire)
                         && ctx.active_session_id.get_untracked() == Some(my_session_id)
                     {
-                        if ctx.is_paused_flag.load(Ordering::Acquire) {
-                            let _ = handle.pause();
-                        }
-                        if let Ok(mut guard) = ctx.active_handle.lock() {
-                            *guard = Some(handle);
+                        match install_started_handle(
+                            &ctx.active_handle,
+                            &ctx.active_flag,
+                            &ctx.is_paused_flag,
+                            &ctx.elapsed_tracker,
+                            handle,
+                        ) {
+                            InstallOutcome::Installed { pause_error } => {
+                                if let Some(err) = pause_error {
+                                    tracing::warn!(error = %err, "failed to pause newly started recording");
+                                    ctx.is_paused.set(false);
+                                    ctx.recording_error.set(Some(err));
+                                }
+                            }
+                            InstallOutcome::Inactive(h) => {
+                                let _ = blocking(move || h.cancel()).await;
+                            }
+                            InstallOutcome::LockPoisoned(h) => {
+                                tracing::error!("recording handle mutex poisoned during startup");
+                                if ctx.active_session_id.get_untracked() == Some(my_session_id) {
+                                    ctx.active_flag.store(false, Ordering::Release);
+                                    if let Ok(mut tracker) = ctx.elapsed_tracker.lock() {
+                                        tracker.reset();
+                                    }
+                                    ctx.recording_error
+                                        .set(Some("recording state lock poisoned".to_string()));
+                                }
+                                let _ = blocking(move || h.cancel()).await;
+                            }
                         }
                     } else {
                         let _ = blocking(move || handle.cancel()).await;
@@ -208,7 +284,13 @@ impl CaptureStartContext {
                     if ctx.owner.is_live()
                         && ctx.active_session_id.get_untracked() == Some(my_session_id)
                     {
+                        ctx.active_flag.store(false, Ordering::Release);
+                        if let Ok(mut tracker) = ctx.elapsed_tracker.lock() {
+                            tracker.reset();
+                        }
                         ctx.recording_error.set(Some(err.to_string()));
+                    } else if !ctx.owner.is_live() {
+                        ctx.active_flag.store(false, Ordering::Release);
                     }
                 }
                 Err(join_err) => {
@@ -216,7 +298,13 @@ impl CaptureStartContext {
                     if ctx.owner.is_live()
                         && ctx.active_session_id.get_untracked() == Some(my_session_id)
                     {
+                        ctx.active_flag.store(false, Ordering::Release);
+                        if let Ok(mut tracker) = ctx.elapsed_tracker.lock() {
+                            tracker.reset();
+                        }
                         ctx.recording_error.set(Some(join_err.to_string()));
+                    } else if !ctx.owner.is_live() {
+                        ctx.active_flag.store(false, Ordering::Release);
                     }
                 }
             }
@@ -248,43 +336,76 @@ impl HudState {
         if self.countdown_remaining.get_untracked().is_some() {
             return;
         }
-        let target_paused = !self.is_paused.get_untracked();
-        let res = match self.active_handle.lock() {
-            Ok(guard) => match guard.as_ref() {
-                Some(rec) => {
-                    if target_paused {
-                        rec.pause()
-                    } else {
-                        rec.resume()
+        let prev_paused = self.is_paused.get_untracked();
+        let target_paused = !prev_paused;
+        let now = Instant::now();
+        let outcome: Result<Option<u64>, String> = match self.active_handle.lock() {
+            Ok(guard) => {
+                let op_res = match guard.as_ref() {
+                    Some(rec) => {
+                        if target_paused {
+                            rec.pause()
+                        } else {
+                            rec.resume()
+                        }
+                    }
+                    None => Ok(()),
+                };
+                match op_res {
+                    Ok(()) => {
+                        let secs = self.elapsed_tracker.lock().ok().map(|mut tracker| {
+                            if target_paused {
+                                tracker.pause(now);
+                            } else {
+                                tracker.resume(now);
+                            }
+                            tracker.elapsed(now).as_secs()
+                        });
+                        self.is_paused_flag.store(target_paused, Ordering::Release);
+                        Ok(secs)
+                    }
+                    Err(err) => {
+                        self.is_paused_flag.store(prev_paused, Ordering::Release);
+                        if let Ok(mut tracker) = self.elapsed_tracker.lock() {
+                            if prev_paused {
+                                tracker.pause(now);
+                            } else {
+                                tracker.resume(now);
+                            }
+                        }
+                        Err(err.to_string())
                     }
                 }
-                None => Ok(()),
-            },
-            Err(_) => Ok(()),
+            }
+            Err(_) => {
+                self.is_paused_flag.store(prev_paused, Ordering::Release);
+                Err("recording state lock poisoned".to_string())
+            }
         };
 
-        if let Err(err) = res {
-            tracing::warn!(error = %err, paused = target_paused, "failed to toggle recording pause");
-            self.recording_error.set(Some(err.to_string()));
-            return;
-        }
-
-        let now = Instant::now();
-        if let Ok(mut tracker) = self.elapsed_tracker.lock() {
-            if target_paused {
-                tracker.pause(now);
-            } else {
-                tracker.resume(now);
+        match outcome {
+            Ok(secs) => {
+                if let Some(secs) = secs
+                    && self.elapsed_secs.get_untracked() != secs
+                {
+                    self.elapsed_secs.set(secs);
+                }
+                self.is_paused.set(target_paused);
+                if target_paused {
+                    self.mic_level.set(0.0);
+                }
             }
-            let secs = tracker.elapsed(now).as_secs();
-            if self.elapsed_secs.get_untracked() != secs {
-                self.elapsed_secs.set(secs);
+            Err(err) => {
+                tracing::warn!(error = %err, paused = target_paused, "failed to toggle recording pause");
+                self.is_paused.set(prev_paused);
+                if let Ok(tracker) = self.elapsed_tracker.lock() {
+                    let secs = tracker.elapsed(now).as_secs();
+                    if self.elapsed_secs.get_untracked() != secs {
+                        self.elapsed_secs.set(secs);
+                    }
+                }
+                self.recording_error.set(Some(err));
             }
-        }
-        self.is_paused_flag.store(target_paused, Ordering::Release);
-        self.is_paused.set(target_paused);
-        if target_paused {
-            self.mic_level.set(0.0);
         }
     }
 }
@@ -335,7 +456,15 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
     let pulse_on: Signal<bool> = signal(true);
     let is_paused: Signal<bool> = signal(false);
     let mic_level: Signal<f32> = signal(0.0);
-    let countdown_remaining: Signal<Option<u8>> = signal(None);
+    let initial_session = session_sig.get_untracked();
+    let initial_countdown = initial_session
+        .as_ref()
+        .filter(|s| s.is_recording)
+        .and_then(|_| {
+            let secs = bridge.settings_snapshot().recording_countdown_secs;
+            (secs > 0).then_some(secs)
+        });
+    let countdown_remaining: Signal<Option<u8>> = signal(initial_countdown);
     let recording_error: Signal<Option<String>> = signal(None);
     let finalizing_error: Signal<Option<String>> = signal(None);
     let completed_recording: Signal<Option<CompletedRecording>> = signal(None);
@@ -346,7 +475,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
         .services
         .as_ref()
         .is_some_and(|svc| svc.permissions.accessibility_status() == PermissionStatus::Granted);
-    let initial_options = session_sig.get_untracked().map_or_else(
+    let initial_options = initial_session.map_or_else(
         || RecordingOptions {
             show_click_highlight: true,
             show_keystrokes: initial_keys_enabled,
@@ -372,6 +501,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
         bridge: bridge.clone(),
         owner: host_owner,
         active_session_id,
+        is_paused,
         recording_error,
         active_handle: Arc::clone(&active_handle),
         startup_done: Arc::clone(&startup_done),
@@ -409,7 +539,6 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                         });
                     }
 
-                    active_session_id.set(Some(session.id));
                     options_sig.set(session.options);
                     show_click_highlight.set(session.options.show_click_highlight);
                     show_keystrokes.set(session.options.show_keystrokes);
@@ -424,9 +553,12 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                         tracker.reset();
                     }
 
+                    // Set `countdown_remaining` before `active_session_id` so the
+                    // HUD and Effects windows never mount with a stale countdown.
                     let countdown_secs = bridge_eff.settings_snapshot().recording_countdown_secs;
                     if countdown_secs == 0 {
                         countdown_remaining.set(None);
+                        active_session_id.set(Some(session.id));
                         capture_eff.begin(session);
                         return;
                     }
@@ -434,6 +566,7 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                     active_eff.store(false, Ordering::SeqCst);
                     startup_eff.store(false, Ordering::Release);
                     countdown_remaining.set(Some(countdown_secs));
+                    active_session_id.set(Some(session.id));
 
                     let cd_seq_bg = Arc::clone(&cd_seq_eff);
                     let capture_bg = capture_eff.clone();
@@ -630,13 +763,8 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
                 .effective_audio()
                 .capture_microphone
             {
-                let raw_lvl = handle_tick
-                    .try_lock()
-                    .ok()
-                    .and_then(|guard| guard.as_ref().map(|rec| rec.mic_level()))
-                    .unwrap_or(0.0);
-                let lvl = normalize_mic_level(raw_lvl);
                 let prev = mic_level.get_untracked();
+                let lvl = sample_mic_level_or_hold(&handle_tick, prev);
                 if (prev - lvl).abs() > 0.02 || (lvl == 0.0 && prev != 0.0) {
                     mic_level.set(lvl);
                 }
@@ -677,7 +805,11 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
     view()
         // 1. Active Recording: Click-through Region Guide Border (`WindowKind::Overlay`)
         .child(when(
-            move || session_sig.get().is_some_and(|s| s.is_recording),
+            move || {
+                session_sig
+                    .get()
+                    .is_some_and(|s| s.is_recording && active_session_id.get() == Some(s.id))
+            },
             move || {
                 let Some(session) = session_sig.get_untracked() else {
                     return view().into_element();
@@ -692,7 +824,9 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
         // 2. Active Recording: Click-through Effects Overlay (Ripples + Keystroke HUD)
         .child(when(
             move || {
-                session_sig.get().is_some_and(|s| s.is_recording)
+                session_sig
+                    .get()
+                    .is_some_and(|s| s.is_recording && active_session_id.get() == Some(s.id))
                     && countdown_remaining.get().is_none()
                     && (show_click_highlight.get() || show_keystrokes.get())
             },
@@ -711,7 +845,11 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
         ))
         // 3. Active Recording: Draggable Floating Control Capsule (`WindowKind::Panel`)
         .child(when(
-            move || session_sig.get().is_some_and(|s| s.is_recording),
+            move || {
+                session_sig
+                    .get()
+                    .is_some_and(|s| s.is_recording && active_session_id.get() == Some(s.id))
+            },
             move || {
                 let Some(session) = session_sig.get_untracked() else {
                     return view().into_element();
@@ -819,7 +957,13 @@ fn region_guide_window(
 fn floating_hud_window(session: &RecordingSession, state: HudState) -> AnyElement {
     let hud_bounds = compute_recording_hud_bounds(session.display.bounds, session.region);
 
-    let attrs = crate::window_presets::floating_panel(false);
+    let mut attrs = crate::window_presets::floating_panel(false);
+    let focus_for_countdown = state.countdown_remaining.get_untracked().is_some();
+    if focus_for_countdown {
+        // Activate and focus during the pre-recording countdown so `Esc` can
+        // cancel cleanly even while Apus runs in `ActivationPolicy::Accessory`.
+        attrs.activate = Some(true);
+    }
 
     let bridge_close = state.bridge.clone();
 
@@ -840,7 +984,12 @@ fn floating_hud_window(session: &RecordingSession, state: HudState) -> AnyElemen
                 bridge_close.close_recording();
             }
         })
-        .content(move || hud_capsule_content(state.clone()))
+        .content(move || {
+            if focus_for_countdown {
+                nsh_core::element::desktop::current_window().focus();
+            }
+            hud_capsule_content(state.clone())
+        })
         .into_element()
 }
 
@@ -1555,6 +1704,260 @@ mod tests {
         app.press("id:cd-cancel")?;
         app.settle();
         assert!(!app.screen().matches("id:rec-countdown-badge")?);
+        Ok(())
+    }
+
+    struct StubRecording {
+        paused: AtomicBool,
+        pause_fails: bool,
+        resume_fails: bool,
+        mic: f32,
+    }
+
+    impl ActiveRecording for StubRecording {
+        fn stop(self: Box<Self>) -> Result<PathBuf, apus_platform::PlatformError> {
+            Ok(PathBuf::new())
+        }
+
+        fn cancel(self: Box<Self>) {}
+
+        fn pause(&self) -> Result<(), apus_platform::PlatformError> {
+            if self.pause_fails {
+                return Err(apus_platform::PlatformError::Backend(
+                    "pause failed".to_string(),
+                ));
+            }
+            self.paused.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), apus_platform::PlatformError> {
+            if self.resume_fails {
+                return Err(apus_platform::PlatformError::Backend(
+                    "resume failed".to_string(),
+                ));
+            }
+            self.paused.store(false, Ordering::Release);
+            Ok(())
+        }
+
+        fn is_paused(&self) -> bool {
+            self.paused.load(Ordering::Acquire)
+        }
+
+        fn mic_level(&self) -> f32 {
+            self.mic
+        }
+    }
+
+    #[test]
+    fn install_started_handle_reconciles_pause_race_and_handles_errors() {
+        let active_handle: Mutex<Option<Box<dyn ActiveRecording>>> = Mutex::new(None);
+        let active_flag = AtomicBool::new(true);
+        let is_paused_flag = AtomicBool::new(true);
+        let elapsed_tracker = Mutex::new(ElapsedTracker::default());
+        elapsed_tracker
+            .lock()
+            .expect("tracker lock")
+            .pause(Instant::now());
+
+        let ok_stub = Box::new(StubRecording {
+            paused: AtomicBool::new(false),
+            pause_fails: false,
+            resume_fails: false,
+            mic: 0.4,
+        });
+        match install_started_handle(
+            &active_handle,
+            &active_flag,
+            &is_paused_flag,
+            &elapsed_tracker,
+            ok_stub,
+        ) {
+            InstallOutcome::Installed { pause_error } => assert!(pause_error.is_none()),
+            _ => panic!("expected Installed outcome"),
+        }
+        assert!(
+            active_handle
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .expect("handle")
+                .is_paused()
+        );
+
+        // When pause() fails during startup reconciliation, state reverts to unpaused.
+        let active_handle_err: Mutex<Option<Box<dyn ActiveRecording>>> = Mutex::new(None);
+        let is_paused_flag_err = AtomicBool::new(true);
+        let elapsed_err = Mutex::new(ElapsedTracker::default());
+        let fail_stub = Box::new(StubRecording {
+            paused: AtomicBool::new(false),
+            pause_fails: true,
+            resume_fails: false,
+            mic: 0.0,
+        });
+        match install_started_handle(
+            &active_handle_err,
+            &active_flag,
+            &is_paused_flag_err,
+            &elapsed_err,
+            fail_stub,
+        ) {
+            InstallOutcome::Installed { pause_error } => {
+                assert_eq!(
+                    pause_error.as_deref(),
+                    Some("platform backend error: pause failed")
+                );
+            }
+            _ => panic!("expected Installed outcome with pause error"),
+        }
+        assert!(!is_paused_flag_err.load(Ordering::Acquire));
+        assert!(
+            elapsed_err
+                .lock()
+                .expect("tracker lock")
+                .running_since
+                .is_some()
+        );
+
+        // When active_flag turned false before locking, handle is returned as Inactive.
+        active_flag.store(false, Ordering::Release);
+        let inactive_stub = Box::new(StubRecording {
+            paused: AtomicBool::new(false),
+            pause_fails: false,
+            resume_fails: false,
+            mic: 0.0,
+        });
+        assert!(matches!(
+            install_started_handle(
+                &active_handle_err,
+                &active_flag,
+                &is_paused_flag_err,
+                &elapsed_err,
+                inactive_stub,
+            ),
+            InstallOutcome::Inactive(_)
+        ));
+    }
+
+    #[test]
+    fn sample_mic_level_holds_previous_value_on_contention() {
+        let handle: Arc<Mutex<Option<Box<dyn ActiveRecording>>>> =
+            Arc::new(Mutex::new(Some(Box::new(StubRecording {
+                paused: AtomicBool::new(false),
+                pause_fails: false,
+                resume_fails: false,
+                mic: 0.72,
+            }))));
+
+        assert!((sample_mic_level_or_hold(&handle, 0.3) - 0.72).abs() < 1e-6);
+
+        let guard = handle.lock().expect("hold lock to simulate contention");
+        assert!((sample_mic_level_or_hold(&handle, 0.55) - 0.55).abs() < 1e-6);
+        drop(guard);
+    }
+
+    #[test]
+    fn toggle_pause_reverts_and_clears_active_flag_on_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::coords::DisplayInfo;
+        use apus_core::settings::AppSettings;
+        use nsh_core::prelude::{Component, NoEvent, Scope};
+        use nsh_engine::EngineConfig;
+
+        struct ErrorStateFixture;
+        impl Component for ErrorStateFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let active_session_id = signal(Some(1_u64));
+                let is_paused = signal(false);
+                let recording_error = signal(None);
+                let active_flag = Arc::new(AtomicBool::new(true));
+                let startup_done = Arc::new(AtomicBool::new(false));
+                let is_paused_flag = Arc::new(AtomicBool::new(false));
+                let elapsed_tracker = Arc::new(Mutex::new(ElapsedTracker::default()));
+                let active_handle: Arc<Mutex<Option<Box<dyn ActiveRecording>>>> =
+                    Arc::new(Mutex::new(Some(Box::new(StubRecording {
+                        paused: AtomicBool::new(false),
+                        pause_fails: true,
+                        resume_fails: false,
+                        mic: 0.0,
+                    }))));
+
+                // 1. Failing pause() reverts UI/flag and records error.
+                let hud = HudState {
+                    bridge: bridge.clone(),
+                    initial_options: RecordingOptions::default(),
+                    elapsed_secs: signal(0),
+                    pulse_on: signal(true),
+                    is_paused,
+                    mic_level: signal(0.0),
+                    countdown_remaining: signal(None),
+                    recording_error,
+                    options_sig: signal(RecordingOptions::default()),
+                    show_click_highlight: signal(false),
+                    show_keystrokes: signal(false),
+                    active_handle: Arc::clone(&active_handle),
+                    elapsed_tracker: Arc::clone(&elapsed_tracker),
+                    is_paused_flag: Arc::clone(&is_paused_flag),
+                };
+                hud.toggle_pause();
+                assert!(!is_paused.get_untracked());
+                assert!(!is_paused_flag.load(Ordering::Acquire));
+                assert_eq!(
+                    recording_error.get_untracked().as_deref(),
+                    Some("platform backend error: pause failed")
+                );
+
+                // 2. Startup with missing platform services clears active_flag.
+                recording_error.set(None);
+                let ctx = CaptureStartContext {
+                    bridge,
+                    owner: Owner::current(),
+                    active_session_id,
+                    is_paused,
+                    recording_error,
+                    active_handle,
+                    startup_done: Arc::clone(&startup_done),
+                    active_flag: Arc::clone(&active_flag),
+                    elapsed_tracker,
+                    is_paused_flag,
+                };
+                let session = RecordingSession {
+                    id: 1,
+                    display: DisplayInfo {
+                        id: 1,
+                        bounds: LogicalRect::new(0.0, 0.0, 400.0, 300.0),
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    },
+                    region: LogicalRect::new(0.0, 0.0, 200.0, 150.0),
+                    options: RecordingOptions::default(),
+                    is_recording: true,
+                };
+                ctx.begin(session);
+                assert!(!active_flag.load(Ordering::Acquire));
+                assert!(startup_done.load(Ordering::Acquire));
+                assert_eq!(
+                    recording_error.get_untracked().as_deref(),
+                    Some("platform services unavailable")
+                );
+                view()
+                    .test_id("error-state-ok")
+                    .w(px(64.0))
+                    .h(px(24.0))
+                    .child(text("ok"))
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                ErrorStateFixture,
+            >()))?;
+        app.wait_for("id:error-state-ok")?;
         Ok(())
     }
 }

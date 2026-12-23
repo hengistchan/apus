@@ -99,6 +99,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
     let style_sig = ctrl.style;
     let ann_sig = ctrl.annotations;
     let ocr_sig = ctrl.ocr;
+    let barcodes_sig = ctrl.barcodes;
     let rec_sig = ctrl.recording_options;
     let settings_sig = ctrl.bridge.settings_signal();
 
@@ -142,6 +143,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         let style = style_sig.get();
         let stack = ann_sig.get();
         let ocr_state = ocr_sig.get();
+        let has_barcodes = !barcodes_sig.get().is_empty();
         let selected_shape = ctrl.selected_shape();
         let selected_shape_tool = selected_shape.as_ref().map(AnnotationShape::tool_kind);
 
@@ -290,7 +292,7 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         primary = primary.child(divider(theme));
 
         // 3. OCR, Scroll, Pin, Save, Copy CTA, Close.
-        let ocr_active = !matches!(ocr_state, OcrUiState::Idle);
+        let ocr_active = !matches!(ocr_state, OcrUiState::Idle) || has_barcodes;
         let ocr_ink = if ocr_active {
             theme.ink_strong
         } else {
