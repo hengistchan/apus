@@ -28,6 +28,8 @@ pub struct SharedSettings {
     writer_active: Arc<AtomicBool>,
     /// Serializes background writers so the file is never written concurrently.
     write_lock: Arc<Mutex<()>>,
+    /// Last disk persist failure, if the background writer could not save.
+    persist_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for SharedSettings {
@@ -46,6 +48,7 @@ impl SharedSettings {
             revision: Arc::default(),
             writer_active: Arc::default(),
             write_lock: Arc::default(),
+            persist_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -74,6 +77,7 @@ impl SharedSettings {
             revision: Arc::default(),
             writer_active: Arc::default(),
             write_lock: Arc::default(),
+            persist_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -109,6 +113,7 @@ impl SharedSettings {
             let latest = Arc::clone(&self.revision);
             let active = Arc::clone(&self.writer_active);
             let lock = Arc::clone(&self.write_lock);
+            let persist_error = Arc::clone(&self.persist_error);
             let path = path.clone();
             std::thread::spawn(move || {
                 let _guard = lock
@@ -120,14 +125,24 @@ impl SharedSettings {
                         .read()
                         .map(|g| g.to_config_string())
                         .unwrap_or_default();
-                    if !contents.is_empty()
-                        && let Err(err) = write_atomic(&path, &contents)
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            path = %path.display(),
-                            "failed to persist Apus settings"
-                        );
+                    if !contents.is_empty() {
+                        match write_atomic(&path, &contents) {
+                            Ok(()) => {
+                                if let Ok(mut slot) = persist_error.lock() {
+                                    *slot = None;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    error = %err,
+                                    path = %path.display(),
+                                    "failed to persist Apus settings"
+                                );
+                                if let Ok(mut slot) = persist_error.lock() {
+                                    *slot = Some(err.to_string());
+                                }
+                            }
+                        }
                     }
                     if latest.load(Ordering::SeqCst) == target_rev {
                         active.store(false, Ordering::Release);
@@ -143,6 +158,15 @@ impl SharedSettings {
             });
         }
         updated
+    }
+
+    /// Takes the latest settings persist error, if the background writer failed.
+    #[must_use]
+    pub fn take_persist_error(&self) -> Option<String> {
+        self.persist_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Resolves the active destination directory for saved screenshots and recordings.
@@ -185,5 +209,47 @@ fn default_config_path() -> Option<PathBuf> {
                 .join("apus")
                 .join("settings.conf"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn persist_failure_is_recorded_for_the_ui() {
+        let dir =
+            std::env::temp_dir().join(format!("apus-settings-persist-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("settings.conf");
+        // Make the destination a directory so atomic rename cannot succeed.
+        std::fs::create_dir_all(&path).expect("blocking directory");
+
+        let store = SharedSettings {
+            inner: Arc::new(RwLock::new(AppSettings::default())),
+            path: Some(path),
+            revision: Arc::default(),
+            writer_active: Arc::default(),
+            write_lock: Arc::default(),
+            persist_error: Arc::new(Mutex::new(None)),
+        };
+        store.update(|settings| settings.diagnostics_enabled = true);
+
+        let started = Instant::now();
+        let mut seen = None;
+        while started.elapsed() < Duration::from_secs(2) {
+            seen = store.take_persist_error();
+            if seen.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            seen.is_some(),
+            "a failed settings write must be recorded instead of only logged"
+        );
     }
 }

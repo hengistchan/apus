@@ -377,6 +377,18 @@ impl AppBridge {
         {
             self.sync_tray();
         }
+        let bridge = self.clone();
+        self.spawn_detached(async move {
+            nsh_core::prelude::timer(std::time::Duration::from_millis(250)).await;
+            if bridge.shared_settings.take_persist_error().is_some() {
+                let lang = bridge.current_language();
+                bridge.notify(
+                    "apus.settings.persist",
+                    crate::i18n::strings(lang).notify_title,
+                    crate::i18n::strings(lang).notify_settings_persist_failed,
+                );
+            }
+        });
         updated
     }
 
