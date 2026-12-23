@@ -142,6 +142,252 @@ pub fn save_rgba_as_png_with_profile(
     Ok(())
 }
 
+fn validate_rgba_buffer(
+    rgba: &[u8],
+    size: PhysicalSize,
+    format_name: &str,
+) -> Result<usize, PlatformError> {
+    if size.width == 0 || size.height == 0 {
+        return Err(PlatformError::Backend(format!(
+            "{format_name} encode error: image dimensions must be non-zero"
+        )));
+    }
+    let expected_len = (size.width as usize)
+        .checked_mul(size.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| {
+            PlatformError::Backend(format!("{format_name} encode error: image size overflow"))
+        })?;
+    if rgba.len() < expected_len {
+        return Err(PlatformError::Backend(format!(
+            "{format_name} encode error: RGBA buffer too small (got {}, expected {expected_len})",
+            rgba.len()
+        )));
+    }
+    Ok(expected_len)
+}
+
+/// Encodes an RGBA8 pixel buffer into JPEG bytes in memory using the native
+/// platform encoder (macOS ImageIO `CGImageDestination`).
+///
+/// `quality` is clamped to `1..=100` (mapped to `0.01..=1.0`). When
+/// `scale_factor` is finite and positive, DPI metadata (`72.0 * scale_factor`)
+/// is embedded in the output. Alpha bytes are ignored (`NoneSkipLast`).
+pub fn encode_rgba_to_jpeg(
+    rgba: &[u8],
+    size: PhysicalSize,
+    quality: u8,
+    scale_factor: f64,
+) -> Result<Vec<u8>, PlatformError> {
+    let expected_len = validate_rgba_buffer(rgba, size, "JPEG")?;
+    let clamped_quality = quality.clamp(1, 100);
+    #[cfg(target_os = "macos")]
+    {
+        encode_rgba_to_jpeg_macos(&rgba[..expected_len], size, clamped_quality, scale_factor)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (expected_len, clamped_quality, scale_factor);
+        Err(PlatformError::Unimplemented("JPEG encoding"))
+    }
+}
+
+/// Writes an RGBA8 pixel buffer to `path` as a JPEG file.
+///
+/// See [`encode_rgba_to_jpeg`] for `quality` and `scale_factor` semantics.
+pub fn save_rgba_as_jpeg(
+    rgba: &[u8],
+    size: PhysicalSize,
+    quality: u8,
+    scale_factor: f64,
+    path: &Path,
+) -> Result<(), PlatformError> {
+    let bytes = encode_rgba_to_jpeg(rgba, size, quality, scale_factor)?;
+    std::fs::write(path, bytes)
+        .map_err(|err| PlatformError::Backend(format!("failed to write {}: {err}", path.display())))
+}
+
+#[cfg(target_os = "macos")]
+fn encode_rgba_to_jpeg_macos(
+    rgba: &[u8],
+    size: PhysicalSize,
+    quality: u8,
+    scale_factor: f64,
+) -> Result<Vec<u8>, PlatformError> {
+    use objc2_core_foundation::{CFData, CFDictionary, CFMutableData, CFNumber, CFString};
+    use objc2_core_graphics::{
+        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
+        CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    };
+    use objc2_image_io::{
+        CGImageDestination, kCGImageDestinationLossyCompressionQuality, kCGImagePropertyDPIHeight,
+        kCGImagePropertyDPIWidth,
+    };
+
+    let width = size.width as usize;
+    let height = size.height as usize;
+    let bytes_per_row = width
+        .checked_mul(4)
+        .ok_or_else(|| PlatformError::Backend("JPEG encode error: row stride overflow".into()))?;
+    let cf_len = isize::try_from(rgba.len()).map_err(|_| {
+        PlatformError::Backend("JPEG encode error: image byte length exceeds CFIndex".into())
+    })?;
+
+    // SAFETY: `rgba` is valid for `cf_len` bytes while `CFData::new` copies it
+    // into an immutable `CFData` buffer.
+    let cf_data = unsafe { CFData::new(None, rgba.as_ptr(), cf_len) }.ok_or_else(|| {
+        PlatformError::Backend("JPEG encode error: failed to create CFData".into())
+    })?;
+    let provider = CGDataProvider::with_cf_data(Some(&cf_data)).ok_or_else(|| {
+        PlatformError::Backend("JPEG encode error: failed to create CGDataProvider".into())
+    })?;
+    // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics global constant.
+    let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+        .or_else(CGColorSpace::new_device_rgb)
+        .ok_or_else(|| {
+            PlatformError::Backend("JPEG encode error: failed to create CGColorSpace".into())
+        })?;
+    let bitmap_info =
+        CGBitmapInfo(CGImageAlphaInfo::NoneSkipLast.0 | CGImageByteOrderInfo::Order32Big.0);
+
+    // SAFETY: `provider` holds `bytes_per_row * height` bytes of 8-bpc RGBx pixels
+    // (`Order32Big | NoneSkipLast`) and `decode` is null.
+    let image = unsafe {
+        CGImage::new(
+            width,
+            height,
+            8,
+            32,
+            bytes_per_row,
+            Some(&color_space),
+            bitmap_info,
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+    .ok_or_else(|| PlatformError::Backend("JPEG encode error: CGImage::new failed".into()))?;
+
+    let out_data = CFMutableData::new(None, 0).ok_or_else(|| {
+        PlatformError::Backend("JPEG encode error: failed to allocate CFMutableData".into())
+    })?;
+    let uti_jpeg = CFString::from_static_str("public.jpeg");
+
+    // SAFETY: `out_data` and `uti_jpeg` are valid CoreFoundation objects for
+    // creating a single-image ImageIO destination.
+    let dest = unsafe { CGImageDestination::with_data(&out_data, &uti_jpeg, 1, None) }.ok_or_else(
+        || PlatformError::Backend("JPEG encode error: CGImageDestination init failed".into()),
+    )?;
+
+    let quality_num = CFNumber::new_f64(f64::from(quality) / 100.0);
+    let options = if scale_factor.is_finite() && scale_factor > 0.0 {
+        let dpi_num = CFNumber::new_f64(72.0 * scale_factor.max(1.0));
+        // SAFETY: ImageIO property keys are immutable static `CFString` constants.
+        unsafe {
+            CFDictionary::<CFString, CFNumber>::from_slices(
+                &[
+                    kCGImageDestinationLossyCompressionQuality,
+                    kCGImagePropertyDPIWidth,
+                    kCGImagePropertyDPIHeight,
+                ],
+                &[&quality_num, &dpi_num, &dpi_num],
+            )
+        }
+    } else {
+        // SAFETY: `kCGImageDestinationLossyCompressionQuality` is an immutable static `CFString`.
+        unsafe {
+            CFDictionary::<CFString, CFNumber>::from_slices(
+                &[kCGImageDestinationLossyCompressionQuality],
+                &[&quality_num],
+            )
+        }
+    };
+
+    // SAFETY: `image` and `options` match the `CFString -> CFNumber` schema
+    // expected by `CGImageDestinationAddImage` and `CGImageDestinationFinalize`.
+    let finalized = unsafe {
+        dest.add_image(&image, Some(options.as_opaque()));
+        dest.finalize()
+    };
+    if !finalized {
+        return Err(PlatformError::Backend(
+            "JPEG encode error: CGImageDestination finalize failed".into(),
+        ));
+    }
+
+    // SAFETY: `out_data` is finalized and not mutated while copying bytes out.
+    let bytes = unsafe { out_data.as_bytes_unchecked() };
+    Ok(bytes.to_vec())
+}
+
+/// Maximum width or height accepted by the WebP bitstream format.
+const MAX_WEBP_DIMENSION: u32 = 16_384;
+
+/// Encodes an RGBA8 pixel buffer into WebP bytes in memory using the pure-Rust
+/// `image-webp` encoder (cross-platform on macOS, Windows, and Linux).
+///
+/// `quality` is clamped to `1..=100`: `100` selects lossless VP8L encoding,
+/// while `1..=99` selects lossy VP8 encoding at that quality factor.
+/// `scale_factor` is accepted for API symmetry with PNG/JPEG export helpers;
+/// DPI metadata is not currently embedded in the WebP container.
+pub fn encode_rgba_to_webp(
+    rgba: &[u8],
+    size: PhysicalSize,
+    quality: u8,
+    scale_factor: f64,
+) -> Result<Vec<u8>, PlatformError> {
+    let _ = scale_factor;
+    let expected_len = validate_rgba_buffer(rgba, size, "WebP")?;
+    if size.width > MAX_WEBP_DIMENSION || size.height > MAX_WEBP_DIMENSION {
+        return Err(PlatformError::Backend(format!(
+            "WebP encode error: dimensions {}x{} exceed {MAX_WEBP_DIMENSION}",
+            size.width, size.height
+        )));
+    }
+    let slice = &rgba[..expected_len];
+    let has_alpha = slice.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+
+    let mut params = image_webp::EncoderParams::default();
+    if quality >= 100 {
+        params.use_lossy = false;
+    } else {
+        params.use_lossy = true;
+        params.lossy_quality = quality.clamp(1, 99);
+    }
+
+    let mut out = Vec::new();
+    let mut encoder = image_webp::WebPEncoder::new(&mut out);
+    encoder.set_params(params);
+
+    let encode_res = if has_alpha {
+        encoder.encode(slice, size.width, size.height, image_webp::ColorType::Rgba8)
+    } else {
+        let mut rgb = Vec::with_capacity((size.width as usize) * (size.height as usize) * 3);
+        for px in slice.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+        }
+        encoder.encode(&rgb, size.width, size.height, image_webp::ColorType::Rgb8)
+    };
+    encode_res.map_err(|err| PlatformError::Backend(format!("WebP encode error: {err}")))?;
+    Ok(out)
+}
+
+/// Writes an RGBA8 pixel buffer to `path` as a WebP file.
+///
+/// See [`encode_rgba_to_webp`] for `quality` and `scale_factor` semantics.
+pub fn save_rgba_as_webp(
+    rgba: &[u8],
+    size: PhysicalSize,
+    quality: u8,
+    scale_factor: f64,
+    path: &Path,
+) -> Result<(), PlatformError> {
+    let bytes = encode_rgba_to_webp(rgba, size, quality, scale_factor)?;
+    std::fs::write(path, bytes)
+        .map_err(|err| PlatformError::Backend(format!("failed to write {}: {err}", path.display())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +428,77 @@ mod tests {
         {
             assert!(reader.info().srgb.is_some());
         }
+    }
+
+    #[test]
+    fn encode_rgba_to_jpeg_produces_valid_jfif_and_rejects_bad_input() {
+        assert!(encode_rgba_to_jpeg(&[], PhysicalSize::new(0, 2), 85, 2.0).is_err());
+        assert!(encode_rgba_to_jpeg(&[0; 4], PhysicalSize::new(2, 2), 85, 2.0).is_err());
+
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16u8 {
+            for x in 0..16u8 {
+                rgba.extend_from_slice(&[x * 16, y * 16, 128, 255]);
+            }
+        }
+        let res = encode_rgba_to_jpeg(&rgba, PhysicalSize::new(16, 16), 85, 2.0);
+        #[cfg(target_os = "macos")]
+        {
+            let bytes = res.expect("encode jpeg on macOS");
+            assert!(bytes.len() > 2);
+            assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
+
+            let path =
+                std::env::temp_dir().join(format!("apus-export-test-{}.jpg", std::process::id()));
+            save_rgba_as_jpeg(&rgba, PhysicalSize::new(16, 16), 85, 2.0, &path)
+                .expect("save jpeg on macOS");
+            assert_eq!(std::fs::read(&path).expect("read jpeg"), bytes);
+            let _ = std::fs::remove_file(&path);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(matches!(res, Err(PlatformError::Unimplemented(_))));
+        }
+    }
+
+    #[test]
+    fn encode_rgba_to_webp_supports_lossy_and_lossless_round_trip() {
+        assert!(encode_rgba_to_webp(&[], PhysicalSize::new(0, 2), 85, 2.0).is_err());
+        assert!(encode_rgba_to_webp(&[0; 4], PhysicalSize::new(2, 2), 85, 2.0).is_err());
+        assert!(encode_rgba_to_webp(&[0; 4], PhysicalSize::new(16_385, 1), 85, 1.0).is_err());
+
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16u8 {
+            for x in 0..16u8 {
+                rgba.extend_from_slice(&[x * 16, y * 16, 200, 255]);
+            }
+        }
+
+        // Lossy opaque WebP
+        let lossy = encode_rgba_to_webp(&rgba, PhysicalSize::new(16, 16), 80, 2.0)
+            .expect("encode lossy webp");
+        assert_eq!(&lossy[..4], b"RIFF");
+        assert_eq!(&lossy[8..12], b"WEBP");
+
+        // Lossless WebP with transparency round-trips exact pixels
+        rgba[3] = 128;
+        let lossless = encode_rgba_to_webp(&rgba, PhysicalSize::new(16, 16), 100, 2.0)
+            .expect("encode lossless webp");
+        assert_eq!(&lossless[..4], b"RIFF");
+        assert_eq!(&lossless[8..12], b"WEBP");
+
+        let mut decoder =
+            image_webp::WebPDecoder::new(std::io::Cursor::new(&lossless)).expect("webp decoder");
+        assert_eq!(decoder.dimensions(), (16, 16));
+        assert!(decoder.has_alpha());
+        let mut decoded = vec![0u8; rgba.len()];
+        decoder.read_image(&mut decoded).expect("decode webp");
+        assert_eq!(decoded, rgba);
+
+        let path =
+            std::env::temp_dir().join(format!("apus-export-test-{}.webp", std::process::id()));
+        save_rgba_as_webp(&rgba, PhysicalSize::new(16, 16), 100, 2.0, &path).expect("save webp");
+        assert_eq!(std::fs::read(&path).expect("read webp"), lossless);
+        let _ = std::fs::remove_file(&path);
     }
 }

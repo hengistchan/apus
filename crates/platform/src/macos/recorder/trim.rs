@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use apus_core::recording::{DEFAULT_GIF_MAX_WIDTH, RecordingFormat};
+use apus_core::recording::RecordingFormat;
 use block2::RcBlock;
 use objc2_foundation::{NSString, NSURL};
 
@@ -15,13 +15,49 @@ use crate::GifExportOptions;
 use crate::error::PlatformError;
 use crate::macos::av_compat;
 
-///   using `compute_gif_delta_patch`.
+fn resolve_gif_trim_options(
+    start_ms: u64,
+    end_ms: u64,
+    gif_options: Option<GifExportOptions>,
+) -> GifExportOptions {
+    let mut opts = gif_options.unwrap_or_default();
+    opts.start_ms = start_ms;
+    opts.end_ms = end_ms;
+    opts
+}
+
+/// Trims a recorded `.mp4` or `.gif` file to `[start_ms, end_ms]` and writes
+/// the result to `dst_path`.
+///
+/// For MP4 output, attempts lossless passthrough export first and falls back to
+/// hardware-accelerated `HighestQuality` re-encoding if passthrough fails. For
+/// GIF output, delegates to [`export_mp4_to_gif`] using default export options.
+/// Use [`trim_recording_with_gif_options`] to preserve user-selected FPS,
+/// `max_width`, and `scale_factor`.
 pub fn trim_recording(
     src_path: &Path,
     dst_path: &Path,
     format: RecordingFormat,
     start_ms: u64,
     end_ms: u64,
+) -> Result<(), PlatformError> {
+    trim_recording_with_gif_options(src_path, dst_path, format, start_ms, end_ms, None)
+}
+
+/// Trims a recorded `.mp4` or `.gif` file to `[start_ms, end_ms]` and writes
+/// the result to `dst_path`, applying `gif_options` when `format` is
+/// [`RecordingFormat::Gif`].
+///
+/// The explicit `start_ms` and `end_ms` parameters override
+/// `gif_options.start_ms` / `gif_options.end_ms`, while preserving `fps`,
+/// `max_width`, and `scale_factor`.
+pub fn trim_recording_with_gif_options(
+    src_path: &Path,
+    dst_path: &Path,
+    format: RecordingFormat,
+    start_ms: u64,
+    end_ms: u64,
+    gif_options: Option<GifExportOptions>,
 ) -> Result<(), PlatformError> {
     if end_ms <= start_ms {
         return Err(PlatformError::Backend(
@@ -32,13 +68,7 @@ pub fn trim_recording(
         RecordingFormat::Mp4 => trim_mp4(src_path, dst_path, start_ms, end_ms),
         RecordingFormat::Gif => {
             let cancel = AtomicBool::new(false);
-            let opts = GifExportOptions {
-                start_ms,
-                end_ms,
-                fps: 15,
-                max_width: DEFAULT_GIF_MAX_WIDTH,
-                scale_factor: 2.0,
-            };
+            let opts = resolve_gif_trim_options(start_ms, end_ms, gif_options);
             export_mp4_to_gif(src_path, dst_path, opts, &cancel, |_| {}).map(|_| ())
         }
     }
@@ -154,5 +184,73 @@ fn trim_mp4_inner(
             );
             run_export(asset_ref, highest)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_gif_trim_options_preserves_custom_params_and_overrides_range() {
+        let custom = GifExportOptions {
+            start_ms: 0,
+            end_ms: 10_000,
+            fps: 12,
+            max_width: 960,
+            scale_factor: 1.5,
+        };
+        let resolved = resolve_gif_trim_options(500, 2_500, Some(custom));
+        assert_eq!(resolved.start_ms, 500);
+        assert_eq!(resolved.end_ms, 2_500);
+        assert_eq!(resolved.fps, 12);
+        assert_eq!(resolved.max_width, 960);
+        assert_eq!(resolved.scale_factor, 1.5);
+    }
+
+    #[test]
+    fn resolve_gif_trim_options_uses_defaults_when_none() {
+        let resolved = resolve_gif_trim_options(100, 900, None);
+        let defaults = GifExportOptions::default();
+        assert_eq!(resolved.start_ms, 100);
+        assert_eq!(resolved.end_ms, 900);
+        assert_eq!(resolved.fps, defaults.fps);
+        assert_eq!(resolved.max_width, defaults.max_width);
+        assert_eq!(resolved.scale_factor, defaults.scale_factor);
+    }
+
+    #[test]
+    fn trim_recording_with_gif_options_rejects_invalid_range() {
+        let src = Path::new("/tmp/apus-trim-missing.mp4");
+        let dst = Path::new("/tmp/apus-trim-out.gif");
+        let opts = GifExportOptions {
+            start_ms: 0,
+            end_ms: 0,
+            fps: 10,
+            max_width: 640,
+            scale_factor: 1.0,
+        };
+        assert!(
+            trim_recording_with_gif_options(
+                src,
+                dst,
+                RecordingFormat::Gif,
+                1_000,
+                1_000,
+                Some(opts)
+            )
+            .is_err()
+        );
+        assert!(
+            trim_recording_with_gif_options(
+                src,
+                dst,
+                RecordingFormat::Gif,
+                2_000,
+                1_000,
+                Some(opts)
+            )
+            .is_err()
+        );
     }
 }

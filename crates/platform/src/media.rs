@@ -1,4 +1,18 @@
 //! Cross-platform media preview, transcoding, trimming, and GPU filter facades.
+//!
+//! ## Backend Contract
+//!
+//! Each OS backend module (`macos`, and future `windows` / `linux`) provides:
+//! - Preview audio playback wrapped by [`PreviewAudioPlayer`]
+//!   (`open`, `play`, `pause`, `seek_ms`, `set_muted`, `set_rate`, `current_time_ms`).
+//! - Streaming and buffered preview frame decoders backing
+//!   [`load_recording_preview_stream`] and [`load_recording_preview_frames`].
+//! - Offline MP4-to-GIF transcoding backing [`export_mp4_to_gif`].
+//! - Lossless/re-encoded media trimming backing [`trim_recording`] and
+//!   [`trim_recording_with_gif_options`].
+//! - Optional GPU blur/mosaic acceleration via [`crate::traits::ImageFilterBackend`]
+//!   used by [`composite_blur_mosaic_gpu`] (returns `false` to fall back to
+//!   pure-Rust CPU compositing in `apus-core`).
 
 use crate::error::PlatformError;
 use crate::traits::PreviewFrame;
@@ -171,6 +185,10 @@ pub fn export_mp4_to_gif(
 
 /// Trims a recorded `.mp4` or `.gif` file to `[start_ms, end_ms]` and writes
 /// the result to `dst_path`.
+///
+/// For GIF output, uses [`GifExportOptions::default`] for FPS, `max_width`,
+/// and `scale_factor`. Use [`trim_recording_with_gif_options`] to pass
+/// user-selected GIF export settings.
 pub fn trim_recording(
     src_path: &std::path::Path,
     dst_path: &std::path::Path,
@@ -178,13 +196,38 @@ pub fn trim_recording(
     start_ms: u64,
     end_ms: u64,
 ) -> Result<(), PlatformError> {
+    trim_recording_with_gif_options(src_path, dst_path, format, start_ms, end_ms, None)
+}
+
+/// Trims a recorded `.mp4` or `.gif` file to `[start_ms, end_ms]` and writes
+/// the result to `dst_path`, honoring `gif_options` when `format` is
+/// [`apus_core::recording::RecordingFormat::Gif`].
+///
+/// The explicit `start_ms` and `end_ms` parameters always override
+/// `gif_options.start_ms` / `gif_options.end_ms`, while preserving `fps`,
+/// `max_width`, and `scale_factor`.
+pub fn trim_recording_with_gif_options(
+    src_path: &std::path::Path,
+    dst_path: &std::path::Path,
+    format: apus_core::recording::RecordingFormat,
+    start_ms: u64,
+    end_ms: u64,
+    gif_options: Option<GifExportOptions>,
+) -> Result<(), PlatformError> {
     #[cfg(target_os = "macos")]
     {
-        macos::recorder::trim_recording(src_path, dst_path, format, start_ms, end_ms)
+        macos::recorder::trim_recording_with_gif_options(
+            src_path,
+            dst_path,
+            format,
+            start_ms,
+            end_ms,
+            gif_options,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (src_path, dst_path, format, start_ms, end_ms);
+        let _ = (src_path, dst_path, format, start_ms, end_ms, gif_options);
         Err(PlatformError::Unimplemented("recording trimming"))
     }
 }
@@ -217,6 +260,9 @@ pub fn composite_blur_mosaic_gpu(
 }
 
 /// Writes a synthetic H.264 `.mp4` fixture for E2E & benchmark tests.
+///
+/// Only compiled when the `test-helpers` Cargo feature is enabled.
+#[cfg(feature = "test-helpers")]
 #[doc(hidden)]
 pub fn write_synthetic_mp4_fixture(
     path: &std::path::Path,
