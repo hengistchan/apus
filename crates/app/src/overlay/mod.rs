@@ -12,6 +12,7 @@
 //!   through [`AppBridge`].
 
 pub mod actions;
+pub mod barcode_pill;
 pub mod blur_preview;
 pub mod canvas;
 pub mod color;
@@ -34,6 +35,7 @@ use nsh_core::prelude::{
     size, view, when,
 };
 
+use self::barcode_pill::overlay_barcode_pill;
 use self::canvas::paint_overlay;
 use self::state::OverlayController;
 use self::text_edit::inline_text_editor;
@@ -182,6 +184,30 @@ fn register_overlay_shortcuts(ctrl: &OverlayController) {
     let c_all = ctrl.clone();
     on_key("mod+a", move |_| c_all.handle_cmd_a());
 
+    for (stroke, dx, dy) in [
+        ("up", 0.0, -1.0),
+        ("down", 0.0, 1.0),
+        ("left", -1.0, 0.0),
+        ("right", 1.0, 0.0),
+        ("shift+up", 0.0, -10.0),
+        ("shift+down", 0.0, 10.0),
+        ("shift+left", -10.0, 0.0),
+        ("shift+right", 10.0, 0.0),
+    ] {
+        let c = ctrl.clone();
+        on_key_with(
+            stroke,
+            KeyOptions {
+                scope: KeyScope::Window,
+                when: When::NotEditing,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                let _ = c.nudge_selected_annotation(dx, dy);
+            },
+        );
+    }
+
     for key in [
         "c", "v", "g", "p", "o", "r", "e", "l", "a", "d", "h", "m", "n", "t", "s",
     ] {
@@ -233,6 +259,7 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
     let ctrl_dbl = ctrl.clone();
     let ctrl_ctx = ctrl.clone();
     let ctrl_key = ctrl.clone();
+    let ctrl_key_up = ctrl.clone();
     let blur_preview_sig = ctrl.blur_preview;
     let win_ref_down = win_ref;
 
@@ -247,10 +274,10 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
         .cursor(move || ctrl_cursor.active_cursor())
         .claim_touches(TouchClaim::on_start())
         .on_mouse_move(move |e: &MouseEvent| {
-            ctrl_move.on_pointer_move(LogicalPoint::new(
-                f64::from(e.position.x.0),
-                f64::from(e.position.y.0),
-            ));
+            ctrl_move.on_pointer_move_with_modifiers(
+                LogicalPoint::new(f64::from(e.position.x.0), f64::from(e.position.y.0)),
+                e.modifiers.shift,
+            );
         })
         .on_mouse_leave(move |_: &MouseEvent| {
             ctrl_leave.on_mouse_leave();
@@ -259,6 +286,7 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
             if !win_ref_down.state().is_some_and(|s| s.focused) {
                 win_ref_down.focus();
             }
+            ctrl_grant.set_shift_held(e.modifiers.shift);
             ctrl_grant.on_pointer_down(LogicalPoint::new(
                 f64::from(e.location.x.0),
                 f64::from(e.location.y.0),
@@ -302,6 +330,7 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
         .focusable(true)
         .capture_keys(KeyCapture::None)
         .on_key_down(move |e: &KeyEvent| ctrl_key.on_key_down(e))
+        .on_key_up(move |e: &KeyEvent| ctrl_key_up.on_key_up(e))
         // 1. Frozen Retina display backdrop
         .child(
             image(backdrop_src)
@@ -337,7 +366,9 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
         .child(inline_text_editor(ctrl.clone()))
         // 4. Inline frosted-glass toolbar / secondary options / OCR bar / Recording setup bar
         .child(overlay_toolbar(ctrl.clone()))
-        // 5. Floating status toast pill
+        // 5. Clickable QR / Barcode floating pill (when Vision detects codes)
+        .child(overlay_barcode_pill(ctrl.clone()))
+        // 6. Floating status toast pill
         .child(overlay_toast(ctrl))
         .into_element()
 }
@@ -1143,6 +1174,159 @@ mod tests {
         app.set_viewport(size(px(320.0), px(200.0)))?;
         app.wait_for("id:overlay-backdrop")?;
         app.wait_for("id:overlay-blur-preview")?;
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_shift_constraint_and_arrow_nudge_with_undo() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use nsh_core::prelude::{Scope, text};
+
+        struct ShiftAndNudgeHarness;
+        impl Component for ShiftAndNudgeHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(bridge, OverlayMode::Screenshot, &frame, windows);
+                select_snap_region(&ctrl);
+
+                // Shift-constrained Rectangle drag yields an exact square.
+                ctrl.select_tool(AnnotationTool::Rectangle);
+                ctrl.on_pointer_down(LogicalPoint::new(60.0, 50.0));
+                ctrl.on_pointer_move_with_modifiers(LogicalPoint::new(140.0, 90.0), true);
+                ctrl.on_pointer_up(LogicalPoint::new(140.0, 90.0));
+                match ctrl.annotations.get_untracked().get(0) {
+                    Some(AnnotationShape::Rectangle { rect, .. }) => {
+                        assert!((rect.width - 80.0).abs() < 1e-6);
+                        assert!((rect.height - 80.0).abs() < 1e-6);
+                    }
+                    other => panic!("expected square Rectangle, got {other:?}"),
+                }
+
+                // Shift-constrained Line snaps to 45° angle.
+                ctrl.select_tool(AnnotationTool::Line);
+                ctrl.on_pointer_down(LogicalPoint::new(60.0, 50.0));
+                ctrl.on_pointer_move_with_modifiers(LogicalPoint::new(140.0, 70.0), true);
+                ctrl.set_shift_held(false);
+                if let Some(AnnotationShape::Line { end, .. }) = ctrl.draft_shape.get_untracked() {
+                    assert!((end.y - 70.0).abs() < 1e-6);
+                } else {
+                    panic!("expected unconstrained draft Line after releasing Shift");
+                }
+                ctrl.set_shift_held(true);
+                ctrl.on_pointer_up(LogicalPoint::new(140.0, 70.0));
+                match ctrl.annotations.get_untracked().get(1) {
+                    Some(AnnotationShape::Line { start, end, .. }) => {
+                        let dy = (end.y - start.y).abs();
+                        assert!(dy < 1e-6, "expected horizontal 0° snap, got dy={dy}");
+                    }
+                    other => panic!("expected snapped Line, got {other:?}"),
+                }
+
+                // Select the Rectangle (index 0) and expose its origin for keyboard nudge tests.
+                ctrl.select_tool(AnnotationTool::Select);
+                ctrl.selected_annotation.set(Some(0));
+                let ann_sig = ctrl.annotations;
+
+                view()
+                    .relative()
+                    .w(px(960.0))
+                    .h(px(600.0))
+                    .child(overlay_display_content(ctrl))
+                    .child(
+                        view()
+                            .absolute()
+                            .left(px(4.0))
+                            .top(px(4.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(dynamic(move || {
+                                let label = match ann_sig.get().get(0) {
+                                    Some(AnnotationShape::Rectangle { rect, .. }) => {
+                                        format!("rect=({},{})", rect.x as i32, rect.y as i32)
+                                    }
+                                    _ => "rect=none".to_string(),
+                                };
+                                text(label).into_element()
+                            })),
+                    )
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            ShiftAndNudgeHarness,
+        >()))?;
+        app.set_viewport(size(px(960.0), px(600.0)))?;
+        app.wait_for("rect=(60,50)")?;
+
+        app.press_key("right")?;
+        app.wait_for("rect=(61,50)")?;
+
+        app.press_key("shift+down")?;
+        app.wait_for("rect=(61,60)")?;
+
+        app.press_key("mod+z")?;
+        app.wait_for("rect=(61,50)")?;
+
+        app.press_key("mod+z")?;
+        app.wait_for("rect=(60,50)")?;
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_barcode_pill_renders_open_only_for_urls() -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::ocr::DetectedBarcode;
+        use nsh_core::prelude::Scope;
+
+        struct BarcodeUrlHarness;
+        impl Component for BarcodeUrlHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(bridge, OverlayMode::Screenshot, &frame, windows);
+                ctrl.barcodes.set(vec![
+                    DetectedBarcode {
+                        payload: "https://example.com/apus".to_string(),
+                        kind: "QR".to_string(),
+                        normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
+                    },
+                    DetectedBarcode {
+                        payload: "PLAIN-TEXT-123".to_string(),
+                        kind: "Code128".to_string(),
+                        normalized_bounds: LogicalRect::new(0.4, 0.4, 0.2, 0.1),
+                    },
+                ]);
+                overlay_display_content(ctrl)
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            BarcodeUrlHarness,
+        >()))?;
+        app.set_viewport(size(px(960.0), px(600.0)))?;
+        app.wait_for("id:overlay-barcode-pill")?;
+        app.wait_for("id:barcode-copy-0")?;
+        app.wait_for("id:barcode-open-0")?;
+        app.wait_for("id:barcode-copy-1")?;
+        assert!(
+            app.wait_for("id:barcode-open-1").is_err(),
+            "plain-text barcode must not expose an Open URL button"
+        );
         Ok(())
     }
 }

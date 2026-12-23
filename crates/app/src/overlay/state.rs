@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 
 use apus_core::annotation::{
     AnnotationHandle, AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool,
-    MosaicDrawMode, MosaicStyle, ShapeFillMode,
+    MosaicDrawMode, MosaicStyle, ShapeFillMode, nudge_shape,
 };
 use apus_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize, SafeAreaInsets};
 use apus_core::image::{PixelFormat, RgbaColor, sample_pixel_with_format};
-use apus_core::ocr::OcrLayerState;
+use apus_core::ocr::{DetectedBarcode, OcrLayerState};
 use apus_core::recording::RecordingOptions;
 use apus_core::selection::SelectionHit;
 use apus_core::window::WindowSnapshot;
@@ -107,6 +107,7 @@ pub(super) struct OcrCacheEntry {
     pub(super) sel_rect: LogicalRect,
     pub(super) shapes: Vec<AnnotationShape>,
     pub(super) layer: OcrLayerState,
+    pub(super) barcodes: Vec<DetectedBarcode>,
 }
 
 /// Shared reactive controller for one display's capture overlay window.
@@ -149,10 +150,16 @@ pub struct OverlayController {
     pub(super) text_edit: Signal<Option<ActiveTextEdit>>,
     /// In-selection OCR layer state.
     pub(super) ocr: Signal<OcrUiState>,
+    /// Detected QR codes / barcodes from the latest Vision scan.
+    pub(super) barcodes: Signal<Vec<DetectedBarcode>>,
     /// Cached OCR layer keyed by selection + annotations.
     pub(super) cached_ocr: Signal<Option<OcrCacheEntry>>,
     /// Monotonic generation counter invalidating cancelled or superseded OCR runs.
     pub(super) ocr_seq: Arc<AtomicU64>,
+    /// Whether the `Shift` modifier is currently held (used for constrained shapes).
+    pub(super) shift_held: Signal<bool>,
+    /// Last raw pointer position recorded while dragging a draft annotation.
+    pub(super) draft_last_point: Arc<Mutex<Option<LogicalPoint>>>,
     /// Live GPU/CPU-composited Mosaic & Gaussian Blur preview texture.
     pub(super) blur_preview: Signal<Option<BlurPreviewTexture>>,
     /// Coalescing state for background blur preview updates.
@@ -206,11 +213,14 @@ impl OverlayController {
             editing_drag: signal(None),
             text_edit: signal(None),
             ocr: signal_with(OcrUiState::Idle, SignalEquals::Never),
+            barcodes: signal(Vec::new()),
             cached_ocr: signal_with(None, SignalEquals::Never),
             ocr_seq: Arc::new(AtomicU64::new(0)),
+            shift_held: signal(false),
+            draft_last_point: Arc::new(Mutex::new(None)),
             blur_preview: signal(None),
             blur_state: Arc::new(Mutex::new(BlurPreviewState::default())),
-            recording_options: signal(RecordingOptions::default()),
+            recording_options: signal(settings.recording_options),
             toast: signal(None),
             toast_seq: Arc::new(AtomicU64::new(1)),
             last_ax_probe: Arc::new(std::sync::Mutex::new(None)),
@@ -294,13 +304,30 @@ impl OverlayController {
         self.show_toast(fmt_copied_hex(lang, &formatted), ToastKind::Success, 1600);
     }
 
+    /// Clears any cached draft pointer coordinate.
+    pub(super) fn clear_draft_last_point(&self) {
+        if let Ok(mut guard) = self.draft_last_point.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Persists the current [`RecordingOptions`] back into app settings.
+    pub(super) fn persist_recording_options(&self) {
+        let options = self.recording_options.get_untracked();
+        let _ = self
+            .bridge
+            .update_settings_without_shortcut_resync(|cfg| cfg.recording_options = options);
+    }
+
     /// Activates or toggles off an annotation tool.
     pub fn select_tool(&self, tool: AnnotationTool) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
         }
         // Exit OCR when switching tools (including `v` back to Select).
-        if !matches!(self.ocr.get_untracked(), OcrUiState::Idle) {
+        if !matches!(self.ocr.get_untracked(), OcrUiState::Idle)
+            || !self.barcodes.get_untracked().is_empty()
+        {
             self.cancel_ocr();
         }
         let current = self.active_tool.get_untracked();
@@ -310,6 +337,7 @@ impl OverlayController {
             self.active_tool.set(tool);
         }
         self.draft_shape.set(None);
+        self.clear_draft_last_point();
         self.selected_annotation.set(None);
         self.editing_drag.set(None);
     }
@@ -546,6 +574,7 @@ impl OverlayController {
     pub fn undo(&self) {
         self.selected_annotation.set(None);
         self.draft_shape.set(None);
+        self.clear_draft_last_point();
         self.annotations.update(|stack| {
             stack.undo();
         });
@@ -556,10 +585,45 @@ impl OverlayController {
     pub fn redo(&self) {
         self.selected_annotation.set(None);
         self.draft_shape.set(None);
+        self.clear_draft_last_point();
         self.annotations.update(|stack| {
             stack.redo();
         });
         self.refresh_blur_preview(true);
+    }
+
+    /// Nudges the currently selected committed annotation by `(dx, dy)` logical
+    /// points, recording an undo snapshot before mutating.
+    pub fn nudge_selected_annotation(&self, dx: f64, dy: f64) -> bool {
+        if self.is_locked_elsewhere() || self.text_edit.get_untracked().is_some() {
+            return false;
+        }
+        let Some(idx) = self.selected_annotation.get_untracked() else {
+            return false;
+        };
+        let mut nudged = false;
+        let mut touched_blur = false;
+        self.annotations.update(|stack| {
+            if stack.get(idx).is_none() {
+                return;
+            }
+            stack.snapshot_for_edit();
+            if let Some(shape) = stack.get_mut(idx) {
+                nudge_shape(shape, dx, dy);
+                nudged = true;
+                touched_blur = matches!(
+                    shape,
+                    AnnotationShape::Mosaic { .. }
+                        | AnnotationShape::BlurRect { .. }
+                        | AnnotationShape::MosaicBrush { .. }
+                        | AnnotationShape::BlurBrush { .. }
+                );
+            }
+        });
+        if touched_blur {
+            self.refresh_blur_preview(true);
+        }
+        nudged
     }
 
     /// Deletes the currently selected committed annotation, if any.

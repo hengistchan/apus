@@ -1,0 +1,341 @@
+//! Shared frosted-glass capsule primitives and interactive button builders for
+//! the capture overlay toolbar and its secondary strips.
+
+use nsh_core::element::ImageSrc;
+use nsh_core::prelude::{
+    AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
+    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, PressEvent, Styled, image, px, rgba,
+    text, view,
+};
+
+use crate::theme::{
+    SurfaceTheme, floating_capsule_shadow_for, metrics, reduced_transparency_enabled,
+};
+use crate::ui::tooltip_pill;
+
+pub(super) const CAPSULE_ITEM_GAP: f64 = 2.0;
+pub(super) const DIVIDER_OUTER_WIDTH: f64 = 7.0; // 1px line + 3px horizontal margin on each side
+pub(super) const SWATCH_BTN_SIZE: f32 = 24.0;
+pub(super) const SIZE_DOT_DIAMETERS: [f32; 3] = [5.0, 8.0, 11.0];
+
+/// Builds a frosted macOS capsule container with concentric outer radius and
+/// drop shadow.
+pub(super) fn capsule_container(theme: SurfaceTheme) -> nsh_core::prelude::View {
+    let mut box_view = view()
+        .flex_row()
+        .items_center()
+        .gap(px(CAPSULE_ITEM_GAP as f32))
+        .p(px(metrics::CAPSULE_PAD))
+        .rounded(px(metrics::CAPSULE_OUTER_RADIUS))
+        .bg(rgba(theme.bg))
+        .border_1()
+        .border_color(rgba(theme.hairline))
+        .shadow(floating_capsule_shadow_for(theme.is_dark));
+
+    if !reduced_transparency_enabled() {
+        let mut backdrop = MacOsBackdrop::default();
+        backdrop.material = MacOsBackdropMaterial::HudWindow;
+        backdrop.blending = MacOsBackdropBlending::WithinWindow;
+        backdrop.state = MacOsBackdropState::Active;
+        box_view = box_view.macos_backdrop(backdrop);
+    }
+    box_view
+}
+
+/// Interactive state flags for a toolbar button.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ButtonState {
+    pub(super) active: bool,
+    pub(super) disabled: bool,
+}
+
+impl ButtonState {
+    pub(super) const NORMAL: Self = Self {
+        active: false,
+        disabled: false,
+    };
+
+    pub(super) const fn active(active: bool) -> Self {
+        Self {
+            active,
+            disabled: false,
+        }
+    }
+
+    pub(super) const fn disabled(disabled: bool) -> Self {
+        Self {
+            active: false,
+            disabled,
+        }
+    }
+}
+
+/// Square icon-only toolbar button (`30×30px`) with hover & `:active` feedback.
+pub(super) fn icon_button(
+    test_id: &'static str,
+    icon_src: ImageSrc,
+    icon_size: f32,
+    tooltip: &str,
+    state: ButtonState,
+    theme: SurfaceTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let ButtonState { active, disabled } = state;
+    let bg_color = if active { theme.active_bg } else { 0x00000000 };
+    let border = if active {
+        theme.hairline_active
+    } else {
+        0x00000000
+    };
+
+    let mut btn = view()
+        .test_id(test_id)
+        .w(px(metrics::CAPSULE_BTN_SIZE))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(rgba(bg_color))
+        .border_1()
+        .border_color(rgba(border))
+        .tooltip(tooltip_pill(tooltip, theme))
+        .child(image(icon_src).w(px(icon_size)).h(px(icon_size)));
+
+    if !disabled {
+        let hover_bg = if active {
+            theme.active_bg
+        } else {
+            theme.hover_bg
+        };
+        let press_bg = theme.press_bg;
+        btn = btn
+            .cursor(Cursor::Pointer)
+            .hover(move |s| s.bg(rgba(hover_bg)))
+            .active(move |s| s.bg(rgba(press_bg)))
+            .on_press(move |_: &PressEvent| on_press());
+    }
+
+    btn.into_element()
+}
+
+/// Icon + compact label toolbar button (e.g. OCR) with hover & `:active` feedback.
+pub(super) fn icon_label_button(
+    test_id: &'static str,
+    icon_src: ImageSrc,
+    label: &str,
+    tooltip: &str,
+    active: bool,
+    theme: SurfaceTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let bg_color = if active { theme.active_bg } else { 0x00000000 };
+    let ink = if active {
+        theme.ink_strong
+    } else {
+        theme.ink_primary
+    };
+    let border = if active {
+        theme.hairline_active
+    } else {
+        0x00000000
+    };
+    let hover_bg = if active {
+        theme.active_bg
+    } else {
+        theme.hover_bg
+    };
+    let press_bg = theme.press_bg;
+
+    view()
+        .test_id(test_id)
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(rgba(bg_color))
+        .border_1()
+        .border_color(rgba(border))
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(rgba(hover_bg)))
+        .active(move |s| s.bg(rgba(press_bg)))
+        .tooltip(tooltip_pill(tooltip, theme))
+        .on_press(move |_: &PressEvent| on_press())
+        .child(image(icon_src).w(px(14.0)).h(px(14.0)))
+        .child(
+            text(label.to_string())
+                .text_size(px(12.0))
+                .text_color(rgba(ink)),
+        )
+        .into_element()
+}
+
+/// Compact text pill toolbar button (e.g. `35%`, `MP4`, `Pixel`, `All`) with
+/// hover & `:active` feedback.
+pub(super) fn tool_button(
+    test_id: &'static str,
+    label: &str,
+    tooltip: &str,
+    active: bool,
+    disabled: bool,
+    theme: SurfaceTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let bg_color = if active { theme.active_bg } else { 0x00000000 };
+    let ink = if disabled {
+        theme.ink_disabled
+    } else if active {
+        theme.ink_strong
+    } else {
+        theme.ink_primary
+    };
+    let border = if active {
+        theme.hairline_active
+    } else {
+        0x00000000
+    };
+
+    let mut btn = view()
+        .test_id(test_id)
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .min_w(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(rgba(bg_color))
+        .border_1()
+        .border_color(rgba(border))
+        .tooltip(tooltip_pill(tooltip, theme))
+        .child(
+            text(label.to_string())
+                .text_size(px(12.0))
+                .text_color(rgba(ink)),
+        );
+
+    if !disabled {
+        let hover_bg = if active {
+            theme.active_bg
+        } else {
+            theme.hover_bg
+        };
+        let press_bg = theme.press_bg;
+        btn = btn
+            .cursor(Cursor::Pointer)
+            .hover(move |s| s.bg(rgba(hover_bg)))
+            .active(move |s| s.bg(rgba(press_bg)))
+            .on_press(move |_: &PressEvent| on_press());
+    }
+
+    btn.into_element()
+}
+
+/// Proportional dot button (`5px / 8px / 11px`) for stroke, brush, font, and
+/// mosaic block size presets.
+pub(super) fn size_dot_button(
+    test_id: &'static str,
+    dot_diameter: f32,
+    tooltip: &str,
+    active: bool,
+    theme: SurfaceTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let bg_color = if active { theme.active_bg } else { 0x00000000 };
+    let border = if active {
+        theme.hairline_active
+    } else {
+        0x00000000
+    };
+    let dot_color = if active {
+        theme.ink_strong
+    } else {
+        theme.ink_primary
+    };
+    let hover_bg = if active {
+        theme.active_bg
+    } else {
+        theme.hover_bg
+    };
+    let press_bg = theme.press_bg;
+
+    view()
+        .test_id(test_id)
+        .w(px(metrics::CAPSULE_BTN_SIZE))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(rgba(bg_color))
+        .border_1()
+        .border_color(rgba(border))
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(rgba(hover_bg)))
+        .active(move |s| s.bg(rgba(press_bg)))
+        .tooltip(tooltip_pill(tooltip, theme))
+        .on_press(move |_: &PressEvent| on_press())
+        .child(
+            view()
+                .w(px(dot_diameter))
+                .h(px(dot_diameter))
+                .rounded(px(dot_diameter * 0.5))
+                .bg(rgba(dot_color)),
+        )
+        .into_element()
+}
+
+/// Primary CTA button (Copy / Copy Text / Start Recording) with optional icon,
+/// hover, and `:active` feedback.
+pub(super) fn cta_button(
+    test_id: &'static str,
+    icon_src: Option<ImageSrc>,
+    label: &str,
+    tooltip: &str,
+    theme: SurfaceTheme,
+    accent_override: Option<(u32, u32, u32)>,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let (bg_color, hover_bg, press_bg) =
+        accent_override.unwrap_or((theme.cta_bg, theme.cta_hover_bg, theme.cta_press_bg));
+
+    let mut btn = view()
+        .test_id(test_id)
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(rgba(bg_color))
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(rgba(hover_bg)))
+        .active(move |s| s.bg(rgba(press_bg)))
+        .tooltip(tooltip_pill(tooltip, theme))
+        .on_press(move |_: &PressEvent| on_press());
+
+    if let Some(src) = icon_src {
+        btn = btn.child(image(src).w(px(13.0)).h(px(13.0)));
+    }
+
+    btn.child(
+        text(label.to_string())
+            .text_size(px(12.0))
+            .text_color(rgba(theme.cta_ink)),
+    )
+    .into_element()
+}
+
+/// 1px vertical hairline divider inside a toolbar capsule.
+pub(super) fn divider(theme: SurfaceTheme) -> AnyElement {
+    view()
+        .w(px(1.0))
+        .h(px(16.0))
+        .mx(px(3.0))
+        .bg(rgba(theme.divider))
+        .into_element()
+}

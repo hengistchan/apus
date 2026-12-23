@@ -1,24 +1,102 @@
 //! Export (copy, save, save-as), OCR, Smart Pin, Scroll Capture, and Screen
 //! Recording handoff actions for [`OverlayController`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use apus_core::annotation::AnnotationTool;
-use apus_core::coords::LogicalPoint;
+use apus_core::coords::{LogicalPoint, PhysicalSize};
 use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
-use apus_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState};
 use apus_core::pin::PinState;
 use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
-use apus_platform::{PermissionStatus, save_rgba_as_png_with_profile};
+use apus_core::settings::{AppSettings, CaptureColorProfile, ImageExportFormat, format_filename};
+use apus_platform::{
+    PermissionStatus, PlatformError, open_url_in_browser, save_rgba_as_jpeg,
+    save_rgba_as_png_with_profile, save_rgba_as_webp,
+};
 use nsh_core::prelude::blocking;
 
 use super::blur_preview::composite_annotations_hybrid;
 use super::state::{OcrCacheEntry, OcrUiState, OverlayController, ToastKind};
-use crate::bridge::timestamp_filename;
-use crate::i18n::{fmt_copied_text, strings};
+use crate::i18n::{fmt_copied_hex, fmt_copied_text, strings};
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Resolves the export filename, dialog filter label, and allowed extensions
+/// from `settings.save_format` and `settings.filename_template`.
+#[must_use]
+pub(super) fn resolve_save_target(
+    settings: &AppSettings,
+    prefix: &str,
+    unix_secs: u64,
+) -> (String, &'static str, &'static [&'static str]) {
+    let format = settings.save_format;
+    let ext = format.extension();
+    let filename = format_filename(&settings.filename_template, prefix, ext, unix_secs, 0);
+    let (filter_name, extensions): (&'static str, &'static [&'static str]) = match format {
+        ImageExportFormat::Png => ("PNG Image", &["png"]),
+        ImageExportFormat::Jpeg => ("JPEG Image", &["jpg", "jpeg"]),
+        ImageExportFormat::Webp => ("WebP Image", &["webp"]),
+    };
+    (filename, filter_name, extensions)
+}
+
+/// Resolves the effective [`ImageExportFormat`] for a chosen save path,
+/// honoring an explicit recognized extension and falling back to `fallback`.
+#[must_use]
+pub(super) fn format_for_save_path(path: &Path, fallback: ImageExportFormat) -> ImageExportFormat {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(ImageExportFormat::from_id)
+        .unwrap_or(fallback)
+}
+
+/// Appends a numeric suffix (`-1`, `-2`, ...) if `dir.join(filename)` already exists.
+#[must_use]
+pub(super) fn unique_save_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(filename);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Apus");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    for idx in 1..=999 {
+        let next = dir.join(format!("{stem}-{idx}.{ext}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn save_rgba_with_format(
+    rgba: &[u8],
+    size: PhysicalSize,
+    scale_factor: f64,
+    format: ImageExportFormat,
+    jpeg_quality: u8,
+    color_profile: CaptureColorProfile,
+    path: &Path,
+) -> Result<(), PlatformError> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match format {
+        ImageExportFormat::Png => {
+            save_rgba_as_png_with_profile(rgba, size, scale_factor, color_profile, path)
+        }
+        ImageExportFormat::Jpeg => save_rgba_as_jpeg(rgba, size, jpeg_quality, scale_factor, path),
+        ImageExportFormat::Webp => save_rgba_as_webp(rgba, size, jpeg_quality, scale_factor, path),
+    }
+}
 
 impl OverlayController {
     /// Crops the selected region at physical Retina resolution and composites
@@ -85,7 +163,9 @@ impl OverlayController {
     }
 
     /// Auto-saves the composited selection directly to the configured save
-    /// directory (`Cmd+S` / Save button) and closes the overlay.
+    /// directory (`Cmd+S` / Save button) using `settings.save_format`,
+    /// `settings.jpeg_quality`, and `settings.filename_template`, then closes
+    /// the overlay.
     pub fn save_png(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
@@ -93,17 +173,39 @@ impl OverlayController {
         let Some(img) = self.build_exported_rgba() else {
             return;
         };
-        let _ = self.bridge.save_rgba_auto_png_with_scale(
-            "Apus",
-            img.size,
-            self.display.scale_factor,
-            Arc::from(img.rgba),
-        );
-        self.bridge.close_overlay();
+        let settings = self.bridge.settings_snapshot();
+        let (filename, _, _) = resolve_save_target(&settings, "Apus", current_unix_secs());
+        let dir = self.bridge.shared_settings.save_directory();
+        let path = unique_save_path(&dir, &filename);
+        let scale = self.display.scale_factor;
+        let format = settings.save_format;
+        let jpeg_quality = settings.jpeg_quality;
+        let color_profile = settings.color_profile;
+        let bridge = self.bridge.clone();
+        bridge.close_overlay();
+        bridge.spawn_detached(async move {
+            let path_bg = path.clone();
+            let res = blocking(move || {
+                save_rgba_with_format(
+                    &img.rgba,
+                    img.size,
+                    scale,
+                    format,
+                    jpeg_quality,
+                    color_profile,
+                    &path_bg,
+                )
+            })
+            .await;
+            if let Ok(Err(err)) = res {
+                tracing::error!(error = %err, path = %path.display(), "failed to save screenshot");
+            }
+        });
     }
 
-    /// Prompts for a PNG destination via the Save As dialog (`Shift+Cmd+S`)
-    /// and writes the composited selection off-thread.
+    /// Prompts for a destination via the Save As dialog (`Shift+Cmd+S`) using
+    /// `settings.save_format` and `settings.filename_template`, then writes the
+    /// composited selection off-thread.
     pub fn save_png_as(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
@@ -113,31 +215,41 @@ impl OverlayController {
         };
         let bridge = self.bridge.clone();
         let bridge_task = bridge.clone();
+        let settings = bridge.settings_snapshot();
         let scale = self.display.scale_factor;
-        let default_name = timestamp_filename("Apus", "png");
+        let (default_name, filter_name, extensions) =
+            resolve_save_target(&settings, "Apus", current_unix_secs());
         bridge.close_overlay();
         bridge.spawn_detached(async move {
             let chosen: Option<PathBuf> = match bridge_task
-                .prompt_save_file(&default_name, "PNG Image", &["png"])
+                .prompt_save_file(&default_name, filter_name, extensions)
                 .await
             {
                 Ok(Some(path)) => Some(path),
                 Ok(None) => None,
-                Err(_) => Some(
-                    bridge_task
-                        .shared_settings
-                        .save_directory()
-                        .join(&default_name),
-                ),
+                Err(_) => Some(unique_save_path(
+                    &bridge_task.shared_settings.save_directory(),
+                    &default_name,
+                )),
             };
             if let Some(path) = chosen {
-                let color_profile = bridge_task.shared_settings.snapshot().color_profile;
+                let effective_format = format_for_save_path(&path, settings.save_format);
+                let jpeg_quality = settings.jpeg_quality;
+                let color_profile = settings.color_profile;
                 let res = blocking(move || {
-                    save_rgba_as_png_with_profile(&img.rgba, img.size, scale, color_profile, &path)
+                    save_rgba_with_format(
+                        &img.rgba,
+                        img.size,
+                        scale,
+                        effective_format,
+                        jpeg_quality,
+                        color_profile,
+                        &path,
+                    )
                 })
                 .await;
                 if let Ok(Err(err)) = res {
-                    tracing::error!(error = %err, "failed to save PNG screenshot");
+                    tracing::error!(error = %err, "failed to save screenshot");
                 }
             }
         });
@@ -205,19 +317,54 @@ impl OverlayController {
             .start_recording_with_options(self.display, sel.rect(), options);
     }
 
-    /// Cancels any active or in-flight OCR session and invalidates pending callbacks.
+    /// Cancels any active or in-flight OCR session, clears detected barcodes,
+    /// and invalidates pending callbacks.
     pub fn cancel_ocr(&self) {
         self.ocr_seq.fetch_add(1, Ordering::AcqRel);
         if matches!(self.ocr.get_untracked(), OcrUiState::Loading) {
             self.clear_toast();
         }
         self.ocr.set(OcrUiState::Idle);
+        self.barcodes.set(Vec::new());
     }
 
-    /// Runs offline Apple Vision OCR on the selected region off-thread and
-    /// activates the interactive in-selection OCR text layer.
+    /// Copies a detected barcode/QR payload to the clipboard and flashes a toast.
+    pub fn copy_barcode_payload(&self, payload: String) {
+        if payload.is_empty() {
+            return;
+        }
+        self.bridge.copy_text(payload.clone());
+        let lang = self.bridge.current_language();
+        let preview = if payload.chars().count() > 28 {
+            let head: String = payload.chars().take(27).collect();
+            format!("{head}…")
+        } else {
+            payload
+        };
+        self.show_toast(fmt_copied_hex(lang, &preview), ToastKind::Success, 1600);
+    }
+
+    /// Opens a detected barcode URL in the default browser **only** when
+    /// [`DetectedBarcode::is_url`] returns `true` (`http://` / `https://`).
+    pub fn open_barcode_url(&self, barcode: &DetectedBarcode) -> bool {
+        if !barcode.is_url() {
+            return false;
+        }
+        match open_url_in_browser(&barcode.payload) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to open barcode URL");
+                false
+            }
+        }
+    }
+
+    /// Runs offline Apple Vision OCR and QR/barcode detection on the selected
+    /// region off-thread inside the isolated `--vision-worker`.
     pub fn trigger_ocr(&self) {
-        if !matches!(self.ocr.get_untracked(), OcrUiState::Idle) {
+        if !matches!(self.ocr.get_untracked(), OcrUiState::Idle)
+            || !self.barcodes.get_untracked().is_empty()
+        {
             self.cancel_ocr();
             return;
         }
@@ -235,8 +382,8 @@ impl OverlayController {
         let sel_rect = sel.rect();
         let shapes = self.annotations.get_untracked().shared_items();
 
-        // Reuse cached OCR results instantaneously when selection and annotations
-        // are unchanged since the last recognition.
+        // Reuse cached OCR + barcode results instantaneously when selection and
+        // annotations are unchanged since the last recognition.
         if let Some(cached) = self.cached_ocr.get_untracked()
             && cached.sel_rect == sel_rect
             && cached.shapes.as_slice() == shapes.as_slice()
@@ -245,7 +392,10 @@ impl OverlayController {
             layer.clear_selection();
             self.active_tool.set(AnnotationTool::Select);
             self.clear_toast();
-            self.ocr.set(OcrUiState::Ready(layer));
+            self.barcodes.set(cached.barcodes);
+            if !layer.is_empty() {
+                self.ocr.set(OcrUiState::Ready(layer));
+            }
             return;
         }
 
@@ -253,10 +403,12 @@ impl OverlayController {
         let lang = self.bridge.current_language();
         let s = strings(lang);
         self.active_tool.set(AnnotationTool::Select);
+        self.barcodes.set(Vec::new());
         self.ocr.set(OcrUiState::Loading);
         self.show_toast(s.toast_recognizing, ToastKind::Info, 0);
 
         let ocr_sig = self.ocr;
+        let barcodes_sig = self.barcodes;
         let cache_sig = self.cached_ocr;
         let ctrl = self.clone();
         let backdrop = Arc::clone(&self.rgba_backdrop);
@@ -270,7 +422,7 @@ impl OverlayController {
                 let Some(mut cropped) =
                     crop_to_rgba(&backdrop, pixel_size, PixelFormat::Rgba8, phys_rect)
                 else {
-                    return Ok(Vec::new());
+                    return (Ok(Vec::new()), Ok(Vec::new()));
                 };
                 if !shapes.is_empty() {
                     let origin = LogicalPoint::new(sel_rect.x, sel_rect.y);
@@ -288,7 +440,11 @@ impl OverlayController {
                         &shapes,
                     );
                 }
-                services.ocr.recognize_rgba(&cropped.rgba, cropped.size)
+                let text_res = services.ocr.recognize_rgba(&cropped.rgba, cropped.size);
+                let barcode_res = services
+                    .ocr
+                    .detect_barcodes_rgba(&cropped.rgba, cropped.size);
+                (text_res, barcode_res)
             })
             .await;
 
@@ -298,7 +454,7 @@ impl OverlayController {
                 return;
             }
             match result {
-                Ok(Ok(blocks)) => {
+                Ok((Ok(blocks), barcode_res)) => {
                     let normalized: Vec<NormalizedTextBlock> = blocks
                         .into_iter()
                         .map(|b| NormalizedTextBlock {
@@ -307,34 +463,58 @@ impl OverlayController {
                             confidence: b.confidence,
                         })
                         .collect();
+                    let detected_barcodes: Vec<DetectedBarcode> = match barcode_res {
+                        Ok(list) => list
+                            .into_iter()
+                            .map(|b| DetectedBarcode {
+                                payload: b.payload,
+                                kind: b.kind,
+                                normalized_bounds: b.normalized_bounds,
+                            })
+                            .collect(),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "barcode detection failed");
+                            Vec::new()
+                        }
+                    };
                     let layer = OcrLayerState::from_blocks(&normalized, sel_rect);
                     let elapsed_ms = started.elapsed().as_millis();
-                    if layer.is_empty() {
+                    if layer.is_empty() && detected_barcodes.is_empty() {
                         ocr_sig.set(OcrUiState::Idle);
+                        barcodes_sig.set(Vec::new());
                         ctrl.show_toast(s.toast_no_text, ToastKind::Info, 1800);
                     } else {
                         tracing::info!(
                             blocks = layer.len(),
+                            barcodes = detected_barcodes.len(),
                             elapsed_ms,
-                            "in-selection Vision OCR complete"
+                            "in-selection Vision scan complete"
                         );
                         cache_sig.set(Some(OcrCacheEntry {
                             sel_rect,
                             shapes: shapes_for_cache,
                             layer: layer.clone(),
+                            barcodes: detected_barcodes.clone(),
                         }));
                         ctrl.clear_toast();
-                        ocr_sig.set(OcrUiState::Ready(layer));
+                        barcodes_sig.set(detected_barcodes);
+                        if layer.is_empty() {
+                            ocr_sig.set(OcrUiState::Idle);
+                        } else {
+                            ocr_sig.set(OcrUiState::Ready(layer));
+                        }
                     }
                 }
-                Ok(Err(err)) => {
+                Ok((Err(err), _)) => {
                     tracing::error!(error = %err, "OCR recognition failed");
                     ocr_sig.set(OcrUiState::Idle);
+                    barcodes_sig.set(Vec::new());
                     ctrl.show_toast(s.toast_ocr_failed, ToastKind::Error, 2200);
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "OCR background task failed");
                     ocr_sig.set(OcrUiState::Idle);
+                    barcodes_sig.set(Vec::new());
                     ctrl.show_toast(s.toast_ocr_failed, ToastKind::Error, 2200);
                 }
             }
@@ -380,6 +560,7 @@ impl OverlayController {
     /// Recording setup toggles.
     pub fn set_recording_format(&self, format: RecordingFormat) {
         self.recording_options.update(|opt| opt.set_format(format));
+        self.persist_recording_options();
     }
 
     /// Toggles H.264 / HEVC codec for MP4 recordings.
@@ -390,11 +571,13 @@ impl OverlayController {
                 VideoCodec::Hevc => VideoCodec::H264,
             };
         });
+        self.persist_recording_options();
     }
 
     /// Cycles frame rate (`30/60/120` for MP4, `10/15` for GIF).
     pub fn toggle_recording_fps(&self) {
         self.recording_options.update(RecordingOptions::cycle_fps);
+        self.persist_recording_options();
     }
 
     /// Toggles system audio capture.
@@ -402,6 +585,7 @@ impl OverlayController {
         self.recording_options.update(|opt| {
             opt.audio.capture_system_audio = !opt.audio.capture_system_audio;
         });
+        self.persist_recording_options();
     }
 
     /// Toggles microphone capture, requesting macOS Microphone permission if needed.
@@ -415,6 +599,7 @@ impl OverlayController {
             self.recording_options.update(|opt| {
                 opt.audio.capture_microphone = false;
             });
+            self.persist_recording_options();
             return;
         }
         if let Some(services) = self.bridge.services.clone() {
@@ -422,6 +607,7 @@ impl OverlayController {
                 self.recording_options.update(|opt| {
                     opt.audio.capture_microphone = true;
                 });
+                self.persist_recording_options();
             } else {
                 tracing::info!(
                     "microphone permission not granted; closing overlay to request access"
@@ -439,6 +625,7 @@ impl OverlayController {
         self.recording_options.update(|opt| {
             opt.show_click_highlight = !opt.show_click_highlight;
         });
+        self.persist_recording_options();
     }
 
     /// Toggles keystroke HUD during recording, requesting Accessibility permission if needed.
@@ -447,6 +634,7 @@ impl OverlayController {
             self.recording_options.update(|opt| {
                 opt.show_keystrokes = false;
             });
+            self.persist_recording_options();
             return;
         }
         if let Some(services) = self.bridge.services.clone() {
@@ -454,6 +642,7 @@ impl OverlayController {
                 self.recording_options.update(|opt| {
                     opt.show_keystrokes = true;
                 });
+                self.persist_recording_options();
             } else {
                 tracing::info!(
                     "accessibility permission not granted; closing overlay to request access"
@@ -464,5 +653,209 @@ impl OverlayController {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apus_core::coords::{DisplayInfo, LogicalRect};
+    use apus_core::window::WindowSnapshot;
+    use apus_platform::CapturedFrame;
+    use nsh_core::prelude::{Component, IntoElement, NoEvent, Scope, view};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    #[test]
+    fn resolve_save_target_honors_format_and_template() {
+        let mut settings = AppSettings {
+            save_format: ImageExportFormat::Png,
+            filename_template: "{prefix}-{date}".to_string(),
+            ..AppSettings::default()
+        };
+        let (name, label, exts) = resolve_save_target(&settings, "Apus", 0);
+        assert_eq!(name, "Apus-1970-01-01.png");
+        assert_eq!(label, "PNG Image");
+        assert_eq!(exts, &["png"]);
+
+        settings.save_format = ImageExportFormat::Jpeg;
+        settings.filename_template = "Shot_{unix}".to_string();
+        let (name, label, exts) = resolve_save_target(&settings, "Apus", 1_700_000_000);
+        assert_eq!(name, "Shot_1700000000.jpg");
+        assert_eq!(label, "JPEG Image");
+        assert_eq!(exts, &["jpg", "jpeg"]);
+
+        settings.save_format = ImageExportFormat::Webp;
+        settings.filename_template = "{prefix}-{date}-{time}".to_string();
+        let (name, label, exts) = resolve_save_target(&settings, "Clip", 86_400);
+        assert_eq!(name, "Clip-1970-01-02-00-00-00.webp");
+        assert_eq!(label, "WebP Image");
+        assert_eq!(exts, &["webp"]);
+    }
+
+    #[test]
+    fn format_for_save_path_prefers_recognized_extension() {
+        assert_eq!(
+            format_for_save_path(Path::new("/tmp/a.jpg"), ImageExportFormat::Png),
+            ImageExportFormat::Jpeg
+        );
+        assert_eq!(
+            format_for_save_path(Path::new("/tmp/a.jpeg"), ImageExportFormat::Png),
+            ImageExportFormat::Jpeg
+        );
+        assert_eq!(
+            format_for_save_path(Path::new("/tmp/a.webp"), ImageExportFormat::Jpeg),
+            ImageExportFormat::Webp
+        );
+        assert_eq!(
+            format_for_save_path(Path::new("/tmp/a.png"), ImageExportFormat::Webp),
+            ImageExportFormat::Png
+        );
+        assert_eq!(
+            format_for_save_path(Path::new("/tmp/noext"), ImageExportFormat::Jpeg),
+            ImageExportFormat::Jpeg
+        );
+    }
+
+    #[test]
+    fn unique_save_path_appends_suffix_on_collision() {
+        let dir = std::env::temp_dir().join(format!(
+            "apus-unique-save-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let first = unique_save_path(&dir, "shot.webp");
+        assert_eq!(first, dir.join("shot.webp"));
+        std::fs::write(&first, b"x").expect("write collision file");
+
+        let second = unique_save_path(&dir, "shot.webp");
+        assert_eq!(second, dir.join("shot-1.webp"));
+        std::fs::write(&second, b"y").expect("write second file");
+
+        let third = unique_save_path(&dir, "shot.webp");
+        assert_eq!(third, dir.join("shot-2.webp"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_options_hydrate_and_persist_round_trip() -> Result<(), Box<dyn std::error::Error>>
+    {
+        struct PersistHarness;
+        impl Component for PersistHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let mut initial = RecordingOptions::default();
+                initial.set_format(RecordingFormat::Mp4);
+                initial.codec = VideoCodec::Hevc;
+                initial.fps = 60;
+                initial.audio.capture_system_audio = true;
+                initial.show_click_highlight = true;
+
+                let settings = AppSettings {
+                    recording_options: initial,
+                    ..AppSettings::default()
+                };
+                let bridge = crate::bridge::AppBridge::headless(settings);
+                let frame = CapturedFrame::from_rgba(
+                    DisplayInfo {
+                        id: 1,
+                        bounds: LogicalRect::new(0.0, 0.0, 400.0, 300.0),
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    },
+                    PhysicalSize::new(400, 300),
+                    vec![0_u8; 400 * 300 * 4],
+                );
+                let windows = Arc::new(WindowSnapshot::default());
+
+                let ctrl = OverlayController::new(
+                    bridge.clone(),
+                    crate::bridge::OverlayMode::Record,
+                    &frame,
+                    Arc::clone(&windows),
+                );
+                assert_eq!(ctrl.recording_options.get_untracked(), initial);
+
+                ctrl.toggle_recording_codec();
+                ctrl.toggle_recording_fps();
+                ctrl.toggle_recording_system_audio();
+                ctrl.toggle_recording_click_highlight();
+                ctrl.set_recording_format(RecordingFormat::Gif);
+
+                let expected = ctrl.recording_options.get_untracked();
+                assert_eq!(expected.format, RecordingFormat::Gif);
+                assert_eq!(expected.codec, VideoCodec::H264);
+                assert!(!expected.audio.capture_system_audio);
+                assert!(!expected.show_click_highlight);
+                assert_eq!(bridge.settings_snapshot().recording_options, expected);
+
+                let reopened = OverlayController::new(
+                    bridge,
+                    crate::bridge::OverlayMode::Record,
+                    &frame,
+                    windows,
+                );
+                assert_eq!(reopened.recording_options.get_untracked(), expected);
+                view()
+            }
+        }
+
+        let _app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            PersistHarness,
+        >()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_barcode_url_rejects_unsafe_schemes() -> Result<(), Box<dyn std::error::Error>> {
+        struct BarcodeSafetyHarness;
+        impl Component for BarcodeSafetyHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = crate::bridge::AppBridge::headless(AppSettings::default());
+                let frame = CapturedFrame::from_rgba(
+                    DisplayInfo {
+                        id: 1,
+                        bounds: LogicalRect::new(0.0, 0.0, 320.0, 240.0),
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    },
+                    PhysicalSize::new(320, 240),
+                    vec![0_u8; 320 * 240 * 4],
+                );
+                let ctrl = OverlayController::new(
+                    bridge,
+                    crate::bridge::OverlayMode::Screenshot,
+                    &frame,
+                    Arc::new(WindowSnapshot::default()),
+                );
+                let js = DetectedBarcode {
+                    payload: "javascript:alert(1)".to_string(),
+                    kind: "QR".to_string(),
+                    normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
+                };
+                assert!(!ctrl.open_barcode_url(&js));
+                let plain = DetectedBarcode {
+                    payload: "4901234567890".to_string(),
+                    kind: "EAN-13".to_string(),
+                    normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
+                };
+                assert!(!ctrl.open_barcode_url(&plain));
+                view()
+            }
+        }
+
+        let _app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            BarcodeSafetyHarness,
+        >()))?;
+        Ok(())
     }
 }
