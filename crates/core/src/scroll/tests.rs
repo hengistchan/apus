@@ -472,6 +472,30 @@ fn preview_for_viewport_keeps_tall_scroll_aspect_and_width_legible() {
 }
 
 #[test]
+fn wide_tail_preview_downsamples_to_viewport_width() {
+    let width = 2560_u32;
+    let frame_h = 400_u32;
+    let doc = synthetic_tall_page(width, 1200);
+    let mut stitcher = ScrollStitcher::new(&slice_frame(&doc, width, 0, frame_h));
+    for i in 1..=4_u32 {
+        let next = slice_frame(&doc, width, i * 160, frame_h);
+        let _ = stitcher.append_frame(&next);
+    }
+    let preview = stitcher.tail_preview_for_viewport(640, 360);
+    assert_eq!(preview.size.width, 640);
+    assert!(preview.size.height <= 360);
+    assert_eq!(
+        preview.rgba.len(),
+        preview.size.width as usize * preview.size.height as usize * 4
+    );
+    // The live well must still show the newest bottom rows, not a stale top crop.
+    let last = preview_pixel(&preview, 0, preview.size.height - 1);
+    let expected = page_pixel(&doc, width, stitcher.size().height - 1, 0);
+    assert_eq!(last[3], 255);
+    assert_eq!(expected[3], 255);
+}
+
+#[test]
 fn upward_scroll_updates_tail_preview_with_top_edge() {
     let width = 320;
     let frame_h = 160;
@@ -614,4 +638,37 @@ fn fast_upward_scroll_beyond_old_margin_limit_stitches_cleanly() {
     let out = stitcher.into_image();
     assert_eq!(out.size, PhysicalSize::new(w, 364));
     assert_eq!(out.rgba, doc[(16 * w as usize * 4)..(380 * w as usize * 4)]);
+}
+
+fn assert_periodic_document_scroll_appends_exact_steps(width: u32) {
+    let page_h = 2400_u32;
+    let frame_h = 800_u32;
+    let step = 80_u32;
+    let frames = 11_u32;
+    let doc = synthetic_document_page(width, page_h.max(frame_h + frames * step));
+    let mut stitcher = ScrollStitcher::new(&slice_frame(&doc, width, 0, frame_h));
+
+    for i in 1..=frames {
+        let outcome = stitcher.append_frame(&slice_frame(&doc, width, i * step, frame_h));
+        assert_eq!(
+            outcome,
+            ScrollAppendOutcome::Stitched {
+                added_rows: step,
+                total_height: frame_h + i * step,
+            },
+            "{width}-wide periodic document frame {i} must stitch exactly {step} rows, got {outcome:?}"
+        );
+    }
+
+    let expected_h = frame_h + frames * step;
+    let out = stitcher.into_image();
+    assert_eq!(out.size, PhysicalSize::new(width, expected_h));
+    assert_eq!(out.rgba, doc[..(expected_h as usize * width as usize * 4)]);
+}
+
+#[test]
+fn periodic_document_scroll_appends_exact_step_rows_at_common_widths() {
+    for width in [400_u32, 1280, 1440] {
+        assert_periodic_document_scroll_appends_exact_steps(width);
+    }
 }

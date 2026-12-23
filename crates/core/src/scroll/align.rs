@@ -6,11 +6,11 @@
 //!    (excluding fixed sidebars) and static header/footer bands.
 //! 2. **Coarse 1D signature search**: computes compact per-row luma/gradient
 //!    signatures across active columns and scans `min_dy..=max_dy` with
-//!    `COARSE_STEP = 4`, keeping the top candidates.
+//!    `COARSE_STEP = 2`, keeping the top candidates.
 //! 3. **Fine 2D MAD + ZNCC verification**: refines around the top coarse
-//!    candidates, performs an exact (`row_step = 1`) ±2px micro-refinement, and
-//!    validates absolute MAD, relative improvement over `dy = 0`, vertical
-//!    texture energy, and ZNCC (`>= 0.85`).
+//!    candidates, re-scores every fine candidate with exact (`row_step = 1`)
+//!    MAD, and validates absolute MAD, relative improvement over `dy = 0`,
+//!    vertical texture energy, and ZNCC (`>= 0.85`).
 
 /// Below this `dy = 0` MAD, frames are treated as stationary immediately.
 pub(super) const ZERO_SCROLL_MAD: f64 = 1.5;
@@ -375,13 +375,12 @@ fn best_alignment_with_sigs(
         return None;
     }
 
-    // Stage 3: Exact 1-pixel micro-refinement (`row_step = 1`) around `best_dy`
-    // to eliminate row-sampling aliasing on thin horizontal strokes/text lines.
-    let micro_lo = best_dy.saturating_sub(2).max(min_dy);
-    let micro_hi = (best_dy + 2).min(max_dy);
+    // Stage 3: Exact 1-pixel re-score of every fine candidate. Strided MAD can
+    // alias on periodic text (for example reporting dy=77 when the true shift is
+    // 80); a ±2 window around that alias cannot reach the real shift.
     let mut exact_dy = best_dy;
     let mut exact_mad = f64::INFINITY;
-    for d in micro_lo..=micro_hi {
+    for &d in &evaluated {
         let mad = region_mad_exact(ctx, d);
         if mad + TIE_BREAK_MARGIN < exact_mad
             || ((mad - exact_mad).abs() <= TIE_BREAK_MARGIN && d < exact_dy)
