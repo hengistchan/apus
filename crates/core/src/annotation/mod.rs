@@ -16,7 +16,7 @@ pub use layout::{
 pub use model::{
     AnnotationHandle, AnnotationShape, AnnotationStyle, AnnotationTool, MosaicDrawMode,
     MosaicStyle, ShapeFillMode, arrow_head_wings, constrain_shape_end, contrasting_ink,
-    nudge_shape, simplify_polyline,
+    normalize_logical_rect, nudge_shape, simplify_polyline,
 };
 pub use raster::composite_annotations;
 
@@ -239,6 +239,83 @@ mod tests {
             sample_pixel(&img.rgba, img.size, PhysicalPoint::new(15, 35)),
             Some(blue)
         );
+    }
+
+    #[test]
+    fn reverse_drag_negative_mosaic_and_blur_rects_still_redact_pixels() {
+        let size = PhysicalSize::new(40, 40);
+        let mut rgba = Vec::with_capacity(40 * 40 * 4);
+        for y in 0..40u32 {
+            for x in 0..40u32 {
+                let v = if (x + y) % 2 == 0 { 200u8 } else { 40u8 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let original = rgba.clone();
+
+        let mut mosaic_img = RgbaImageData {
+            size,
+            rgba: original.clone(),
+        };
+        composite_annotations(
+            &mut mosaic_img,
+            LogicalPoint::new(0.0, 0.0),
+            1.0,
+            &[AnnotationShape::Mosaic {
+                rect: LogicalRect::new(18.0, 18.0, -12.0, -12.0),
+                block_size: 6,
+            }],
+        );
+        assert_ne!(
+            sample_pixel(
+                &mosaic_img.rgba,
+                mosaic_img.size,
+                PhysicalPoint::new(10, 10)
+            ),
+            sample_pixel(&original, size, PhysicalPoint::new(10, 10)),
+            "reverse-drag Mosaic must pixelate the normalized box"
+        );
+        assert_eq!(
+            sample_pixel(
+                &mosaic_img.rgba,
+                mosaic_img.size,
+                PhysicalPoint::new(30, 30)
+            ),
+            sample_pixel(&original, size, PhysicalPoint::new(30, 30)),
+            "pixels outside the reverse-drag Mosaic must stay untouched"
+        );
+
+        let mut blur_img = RgbaImageData {
+            size,
+            rgba: original.clone(),
+        };
+        composite_annotations(
+            &mut blur_img,
+            LogicalPoint::new(0.0, 0.0),
+            1.0,
+            &[AnnotationShape::BlurRect {
+                rect: LogicalRect::new(22.0, 20.0, -14.0, -10.0),
+                blur_radius: 12,
+            }],
+        );
+        assert_ne!(
+            sample_pixel(&blur_img.rgba, blur_img.size, PhysicalPoint::new(12, 14)),
+            sample_pixel(&original, size, PhysicalPoint::new(12, 14)),
+            "reverse-drag BlurRect must blur the normalized box"
+        );
+    }
+
+    #[test]
+    fn reverse_drag_negative_mosaic_hit_test_covers_visible_box() {
+        let shape = AnnotationShape::Mosaic {
+            rect: LogicalRect::new(40.0, 30.0, -20.0, -10.0),
+            block_size: 8,
+        };
+        assert_eq!(
+            shape.hit_test(LogicalPoint::new(30.0, 25.0), 2.0),
+            Some(crate::annotation::AnnotationHandle::Body)
+        );
+        assert_eq!(shape.hit_test(LogicalPoint::new(10.0, 10.0), 2.0), None);
     }
 
     #[test]

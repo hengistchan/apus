@@ -1,6 +1,8 @@
 //! Pure Rust physical-pixel RGBA8/BGRA8 compositing and blur/mosaic rasterizers.
 
-use super::model::{AnnotationShape, ShapeFillMode, arrow_head_wings, contrasting_ink};
+use super::model::{
+    AnnotationShape, ShapeFillMode, arrow_head_wings, contrasting_ink, normalize_logical_rect,
+};
 use crate::coords::LogicalPoint;
 use crate::image::{RgbaColor, RgbaImageData};
 
@@ -28,6 +30,7 @@ pub fn composite_annotations(
                 }
             }
             AnnotationShape::Mosaic { rect, block_size } => {
+                let rect = normalize_logical_rect(*rect);
                 let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
@@ -57,6 +60,7 @@ pub fn composite_annotations(
                 apply_mosaic_brush(image, &phys_pts, phys_block, phys_radius);
             }
             AnnotationShape::BlurRect { rect, blur_radius } => {
+                let rect = normalize_logical_rect(*rect);
                 let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
@@ -87,6 +91,7 @@ pub fn composite_annotations(
                 stroke_width,
                 fill_mode,
             } => {
+                let rect = normalize_logical_rect(*rect);
                 let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
@@ -107,6 +112,7 @@ pub fn composite_annotations(
                 stroke_width,
                 fill_mode,
             } => {
+                let rect = normalize_logical_rect(*rect);
                 let cx = (rect.x + rect.width * 0.5 - selection_origin.x) * scale_factor;
                 let cy = (rect.y + rect.height * 0.5 - selection_origin.y) * scale_factor;
                 let rx = rect.width * 0.5 * scale_factor;

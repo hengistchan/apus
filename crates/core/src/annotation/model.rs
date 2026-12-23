@@ -509,6 +509,7 @@ impl AnnotationShape {
                 fill_mode,
                 ..
             } => {
+                let rect = normalize_logical_rect(*rect);
                 let edge_tol = (*stroke_width * 0.5 + tolerance).max(6.0);
                 let expanded = LogicalRect::new(
                     rect.x - edge_tol,
@@ -539,6 +540,7 @@ impl AnnotationShape {
                 fill_mode,
                 ..
             } => {
+                let rect = normalize_logical_rect(*rect);
                 let rx = rect.width * 0.5;
                 let ry = rect.height * 0.5;
                 if rx < 0.5 || ry < 0.5 {
@@ -620,6 +622,7 @@ impl AnnotationShape {
             Self::Mosaic { rect, .. }
             | Self::BlurRect { rect, .. }
             | Self::Spotlight { rect, .. } => {
+                let rect = normalize_logical_rect(*rect);
                 let pad = tolerance.min(4.0);
                 let hit = LogicalRect::new(
                     rect.x - pad,
@@ -1017,7 +1020,7 @@ pub fn constrain_shape_end(
 /// Returns a rectangle with non-negative `width` and `height` so live draft
 /// shapes dragged leftward or upward still produce valid bounding boxes.
 #[must_use]
-const fn normalize_logical_rect(rect: LogicalRect) -> LogicalRect {
+pub const fn normalize_logical_rect(rect: LogicalRect) -> LogicalRect {
     let x = if rect.width < 0.0 {
         rect.x + rect.width
     } else {

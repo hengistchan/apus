@@ -249,6 +249,7 @@ fn top_left_rect_to_ci_rect(
     w: u32,
     h: u32,
 ) -> Option<CGRect> {
+    let rect = apus_core::annotation::normalize_logical_rect(rect);
     let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
     let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
     let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
@@ -541,6 +542,50 @@ mod tests {
             .filter(|&i| img.rgba[i].abs_diff(orig.rgba[i]) > 2)
             .count();
         assert_eq!(bottom_diffs, 0, "bottom region should remain untouched");
+    }
+
+    #[test]
+    fn gpu_reverse_drag_negative_blur_and_mosaic_rects_modify_normalized_region() {
+        let orig = checkerboard_image(200, 200);
+        let mut img = orig.clone();
+        let shapes = vec![
+            AnnotationShape::BlurRect {
+                rect: LogicalRect::new(90.0, 80.0, -90.0, -80.0),
+                blur_radius: 16,
+            },
+            AnnotationShape::Mosaic {
+                rect: LogicalRect::new(190.0, 80.0, -90.0, -80.0),
+                block_size: 16,
+            },
+        ];
+
+        let handled = MacImageFilterBackend
+            .apply_blur_mosaic(
+                &mut img,
+                PixelFormat::Bgra8,
+                LogicalPoint::new(0.0, 0.0),
+                1.0,
+                &shapes,
+            )
+            .expect("Core Image GPU filter should succeed");
+        assert!(handled);
+
+        let blur_diffs: usize = (10..70)
+            .flat_map(|y| (10..80).map(move |x| ((y * 200 + x) * 4) as usize))
+            .filter(|&i| img.rgba[i].abs_diff(orig.rgba[i]) > 10)
+            .count();
+        let mosaic_diffs: usize = (10..70)
+            .flat_map(|y| (110..180).map(move |x| ((y * 200 + x) * 4) as usize))
+            .filter(|&i| img.rgba[i].abs_diff(orig.rgba[i]) > 10)
+            .count();
+        assert!(
+            blur_diffs > 200,
+            "reverse-drag BlurRect must blur the normalized box, got {blur_diffs}"
+        );
+        assert!(
+            mosaic_diffs > 200,
+            "reverse-drag Mosaic must pixelate the normalized box, got {mosaic_diffs}"
+        );
     }
 
     #[test]
