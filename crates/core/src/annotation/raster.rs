@@ -6,6 +6,19 @@ use super::model::{
 use crate::coords::LogicalPoint;
 use crate::image::{RgbaColor, RgbaImageData};
 
+/// Converts a logical blur radius into physical pixels, scaling the 1x cap with DPI.
+#[must_use]
+pub fn physical_blur_radius(logical_radius: u32, scale_factor: f64) -> i32 {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.max(1.0)
+    } else {
+        1.0
+    };
+    let min_radius = (10.0 * scale).round() as i32;
+    let max_radius = (28.0 * scale).round() as i32;
+    ((f64::from(logical_radius) * scale).round() as i32).clamp(min_radius.max(1), max_radius.max(1))
+}
+
 /// Composites `annotations` onto a cropped physical-pixel [`RgbaImageData`] buffer.
 ///
 /// `selection_origin` is the display-local logical top-left of the cropped
@@ -65,8 +78,7 @@ pub fn composite_annotations(
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
                 let y2 = ((rect.max_y() - selection_origin.y) * scale_factor).round() as i32;
-                let phys_blur =
-                    ((f64::from(*blur_radius) * scale_factor).round() as i32).clamp(10, 28);
+                let phys_blur = physical_blur_radius(*blur_radius, scale_factor);
                 apply_blur_rect(image, x1, y1, x2, y2, phys_blur);
             }
             AnnotationShape::BlurBrush { points, radius } => {

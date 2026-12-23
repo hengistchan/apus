@@ -18,7 +18,7 @@ pub use model::{
     MosaicStyle, ShapeFillMode, arrow_head_wings, constrain_shape_end, contrasting_ink,
     normalize_logical_rect, nudge_shape, simplify_polyline,
 };
-pub use raster::composite_annotations;
+pub use raster::{composite_annotations, physical_blur_radius};
 
 #[cfg(test)]
 mod tests {
@@ -239,6 +239,18 @@ mod tests {
             sample_pixel(&img.rgba, img.size, PhysicalPoint::new(15, 35)),
             Some(blue)
         );
+    }
+
+    #[test]
+    fn physical_blur_radius_scales_the_retina_cap_with_backing_factor() {
+        assert_eq!(physical_blur_radius(20, 1.0), 20);
+        assert_eq!(
+            physical_blur_radius(20, 2.0),
+            40,
+            "Retina L-blur must keep the same logical strength as 1x"
+        );
+        assert_eq!(physical_blur_radius(4, 1.0), 10);
+        assert_eq!(physical_blur_radius(40, 2.0), 56);
     }
 
     #[test]

@@ -130,7 +130,7 @@ impl ImageFilterBackend for MacImageFilterBackend {
                             continue;
                         };
                         let phys_blur =
-                            ((f64::from(*blur_radius) * scale_factor).round() as i32).clamp(10, 28);
+                            apus_core::annotation::physical_blur_radius(*blur_radius, scale_factor);
                         // Core Image `CIGaussianBlur` takes Gaussian sigma; ~0.55x of our
                         // box-blur radius produces an equivalent visual privacy blur.
                         let sigma = (f64::from(phys_blur) * 0.55).max(4.0);
