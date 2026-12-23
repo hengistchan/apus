@@ -121,7 +121,10 @@ impl PauseTracker {
         if prev_pts.is_some_and(|p| adjusted_pts_ns <= p) {
             return false;
         }
-        prev_end.is_none_or(|end| adjusted_pts_ns >= end)
+        // Allow a 1 ms margin for host-clock drift or sub-microsecond rounding
+        // jitter while still rejecting real pause/resume overlaps (10-21+ ms).
+        const AUDIO_END_JITTER_MARGIN_NS: i64 = 1_000_000;
+        prev_end.is_none_or(|end| adjusted_pts_ns >= end.saturating_sub(AUDIO_END_JITTER_MARGIN_NS))
     }
 
     fn record_session_start(&mut self, start_pts_ns: i64) {
@@ -477,6 +480,7 @@ impl WriterDelegateIvars {
             && let Ok(tracker) = self.pause_tracker.lock()
             && !tracker.can_accept(track, adj_ns)
         {
+            self.dropped_audio_samples.fetch_add(1, Ordering::Relaxed);
             return;
         }
         // SAFETY: `isReadyForMoreMediaData` is called on the owning serial queue.
@@ -1439,9 +1443,13 @@ mod tests {
         assert!(!tracker.can_accept(MediaTrack::SysAudio, 499_000_000));
         assert!(tracker.can_accept(MediaTrack::SysAudio, 500_000_000));
         tracker.record_written(MediaTrack::SysAudio, 500_000_000, Some(20_000_000));
-        // Overlapping audio buffer inside previous frame duration is rejected.
+        // Duplicate PTS and 10 ms overlap inside previous duration are rejected.
         assert!(!tracker.can_accept(MediaTrack::SysAudio, 500_000_000));
-        assert!(!tracker.can_accept(MediaTrack::SysAudio, 519_999_999));
+        assert!(!tracker.can_accept(MediaTrack::SysAudio, 510_000_000));
+        assert!(!tracker.can_accept(MediaTrack::SysAudio, 518_999_999));
+        // Sub-millisecond drift/jitter (1 ns and exact 1 ms margin) is accepted.
+        assert!(tracker.can_accept(MediaTrack::SysAudio, 519_000_000));
+        assert!(tracker.can_accept(MediaTrack::SysAudio, 519_999_999));
         // Contiguous buffer starting at previous end PTS is accepted.
         assert!(tracker.can_accept(MediaTrack::SysAudio, 520_000_000));
         // Missing/zero duration clears the previous end-time bound.

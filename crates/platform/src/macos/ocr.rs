@@ -512,27 +512,17 @@ fn normalize_symbology_name(raw: &str) -> String {
         .to_string()
 }
 
-fn sanitize_barcode_payload(raw: &str) -> Option<String> {
+/// Returns `Some(raw)` when a barcode payload contains non-whitespace content.
+///
+/// Preserves raw characters verbatim so multi-line vCard/VEVENT/TSV payloads
+/// keep their separators and downstream `is_safe_https_url()` checks can
+/// reject control, bidi, and zero-width characters instead of receiving a
+/// silently mutated URL.
+fn filter_non_empty_barcode_payload(raw: &str) -> Option<String> {
     if raw.trim().is_empty() {
-        return None;
-    }
-    let cleaned: String = raw
-        .chars()
-        .filter(|&ch| {
-            !ch.is_control()
-                && !matches!(
-                    ch,
-                    '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-        })
-        .collect();
-    if cleaned.trim().is_empty() {
         None
     } else {
-        Some(cleaned)
+        Some(raw.to_string())
     }
 }
 
@@ -579,7 +569,7 @@ fn detect_barcodes_rgba_in_process(
             let Some(payload_ns) = (unsafe { obs.payloadStringValue() }) else {
                 continue;
             };
-            let Some(payload) = sanitize_barcode_payload(&payload_ns.to_string()) else {
+            let Some(payload) = filter_non_empty_barcode_payload(&payload_ns.to_string()) else {
                 continue;
             };
             // SAFETY: `symbology()` returns the observation's symbology identifier string.
@@ -779,36 +769,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_barcode_payload_strips_controls_bidi_and_skips_blank() {
-        assert_eq!(sanitize_barcode_payload(""), None);
-        assert_eq!(sanitize_barcode_payload("   \t\n\r  "), None);
+    fn filter_non_empty_barcode_payload_preserves_raw_and_skips_blank() {
+        assert_eq!(filter_non_empty_barcode_payload(""), None);
+        assert_eq!(filter_non_empty_barcode_payload("   \t\n\r  "), None);
+
+        // Multi-line structured payloads keep their delimiters verbatim.
+        let vcard = "BEGIN:VCARD\r\nFN:Ada\tLovelace\nEND:VCARD";
         assert_eq!(
-            sanitize_barcode_payload("\u{200b}\u{202e}\u{2066}\u{feff}\x00\x1b"),
-            None
+            filter_non_empty_barcode_payload(vcard),
+            Some(vcard.to_string())
         );
-        assert_eq!(sanitize_barcode_payload("  \u{200f}\u{202a}  "), None);
+
+        // URLs with control/bidi/zero-width chars are NOT silently mutated so
+        // downstream `is_safe_https_url()` continues to reject them.
+        let evil_url = "https://example.com/\u{202e}a\x07b\u{200b}\u{feff}\n";
+        let kept = filter_non_empty_barcode_payload(evil_url).expect("non-blank payload kept");
+        assert_eq!(kept, evil_url);
+        assert!(!apus_core::ocr::is_safe_https_url(&kept));
+
         assert_eq!(
-            sanitize_barcode_payload("https://example.com/\u{202e}a\x07b\u{200b}\u{feff}\n"),
-            Some("https://example.com/ab".to_string())
-        );
-        assert_eq!(
-            sanitize_barcode_payload("Wi-Fi Name 123"),
+            filter_non_empty_barcode_payload("Wi-Fi Name 123"),
             Some("Wi-Fi Name 123".to_string())
         );
-        // Ensure all characters in the specified bidi/format ranges are removed.
-        for ch in ('\u{200b}'..='\u{200f}')
-            .chain('\u{202a}'..='\u{202e}')
-            .chain('\u{2066}'..='\u{2069}')
-            .chain(std::iter::once('\u{feff}'))
-        {
-            let input = format!("a{ch}b");
-            assert_eq!(
-                sanitize_barcode_payload(&input),
-                Some("ab".to_string()),
-                "failed to strip U+{:04X}",
-                ch as u32
-            );
-        }
     }
 
     #[test]

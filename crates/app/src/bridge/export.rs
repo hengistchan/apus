@@ -157,9 +157,36 @@ pub(super) fn reserve_unique_path_with_limit(
     }
 }
 
+/// Copies `src` to `dest` without overwriting an existing file by creating
+/// `dest` atomically with `O_CREAT | O_EXCL` (`create_new(true)`). Removes the
+/// newly created `dest` via [`TempFileGuard`] if copying or flushing fails.
+fn copy_no_overwrite(src: &Path, dest: &Path) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut dst_file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("destination already exists: {}", dest.display()));
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    let dst_guard = TempFileGuard::new(dest.to_path_buf());
+    let mut src_file = std::fs::File::open(src).map_err(|err| err.to_string())?;
+    std::io::copy(&mut src_file, &mut dst_file).map_err(|err| err.to_string())?;
+    dst_file.flush().map_err(|err| err.to_string())?;
+    dst_file.sync_all().map_err(|err| err.to_string())?;
+    dst_guard.disarm();
+    Ok(())
+}
+
 /// Encodes `rgba` into a sibling temporary file and publishes it atomically at
-/// `dest` via `hard_link` so an existing file is never silently overwritten
-/// and no 0-byte placeholder is ever left behind on failure.
+/// `dest` via `hard_link` (falling back to `create_new(true)` copy on
+/// filesystems that reject hard links) so an existing file is never silently
+/// overwritten and no 0-byte placeholder is ever left behind on failure.
 fn write_image_no_overwrite(
     format: ImageExportFormat,
     rgba: &[u8],
@@ -216,13 +243,13 @@ fn write_image_no_overwrite(
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(format!("destination already exists: {}", dest.display()))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-            if dest.exists() {
-                return Err(format!("destination already exists: {}", dest.display()));
-            }
-            std::fs::rename(&tmp_path, dest).map_err(|rename_err| rename_err.to_string())?;
-            tmp_guard.disarm();
-            Ok(())
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            copy_no_overwrite(&tmp_path, dest)
         }
         Err(err) => Err(err.to_string()),
     }
@@ -489,5 +516,43 @@ impl AppBridge {
         }
 
         path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_no_overwrite_is_exclusive_and_cleans_up_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "apus-copy-no-overwrite-{}-{}",
+            std::process::id(),
+            current_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let src = dir.join("src.bin");
+        let dest = dir.join("dest.bin");
+        std::fs::write(&src, b"payload").expect("write src");
+
+        // Fresh destination succeeds and copies bytes.
+        copy_no_overwrite(&src, &dest).expect("copy to new dest");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"payload");
+
+        // Existing destination is rejected without overwriting.
+        let src2 = dir.join("src2.bin");
+        std::fs::write(&src2, b"overwrite").expect("write src2");
+        let err = copy_no_overwrite(&src2, &dest).expect_err("must reject existing dest");
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"payload");
+
+        // Missing source cleans up the newly created destination file.
+        let missing = dir.join("missing.bin");
+        let failed_dest = dir.join("failed.bin");
+        assert!(copy_no_overwrite(&missing, &failed_dest).is_err());
+        assert!(!failed_dest.exists(), "partial dest must be removed");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

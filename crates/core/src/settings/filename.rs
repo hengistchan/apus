@@ -211,7 +211,7 @@ fn is_bidi_or_format_char(ch: char) -> bool {
         ch,
         '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
             | '\u{feff}'
     )
 }
@@ -243,7 +243,7 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     let bytes = trimmed.as_bytes();
     bytes.len() == 4
         && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
-        && (b'1'..=b'9').contains(&bytes[3])
+        && bytes[3].is_ascii_digit()
 }
 
 /// Applies UTF-8 byte-length truncation and Windows reserved device name guards.
@@ -464,7 +464,7 @@ mod tests {
     fn format_filename_strips_bidi_and_zero_width_chars() {
         let out = format_filename(
             "{prefix}",
-            "shot\u{202e}gnp\u{200b}\u{feff}\u{2066}end\u{2069}",
+            "shot\u{202e}gnp\u{200b}\u{feff}\u{2060}\u{2066}end\u{2069}\u{206f}",
             "png",
             1_709_210_096,
             0,
@@ -487,7 +487,8 @@ mod tests {
     #[test]
     fn format_filename_guards_windows_reserved_names() {
         for name in [
-            "CON", "con", "PRN", "aux", "NUL", "com1", "COM9", "LPT1", "lpt9",
+            "CON", "con", "PRN", "aux", "NUL", "com0", "COM0", "com1", "COM9", "lpt0", "LPT0",
+            "LPT1", "lpt9",
         ] {
             let out = format_filename("{prefix}", name, "png", 1_709_210_096, 0);
             assert!(

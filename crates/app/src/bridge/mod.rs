@@ -376,6 +376,12 @@ impl AppBridge {
         updated
     }
 
+    /// Returns `true` while the root [`AppBridge`] reactive [`Owner`] is still live.
+    #[must_use]
+    pub(crate) fn is_owner_live(&self) -> bool {
+        self.owner.is_live()
+    }
+
     /// Spawns an async task under the root [`AppBridge`] [`Owner`] so closing a
     /// transient window (such as the capture overlay) never cancels post-close
     /// work like clipboard writes, save dialogs, or OS permission prompts, while

@@ -292,6 +292,9 @@ impl OverlayController {
                     )
                 })
                 .await;
+                if !bridge_task.is_owner_live() {
+                    return;
+                }
                 match res {
                     Ok(Ok(())) => {
                         bridge_task.record_recent_capture(RecentCapture {

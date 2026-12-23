@@ -1426,7 +1426,7 @@ mod tests {
 
     #[test]
     fn overlay_autosave_records_recent_capture() -> Result<(), Box<dyn std::error::Error>> {
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         use nsh_core::prelude::Scope;
 
@@ -1466,12 +1466,27 @@ mod tests {
                 );
                 select_snap_region(&ctrl);
                 ctrl.save_png();
-                assert_eq!(bridge.recent_captures_signal().get_untracked().len(), 1);
+                assert_eq!(bridge.recent_captures_signal().get_untracked().len(), 0);
                 view()
-                    .test_id("recent-capture-ok")
                     .w(px(64.0))
                     .h(px(24.0))
-                    .child(nsh_core::prelude::text("ok"))
+                    .child(nsh_core::prelude::dynamic(move || {
+                        let count = bridge.recent_captures_signal().get().len();
+                        if count == 1 {
+                            view()
+                                .test_id("recent-capture-ok")
+                                .w(px(64.0))
+                                .h(px(24.0))
+                                .child(nsh_core::prelude::text("ok"))
+                                .into_element()
+                        } else {
+                            view()
+                                .w(px(64.0))
+                                .h(px(24.0))
+                                .child(nsh_core::prelude::text(format!("recent:{count}")))
+                                .into_element()
+                        }
+                    }))
             }
         }
 
@@ -1479,7 +1494,6 @@ mod tests {
             RecentHarness,
         >()))?;
         app.wait_for("id:recent-capture-ok")?;
-        std::thread::sleep(Duration::from_millis(100));
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }

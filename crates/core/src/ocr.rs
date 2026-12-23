@@ -90,12 +90,7 @@ pub fn is_safe_https_url(url: &str) -> bool {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
             return false;
         };
-        if ipv6.is_empty()
-            || !ipv6.contains(':')
-            || !ipv6
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
         return match tail.strip_prefix(':') {
@@ -669,6 +664,10 @@ mod tests {
         assert!(!make("https://example.com/\u{200b}path").is_url());
         assert!(!make("https://[]/ok").is_url());
         assert!(!make("https://[::1").is_url());
+        assert!(!make("https://[:::]").is_url());
+        assert!(!make("https://[::1::2]").is_url());
+        assert!(!make("https://[12345::1]").is_url());
+        assert!(!make("https://[1:2:3:4:5:6:7:8:9]/").is_url());
         assert!(!make("plain text").is_url());
 
         let projected = make("https://example.com")
