@@ -141,8 +141,8 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
         bridge_cleanup.set_preferences_window(None);
     });
 
-    // Window-scoped Left/Right arrow tab navigation, skipped while an input is
-    // editing so caret keys stay in the focused field.
+    // Left/Right cycle Preferences tabs unless a text field or hotkey recorder
+    // is active. `tabs()` also handles arrows while the tab strip is focused.
     {
         let s = state.clone();
         on_key_with(
@@ -358,6 +358,7 @@ fn nav_tab_item(
     tab()
         .test_id(id)
         .selected(move || active_tab_sig.get() == target)
+        .accessibility_label(Some(label().to_string().into()))
         .min_w(px(80.0))
         .px(px(12.0))
         .py(px(6.0))
@@ -370,7 +371,16 @@ fn nav_tab_item(
                 nsh_core::prelude::transparent_black()
             }
         })
-        .hover(move |s| s.bg(move || PrefsPalette::resolve(theme_sig.get()).accent))
+        .hover(move |s| {
+            s.bg(move || {
+                let p = PrefsPalette::resolve(theme_sig.get());
+                if active_tab_sig.get() == target {
+                    p.accent
+                } else {
+                    p.secondary
+                }
+            })
+        })
         .active(move |s| s.bg(move || PrefsPalette::resolve(theme_sig.get()).secondary_active))
         .flex_col()
         .items_center()

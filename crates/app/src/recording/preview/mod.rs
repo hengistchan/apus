@@ -73,7 +73,7 @@ pub enum GifQualityPreset {
     /// Balanced 1080p cap (`1920px` max width, default).
     #[default]
     Standard,
-    /// High-resolution cap (`2560px` max width).
+    /// Original recording width with no downscale cap.
     High,
 }
 
@@ -90,7 +90,7 @@ impl GifQualityPreset {
         match self {
             Self::Compact => 1_280,
             Self::Standard => DEFAULT_GIF_MAX_WIDTH,
-            Self::High => 2_560,
+            Self::High => u32::MAX,
         }
     }
 
