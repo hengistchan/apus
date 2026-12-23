@@ -74,9 +74,10 @@ pub use system::{
     shutdown_vision_worker,
 };
 pub use traits::{
-    ActiveRecording, CapturedFrame, ClipboardProvider, ImageFilterBackend, InputActivityEvent,
-    InputActivityMonitor, InputMonitorGuard, LaunchAtLoginProvider, OcrBlock, OcrEngine,
-    PermissionChecker, PermissionStatus, PreviewFrame, RecordingRequest, RegionFrameStream,
-    ScreenCapturer, ScreenRecorder, TextRasterizer, UiElementDetector, WindowDetector,
+    ActiveRecording, BarcodeDetection, CapturedFrame, ClipboardProvider, ImageFilterBackend,
+    InputActivityEvent, InputActivityMonitor, InputMonitorGuard, LaunchAtLoginProvider, OcrBlock,
+    OcrEngine, PermissionChecker, PermissionStatus, PreviewFrame, RecordingRequest,
+    RegionFrameStream, ScreenCapturer, ScreenRecorder, TextRasterizer, UiElementDetector,
+    WindowDetector,
 };
 pub use update::{StagedUpdate, UpdateProgress};
