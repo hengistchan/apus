@@ -28,31 +28,15 @@ pub struct DetectedBarcode {
 }
 
 impl DetectedBarcode {
-    /// Returns `true` only when `payload` is a safe `http://` or `https://` URL
-    /// with a non-empty host component and no embedded whitespace.
+    /// Returns `true` only when `payload` is a canonical, safe `https://` URL
+    /// accepted by `apus_platform::open_url_in_browser`.
     ///
-    /// Rejects dangerous schemes such as `javascript:`, `data:`, and `file:`.
+    /// Delegates to [`is_safe_https_url`], rejecting non-HTTPS schemes,
+    /// uppercase schemes, whitespace, control/bidi/zero-width characters,
+    /// backslashes, userinfo (`@`), and malformed host authorities.
     #[must_use]
     pub fn is_url(&self) -> bool {
-        let trimmed = self.payload.trim();
-        let rest = if let Some(after) = trimmed.strip_prefix("https://") {
-            after
-        } else if let Some(after) = trimmed.strip_prefix("http://") {
-            after
-        } else if let Some((scheme, after)) = trimmed.split_once("://") {
-            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-                return false;
-            }
-            after
-        } else {
-            return false;
-        };
-
-        if rest.is_empty() || rest.chars().any(char::is_whitespace) {
-            return false;
-        }
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        !authority.is_empty() && !authority.starts_with('.') && !authority.ends_with('.')
+        is_safe_https_url(&self.payload)
     }
 
     /// Projects [`Self::normalized_bounds`] onto `container` in logical coordinates.
@@ -60,6 +44,91 @@ impl DetectedBarcode {
     pub fn projected_bounds(&self, container: LogicalRect) -> LogicalRect {
         project_normalized_rect(self.normalized_bounds, container)
     }
+}
+
+/// Returns `true` when `ch` is a Unicode zero-width, bidirectional override/isolate,
+/// BOM, or invisible formatting character.
+fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+    )
+}
+
+/// Validates that `url` is a canonical, safe `https://` URL with a well-formed
+/// host authority.
+///
+/// Rejects:
+/// - non-`https://` or non-lowercase schemes (e.g. `http://`, `HTTPS://`, `javascript:`, `file:`)
+/// - any leading, trailing, or embedded whitespace
+/// - control characters, Unicode bidi/zero-width/format characters, and backslashes (`\`)
+/// - authority userinfo (`@`, e.g. `https://trusted.com@evil.com`)
+/// - empty hosts, `:port`-only hosts, leading/trailing dots, empty labels (`..`),
+///   or invalid host/port syntax
+#[must_use]
+pub fn is_safe_https_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || is_bidi_or_format_char(ch) || ch == '\\'
+        })
+    {
+        return false;
+    }
+
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6.contains(':')
+            || !ipv6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return false;
+        }
+        return match tail.strip_prefix(':') {
+            Some(port) => is_valid_port(port),
+            None => tail.is_empty(),
+        };
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port
+        && !is_valid_port(p)
+    {
+        return false;
+    }
+
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
 /// A projected OCR text box ready for overlay hit-testing and rendering.
@@ -80,10 +149,11 @@ pub struct OcrTextBox {
 /// normalized `[0.0, 1.0]` coordinate space.
 #[must_use]
 pub fn vision_normalized_to_top_left(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
-    let left = x.clamp(0.0, 1.0);
-    let w = width.clamp(0.0, 1.0 - left);
-    let bottom = y.clamp(0.0, 1.0);
-    let h = height.clamp(0.0, 1.0 - bottom);
+    let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let left = finite_or_zero(x).clamp(0.0, 1.0);
+    let w = finite_or_zero(width).clamp(0.0, 1.0 - left);
+    let bottom = finite_or_zero(y).clamp(0.0, 1.0);
+    let h = finite_or_zero(height).clamp(0.0, 1.0 - bottom);
     let top = (1.0 - (bottom + h)).clamp(0.0, 1.0);
     LogicalRect::new(left, top, w, h)
 }
@@ -534,7 +604,27 @@ mod tests {
     }
 
     #[test]
-    fn detected_barcode_is_url_allows_only_safe_http_https() {
+    fn vision_normalized_to_top_left_guards_non_finite_values() {
+        let r_nan = vision_normalized_to_top_left(f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        assert_eq!(r_nan, LogicalRect::new(0.0, 1.0, 0.0, 0.0));
+
+        let r_inf = vision_normalized_to_top_left(
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        assert_eq!(r_inf, LogicalRect::new(0.0, 1.0, 0.0, 0.0));
+
+        let r_mixed = vision_normalized_to_top_left(0.2, f64::NAN, 0.5, 0.25);
+        assert!((r_mixed.x - 0.2).abs() < 1e-9);
+        assert!((r_mixed.y - 0.75).abs() < 1e-9);
+        assert!((r_mixed.width - 0.5).abs() < 1e-9);
+        assert!((r_mixed.height - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn detected_barcode_is_url_allows_only_canonical_safe_https() {
         let make = |payload: &str| DetectedBarcode {
             payload: payload.to_string(),
             kind: "QR".to_string(),
@@ -542,16 +632,43 @@ mod tests {
         };
 
         assert!(make("https://example.com").is_url());
-        assert!(make("http://example.com/path?a=1#frag").is_url());
-        assert!(make("  HTTPS://Apus.dev/docs  ").is_url());
+        assert!(make("https://example.com/ok").is_url());
+        assert!(make("https://Apus.dev:8443/docs?a=1#frag").is_url());
+        assert!(make("https://[::1]:8443/ok").is_url());
 
+        // Non-HTTPS, uppercase scheme, and dangerous schemes.
+        assert!(!make("http://example.com/path?a=1#frag").is_url());
+        assert!(!make("HTTPS://Apus.dev/docs").is_url());
+        assert!(!make("  https://example.com  ").is_url());
         assert!(!make("javascript:alert(1)").is_url());
         assert!(!make("data:text/html,<script>alert(1)</script>").is_url());
         assert!(!make("file:///etc/passwd").is_url());
         assert!(!make("ftp://example.com").is_url());
+
+        // Authority, userinfo, backslash, control, bidi, and zero-width bypasses.
         assert!(!make("https://").is_url());
-        assert!(!make("http:///path").is_url());
+        assert!(!make("https:///path").is_url());
+        assert!(!make("https://:80").is_url());
+        assert!(!make("https://example.com:").is_url());
+        assert!(!make("https://example.com:0").is_url());
+        assert!(!make("https://example.com:99999").is_url());
+        assert!(!make("https://example.com:80:80").is_url());
+        assert!(!make("https://.example.com").is_url());
+        assert!(!make("https://example.com.").is_url());
+        assert!(!make("https://a..b.com").is_url());
+        assert!(!make("https://-bad.example.com").is_url());
+        assert!(!make("https://bad-.example.com").is_url());
+        assert!(!make("https://trusted.com@evil.com").is_url());
+        assert!(!make("https://trusted.com%40evil.com").is_url());
+        assert!(!make("https://\\evil.com").is_url());
+        assert!(!make("https://example.com\\path").is_url());
+        assert!(!make("https://example.com\0evil").is_url());
+        assert!(!make("https://example.com\nevil").is_url());
         assert!(!make("https://example.com/has space").is_url());
+        assert!(!make("https://example.com/\u{202e}gnp").is_url());
+        assert!(!make("https://example.com/\u{200b}path").is_url());
+        assert!(!make("https://[]/ok").is_url());
+        assert!(!make("https://[::1").is_url());
         assert!(!make("plain text").is_url());
 
         let projected = make("https://example.com")

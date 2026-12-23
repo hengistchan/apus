@@ -582,19 +582,20 @@ impl AppSettings {
             normalize_countdown_secs(self.recording_countdown_secs),
             self.recording_options.format.id(),
             self.recording_options.codec.id(),
-            self.recording_options.fps,
+            normalize_recording_fps(self.recording_options.fps, self.recording_options.format),
             self.recording_options.audio.capture_system_audio,
             self.recording_options.audio.capture_microphone,
             self.recording_options.shows_cursor,
             self.recording_options.show_click_highlight,
             self.recording_options.show_keystrokes,
         );
-        if let Some(dir) = &self.custom_save_dir
-            && !dir.trim().is_empty()
-        {
-            out.push_str("custom_save_dir=");
-            out.push_str(dir.trim());
-            out.push('\n');
+        if let Some(dir) = &self.custom_save_dir {
+            let cleaned = sanitize_config_single_line(dir);
+            if !cleaned.is_empty() {
+                out.push_str("custom_save_dir=");
+                out.push_str(&cleaned);
+                out.push('\n');
+            }
         }
         out
     }
@@ -631,8 +632,9 @@ impl AppSettings {
                     }
                 }
                 "custom_save_dir" => {
-                    if !value.is_empty() {
-                        settings.custom_save_dir = Some(value.to_string());
+                    let cleaned = sanitize_config_single_line(value);
+                    if !cleaned.is_empty() {
+                        settings.custom_save_dir = Some(cleaned);
                     }
                 }
                 "theme" => {
@@ -809,6 +811,14 @@ impl AppSettings {
 
 const fn normalize_countdown_secs(secs: u8) -> u8 {
     if secs == 3 { 3 } else { 0 }
+}
+
+const fn normalize_recording_fps(fps: u32, format: RecordingFormat) -> u32 {
+    if matches!(fps, 10 | 15 | 30 | 60 | 120) {
+        fps
+    } else {
+        format.default_fps()
+    }
 }
 
 fn sanitize_config_single_line(raw: &str) -> String {
@@ -1002,6 +1012,28 @@ mod tests {
         let encoded = s.to_config_string();
         let decoded = AppSettings::from_config_string(&encoded);
         assert_eq!(decoded.custom_save_dir.as_deref(), Some("/tmp/apus-shots"));
+    }
+
+    #[test]
+    fn recording_fps_and_custom_save_dir_normalize_on_write() {
+        let mut s = AppSettings {
+            custom_save_dir: Some("/tmp/shots\nui_element_snap=true\r".to_string()),
+            ..AppSettings::default()
+        };
+        s.recording_options.format = RecordingFormat::Gif;
+        s.recording_options.fps = 45;
+
+        let encoded = s.to_config_string();
+        assert!(encoded.contains("recording_fps=15\n"));
+        assert!(encoded.contains("custom_save_dir=/tmp/shotsui_element_snap=true\n"));
+
+        let decoded = AppSettings::from_config_string(&encoded);
+        assert_eq!(decoded.recording_options.fps, 15);
+        assert!(!decoded.ui_element_snap);
+        assert_eq!(
+            decoded.custom_save_dir.as_deref(),
+            Some("/tmp/shotsui_element_snap=true")
+        );
     }
 
     #[test]

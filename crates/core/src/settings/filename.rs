@@ -7,6 +7,15 @@
 /// Default filename template used for saved screenshots and exports.
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{prefix}-{date}-{time}";
 
+/// Maximum total filename byte length (POSIX / APFS / NTFS limit).
+const MAX_FILENAME_BYTES: usize = 255;
+/// Maximum byte length reserved for the filename stem before extension and collision suffix.
+const MAX_STEM_BYTES: usize = 200;
+/// Bytes reserved for collision-avoidance suffixes such as `-999`.
+const COLLISION_SUFFIX_RESERVE: usize = 8;
+/// Maximum sanitized extension byte length.
+const MAX_EXT_BYTES: usize = 16;
+
 /// Calendar date and wall-clock time resolved from a Unix timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CivilDateTime {
@@ -94,7 +103,13 @@ pub fn civil_from_unix(unix_secs: u64, utc_offset_secs: i32) -> CivilDateTime {
 /// - `{unix}` — raw Unix timestamp in seconds
 ///
 /// Path separators, invalid filename characters (`/`, `\`, `:`, `*`, `?`, `"`,
-/// `<`, `>`, `|`, control chars), and `..` traversal sequences are sanitized.
+/// `<`, `>`, `|`, control chars), Unicode bidi/format chars, and `..` traversal
+/// sequences are sanitized. Template substitution runs in a single pass so
+/// token-like text inside `prefix` is never re-expanded. Rendered stems are
+/// truncated on a UTF-8 char boundary so the final filename stays safely below
+/// 255 bytes (leaving room for collision suffixes such as `-999`), and Windows
+/// reserved device stems (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`9`, `LPT1`–`9`)
+/// are prefixed with `_`.
 /// If the rendered stem is empty, it falls back safely to
 /// `{prefix}-{date}-{time}`.
 #[must_use]
@@ -126,13 +141,18 @@ pub fn format_filename(
         raw_template
     };
 
-    let rendered = active_template
-        .replace("{prefix}", &safe_prefix)
-        .replace("{date}", &date)
-        .replace("{time}", &time)
-        .replace("{unix}", &unix);
+    let rendered = expand_template_single_pass(active_template, &safe_prefix, &date, &time, &unix);
 
-    let stem = {
+    let safe_ext = sanitize_extension(ext);
+    let ext_overhead = if safe_ext.is_empty() {
+        0
+    } else {
+        1 + safe_ext.len()
+    };
+    let max_stem_bytes = MAX_STEM_BYTES
+        .min(MAX_FILENAME_BYTES.saturating_sub(ext_overhead + COLLISION_SUFFIX_RESERVE));
+
+    let raw_stem = {
         let cleaned = sanitize_component(&rendered);
         if cleaned.is_empty() {
             format!("{safe_prefix}-{date}-{time}")
@@ -140,8 +160,8 @@ pub fn format_filename(
             cleaned
         }
     };
+    let stem = finalize_stem(&raw_stem, max_stem_bytes);
 
-    let safe_ext = sanitize_extension(ext);
     if safe_ext.is_empty() {
         stem
     } else {
@@ -149,14 +169,111 @@ pub fn format_filename(
     }
 }
 
-/// Sanitizes a single filename component (without extension), replacing path
-/// separators and reserved characters with `-`, collapsing `..` sequences, and
-/// trimming leading/trailing dots, whitespace, and hyphens.
+/// Expands `{prefix}`, `{date}`, `{time}`, and `{unix}` in a single forward pass
+/// so replacement values containing brace tokens are never re-expanded.
+fn expand_template_single_pass(
+    template: &str,
+    prefix: &str,
+    date: &str,
+    time: &str,
+    unix: &str,
+) -> String {
+    let mut out = String::with_capacity(template.len() + prefix.len() + 32);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open..];
+        if let Some(after) = after_open.strip_prefix("{prefix}") {
+            out.push_str(prefix);
+            rest = after;
+        } else if let Some(after) = after_open.strip_prefix("{date}") {
+            out.push_str(date);
+            rest = after;
+        } else if let Some(after) = after_open.strip_prefix("{time}") {
+            out.push_str(time);
+            rest = after;
+        } else if let Some(after) = after_open.strip_prefix("{unix}") {
+            out.push_str(unix);
+            rest = after;
+        } else {
+            out.push('{');
+            rest = &after_open[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Returns `true` for Unicode bidi/zero-width/BOM format characters that can
+/// visually spoof filenames or extensions.
+fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 char boundary.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Returns `true` if the stem (before any `.` suffix) matches a Windows
+/// reserved device name (case-insensitive).
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    let trimmed = base.trim_end_matches([' ', '.']);
+    if trimmed.eq_ignore_ascii_case("CON")
+        || trimmed.eq_ignore_ascii_case("PRN")
+        || trimmed.eq_ignore_ascii_case("AUX")
+        || trimmed.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() == 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        && (b'1'..=b'9').contains(&bytes[3])
+}
+
+/// Applies UTF-8 byte-length truncation and Windows reserved device name guards.
+fn finalize_stem(raw_stem: &str, max_stem_bytes: usize) -> String {
+    let trimmed_cap = max_stem_bytes.max(1);
+    let mut stem = truncate_utf8_bytes(raw_stem, trimmed_cap)
+        .trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-')
+        .to_string();
+    if stem.is_empty() {
+        stem = "Apus".to_string();
+    }
+    if is_windows_reserved_name(&stem) {
+        let inner = truncate_utf8_bytes(&stem, trimmed_cap.saturating_sub(1));
+        stem = format!("_{inner}");
+    }
+    stem
+}
+
+/// Sanitizes a single filename component (without extension), stripping Unicode
+/// bidi/format characters, replacing path separators and reserved characters
+/// with `-`, collapsing `..` sequences, and trimming leading/trailing dots,
+/// whitespace, and hyphens.
 fn sanitize_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_sep = false;
 
     for ch in input.chars() {
+        if is_bidi_or_format_char(ch) {
+            continue;
+        }
         let invalid = ch.is_control()
             || matches!(
                 ch,
@@ -182,12 +299,14 @@ fn sanitize_component(input: &str) -> String {
         .to_string()
 }
 
-/// Sanitizes a file extension, keeping only ASCII alphanumeric characters.
+/// Sanitizes a file extension, keeping only ASCII alphanumeric characters up to
+/// [`MAX_EXT_BYTES`] bytes.
 fn sanitize_extension(ext: &str) -> String {
     ext.trim()
         .trim_start_matches('.')
         .chars()
         .filter(char::is_ascii_alphanumeric)
+        .take(MAX_EXT_BYTES)
         .collect()
 }
 
@@ -332,6 +451,58 @@ mod tests {
         assert_eq!(
             format_filename("///..::", "Shot", "", 1_709_210_096, 0),
             "Shot-2024-02-29-12-34-56"
+        );
+    }
+
+    #[test]
+    fn format_filename_prevents_cross_token_expansion() {
+        let out = format_filename("{prefix}-{date}", "{date}{unix}", "png", 1_709_210_096, 0);
+        assert_eq!(out, "{date}{unix}-2024-02-29.png");
+    }
+
+    #[test]
+    fn format_filename_strips_bidi_and_zero_width_chars() {
+        let out = format_filename(
+            "{prefix}",
+            "shot\u{202e}gnp\u{200b}\u{feff}\u{2066}end\u{2069}",
+            "png",
+            1_709_210_096,
+            0,
+        );
+        assert_eq!(out, "shotgnpend.png");
+    }
+
+    #[test]
+    fn format_filename_caps_length_on_utf8_boundary() {
+        let long_prefix = "截".repeat(120); // 360 bytes
+        let long_ext = "a".repeat(50);
+        let out = format_filename("{prefix}", &long_prefix, &long_ext, 1_709_210_096, 0);
+        assert!(out.len() <= MAX_FILENAME_BYTES - COLLISION_SUFFIX_RESERVE);
+        let (stem, ext) = out.rsplit_once('.').expect("extension present");
+        assert!(stem.len() <= MAX_STEM_BYTES);
+        assert!(stem.chars().all(|c| c == '截'));
+        assert_eq!(ext.len(), MAX_EXT_BYTES);
+    }
+
+    #[test]
+    fn format_filename_guards_windows_reserved_names() {
+        for name in [
+            "CON", "con", "PRN", "aux", "NUL", "com1", "COM9", "LPT1", "lpt9",
+        ] {
+            let out = format_filename("{prefix}", name, "png", 1_709_210_096, 0);
+            assert!(
+                out.starts_with('_'),
+                "expected reserved name {name} to be prefixed, got {out}"
+            );
+            assert!(out.ends_with(".png"));
+        }
+        assert_eq!(
+            format_filename("{prefix}.backup", "con", "png", 1_709_210_096, 0),
+            "_con.backup.png"
+        );
+        assert_eq!(
+            format_filename("{prefix}-ok", "CON", "png", 1_709_210_096, 0),
+            "CON-ok.png"
         );
     }
 }

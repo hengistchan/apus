@@ -167,32 +167,74 @@ fn validate_rgba_buffer(
     Ok(expected_len)
 }
 
+/// Composites straight-alpha RGBA8 pixels onto opaque white `(255, 255, 255)`
+/// when any pixel has `alpha < 255`, returning `Cow::Borrowed` without
+/// allocating for the common opaque fast path.
+fn flatten_rgba_on_white_if_needed(rgba: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+    if !has_alpha {
+        return std::borrow::Cow::Borrowed(rgba);
+    }
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
+        let a = u32::from(px[3]);
+        let inv_a = 255 - a;
+        let r = ((u32::from(px[0]) * a + 255 * inv_a + 127) / 255) as u8;
+        let g = ((u32::from(px[1]) * a + 255 * inv_a + 127) / 255) as u8;
+        let b = ((u32::from(px[2]) * a + 255 * inv_a + 127) / 255) as u8;
+        out.extend_from_slice(&[r, g, b, 255]);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Encodes an RGBA8 pixel buffer into JPEG bytes in memory using the native
-/// platform encoder (macOS ImageIO `CGImageDestination`).
+/// platform encoder (macOS ImageIO `CGImageDestination`) with the sRGB profile.
 ///
 /// `quality` is clamped to `1..=100` (mapped to `0.01..=1.0`). When
-/// `scale_factor` is finite and positive, DPI metadata (`72.0 * scale_factor`)
-/// is embedded in the output. Alpha bytes are ignored (`NoneSkipLast`).
+/// `scale_factor` is finite and positive, DPI metadata
+/// (`72.0 * scale_factor.max(1.0)`) is embedded in the output. Transparent and
+/// translucent pixels are composited onto opaque white `(255, 255, 255)`.
 pub fn encode_rgba_to_jpeg(
     rgba: &[u8],
     size: PhysicalSize,
     quality: u8,
     scale_factor: f64,
 ) -> Result<Vec<u8>, PlatformError> {
+    encode_rgba_to_jpeg_with_profile(rgba, size, quality, scale_factor, CaptureColorProfile::Srgb)
+}
+
+/// Encodes an RGBA8 pixel buffer into JPEG bytes in memory with an explicit
+/// [`CaptureColorProfile`] (`sRGB` or `Display P3`).
+///
+/// See [`encode_rgba_to_jpeg`] for `quality`, `scale_factor`, and alpha
+/// flattening semantics.
+pub fn encode_rgba_to_jpeg_with_profile(
+    rgba: &[u8],
+    size: PhysicalSize,
+    quality: u8,
+    scale_factor: f64,
+    color_profile: CaptureColorProfile,
+) -> Result<Vec<u8>, PlatformError> {
     let expected_len = validate_rgba_buffer(rgba, size, "JPEG")?;
     let clamped_quality = quality.clamp(1, 100);
     #[cfg(target_os = "macos")]
     {
-        encode_rgba_to_jpeg_macos(&rgba[..expected_len], size, clamped_quality, scale_factor)
+        encode_rgba_to_jpeg_macos(
+            &rgba[..expected_len],
+            size,
+            clamped_quality,
+            scale_factor,
+            color_profile,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (expected_len, clamped_quality, scale_factor);
+        let _ = (expected_len, clamped_quality, scale_factor, color_profile);
         Err(PlatformError::Unimplemented("JPEG encoding"))
     }
 }
 
-/// Writes an RGBA8 pixel buffer to `path` as a JPEG file.
+/// Writes an RGBA8 pixel buffer to `path` as a JPEG file with the sRGB profile.
 ///
 /// See [`encode_rgba_to_jpeg`] for `quality` and `scale_factor` semantics.
 pub fn save_rgba_as_jpeg(
@@ -202,7 +244,30 @@ pub fn save_rgba_as_jpeg(
     scale_factor: f64,
     path: &Path,
 ) -> Result<(), PlatformError> {
-    let bytes = encode_rgba_to_jpeg(rgba, size, quality, scale_factor)?;
+    save_rgba_as_jpeg_with_profile(
+        rgba,
+        size,
+        quality,
+        scale_factor,
+        CaptureColorProfile::Srgb,
+        path,
+    )
+}
+
+/// Writes an RGBA8 pixel buffer to `path` as a JPEG file with an explicit
+/// [`CaptureColorProfile`] (`sRGB` or `Display P3`).
+///
+/// See [`encode_rgba_to_jpeg`] for `quality`, `scale_factor`, and alpha
+/// flattening semantics.
+pub fn save_rgba_as_jpeg_with_profile(
+    rgba: &[u8],
+    size: PhysicalSize,
+    quality: u8,
+    scale_factor: f64,
+    color_profile: CaptureColorProfile,
+    path: &Path,
+) -> Result<(), PlatformError> {
+    let bytes = encode_rgba_to_jpeg_with_profile(rgba, size, quality, scale_factor, color_profile)?;
     std::fs::write(path, bytes)
         .map_err(|err| PlatformError::Backend(format!("failed to write {}: {err}", path.display())))
 }
@@ -213,11 +278,12 @@ fn encode_rgba_to_jpeg_macos(
     size: PhysicalSize,
     quality: u8,
     scale_factor: f64,
+    color_profile: CaptureColorProfile,
 ) -> Result<Vec<u8>, PlatformError> {
     use objc2_core_foundation::{CFData, CFDictionary, CFMutableData, CFNumber, CFString};
     use objc2_core_graphics::{
         CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
-        CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
     };
     use objc2_image_io::{
         CGImageDestination, kCGImageDestinationLossyCompressionQuality, kCGImagePropertyDPIHeight,
@@ -229,20 +295,30 @@ fn encode_rgba_to_jpeg_macos(
     let bytes_per_row = width
         .checked_mul(4)
         .ok_or_else(|| PlatformError::Backend("JPEG encode error: row stride overflow".into()))?;
-    let cf_len = isize::try_from(rgba.len()).map_err(|_| {
+    let effective = flatten_rgba_on_white_if_needed(rgba);
+    let cf_len = isize::try_from(effective.len()).map_err(|_| {
         PlatformError::Backend("JPEG encode error: image byte length exceeds CFIndex".into())
     })?;
 
-    // SAFETY: `rgba` is valid for `cf_len` bytes while `CFData::new` copies it
+    // SAFETY: `effective` is valid for `cf_len` bytes while `CFData::new` copies it
     // into an immutable `CFData` buffer.
-    let cf_data = unsafe { CFData::new(None, rgba.as_ptr(), cf_len) }.ok_or_else(|| {
+    let cf_data = unsafe { CFData::new(None, effective.as_ptr(), cf_len) }.ok_or_else(|| {
         PlatformError::Backend("JPEG encode error: failed to create CFData".into())
     })?;
     let provider = CGDataProvider::with_cf_data(Some(&cf_data)).ok_or_else(|| {
         PlatformError::Backend("JPEG encode error: failed to create CGDataProvider".into())
     })?;
-    // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics global constant.
-    let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+    let color_space_name = match color_profile {
+        CaptureColorProfile::DisplayP3 => {
+            // SAFETY: `kCGColorSpaceDisplayP3` is an immutable CoreGraphics global constant.
+            unsafe { kCGColorSpaceDisplayP3 }
+        }
+        CaptureColorProfile::Srgb => {
+            // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics global constant.
+            unsafe { kCGColorSpaceSRGB }
+        }
+    };
+    let color_space = CGColorSpace::with_name(Some(color_space_name))
         .or_else(CGColorSpace::new_device_rgb)
         .ok_or_else(|| {
             PlatformError::Backend("JPEG encode error: failed to create CGColorSpace".into())
@@ -321,14 +397,19 @@ fn encode_rgba_to_jpeg_macos(
     Ok(bytes.to_vec())
 }
 
-/// Maximum width or height accepted by the WebP bitstream format.
+/// Maximum width or height accepted by the lossless WebP (VP8L) bitstream format.
 const MAX_WEBP_DIMENSION: u32 = 16_384;
+/// Maximum width or height accepted by `image-webp` 0.2.5 lossy VP8 encoding
+/// (its 14-bit frame header masks dimensions with `& 0x3FFF`, turning `16_384` into `0`).
+const MAX_LOSSY_WEBP_DIMENSION: u32 = 16_383;
 
 /// Encodes an RGBA8 pixel buffer into WebP bytes in memory using the pure-Rust
-/// `image-webp` encoder (cross-platform on macOS, Windows, and Linux).
+/// `image-webp` encoder (cross-platform on macOS, Windows, and Linux) with the
+/// default sRGB color profile.
 ///
-/// `quality` is clamped to `1..=100`: `100` selects lossless VP8L encoding,
-/// while `1..=99` selects lossy VP8 encoding at that quality factor.
+/// `quality` is clamped to `1..=100`: `100` selects lossless VP8L encoding
+/// (up to `16_384` px per side), while `1..=99` selects lossy VP8 encoding at
+/// that quality factor (up to `16_383` px per side).
 /// `scale_factor` is accepted for API symmetry with PNG/JPEG export helpers;
 /// DPI metadata is not currently embedded in the WebP container.
 pub fn encode_rgba_to_webp(
@@ -337,11 +418,31 @@ pub fn encode_rgba_to_webp(
     quality: u8,
     scale_factor: f64,
 ) -> Result<Vec<u8>, PlatformError> {
+    encode_rgba_to_webp_with_profile(rgba, size, quality, scale_factor, CaptureColorProfile::Srgb)
+}
+
+/// Encodes an RGBA8 pixel buffer into WebP bytes in memory with an explicit
+/// [`CaptureColorProfile`] (`sRGB` or `Display P3` ICC).
+///
+/// See [`encode_rgba_to_webp`] for `quality`, dimension limits, and
+/// `scale_factor` semantics.
+pub fn encode_rgba_to_webp_with_profile(
+    rgba: &[u8],
+    size: PhysicalSize,
+    quality: u8,
+    scale_factor: f64,
+    color_profile: CaptureColorProfile,
+) -> Result<Vec<u8>, PlatformError> {
     let _ = scale_factor;
     let expected_len = validate_rgba_buffer(rgba, size, "WebP")?;
-    if size.width > MAX_WEBP_DIMENSION || size.height > MAX_WEBP_DIMENSION {
+    let max_dim = if quality >= 100 {
+        MAX_WEBP_DIMENSION
+    } else {
+        MAX_LOSSY_WEBP_DIMENSION
+    };
+    if size.width > max_dim || size.height > max_dim {
         return Err(PlatformError::Backend(format!(
-            "WebP encode error: dimensions {}x{} exceed {MAX_WEBP_DIMENSION}",
+            "WebP encode error: dimensions {}x{} exceed {max_dim}",
             size.width, size.height
         )));
     }
@@ -359,6 +460,13 @@ pub fn encode_rgba_to_webp(
     let mut out = Vec::new();
     let mut encoder = image_webp::WebPEncoder::new(&mut out);
     encoder.set_params(params);
+    #[cfg(target_os = "macos")]
+    if color_profile == CaptureColorProfile::DisplayP3
+        && let Some(icc) = crate::macos::capture::display_p3_icc_profile()
+    {
+        encoder.set_icc_profile(icc.to_vec());
+    }
+    let _ = color_profile;
 
     let encode_res = if has_alpha {
         encoder.encode(slice, size.width, size.height, image_webp::ColorType::Rgba8)
@@ -373,7 +481,8 @@ pub fn encode_rgba_to_webp(
     Ok(out)
 }
 
-/// Writes an RGBA8 pixel buffer to `path` as a WebP file.
+/// Writes an RGBA8 pixel buffer to `path` as a WebP file with the default sRGB
+/// color profile.
 ///
 /// See [`encode_rgba_to_webp`] for `quality` and `scale_factor` semantics.
 pub fn save_rgba_as_webp(
@@ -383,7 +492,30 @@ pub fn save_rgba_as_webp(
     scale_factor: f64,
     path: &Path,
 ) -> Result<(), PlatformError> {
-    let bytes = encode_rgba_to_webp(rgba, size, quality, scale_factor)?;
+    save_rgba_as_webp_with_profile(
+        rgba,
+        size,
+        quality,
+        scale_factor,
+        CaptureColorProfile::Srgb,
+        path,
+    )
+}
+
+/// Writes an RGBA8 pixel buffer to `path` as a WebP file with an explicit
+/// [`CaptureColorProfile`] (`sRGB` or `Display P3` ICC).
+///
+/// See [`encode_rgba_to_webp`] for `quality`, dimension limits, and
+/// `scale_factor` semantics.
+pub fn save_rgba_as_webp_with_profile(
+    rgba: &[u8],
+    size: PhysicalSize,
+    quality: u8,
+    scale_factor: f64,
+    color_profile: CaptureColorProfile,
+    path: &Path,
+) -> Result<(), PlatformError> {
+    let bytes = encode_rgba_to_webp_with_profile(rgba, size, quality, scale_factor, color_profile)?;
     std::fs::write(path, bytes)
         .map_err(|err| PlatformError::Backend(format!("failed to write {}: {err}", path.display())))
 }
@@ -500,5 +632,108 @@ mod tests {
         save_rgba_as_webp(&rgba, PhysicalSize::new(16, 16), 100, 2.0, &path).expect("save webp");
         assert_eq!(std::fs::read(&path).expect("read webp"), lossless);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn flatten_rgba_on_white_handles_opaque_and_transparent_pixels() {
+        let opaque = [10, 20, 30, 255, 200, 150, 100, 255];
+        let res = flatten_rgba_on_white_if_needed(&opaque);
+        assert!(matches!(res, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(res.as_ref(), &opaque);
+
+        let mixed = [0, 0, 0, 0, 255, 0, 0, 128, 0, 0, 0, 128, 20, 40, 60, 255];
+        let flattened = flatten_rgba_on_white_if_needed(&mixed);
+        assert!(matches!(flattened, std::borrow::Cow::Owned(_)));
+        assert_eq!(
+            flattened.as_ref(),
+            &[
+                255, 255, 255, 255, // transparent black -> white
+                255, 127, 127, 255, // half-transparent red -> light red
+                127, 127, 127, 255, // half-transparent black -> mid-gray
+                20, 40, 60, 255, // opaque unchanged
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_rgba_to_jpeg_with_profile_and_transparency() {
+        let mut rgba = vec![0u8; 8 * 8 * 4];
+        // Leave alpha=0 on first row, opaque color on rest.
+        for px in rgba[8 * 4..].as_chunks_mut::<4>().0 {
+            *px = [32, 128, 224, 255];
+        }
+        let res = encode_rgba_to_jpeg_with_profile(
+            &rgba,
+            PhysicalSize::new(8, 8),
+            90,
+            2.0,
+            CaptureColorProfile::DisplayP3,
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let bytes = res.expect("encode Display P3 jpeg");
+            assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
+            assert!(
+                bytes
+                    .windows(b"ICC_PROFILE".len())
+                    .any(|w| w == b"ICC_PROFILE"),
+                "expected APP2 ICC_PROFILE marker in Display P3 JPEG"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(matches!(res, Err(PlatformError::Unimplemented(_))));
+        }
+    }
+
+    #[test]
+    fn encode_rgba_to_webp_lossy_rejects_16384_and_lossless_allows_it() {
+        let strip = vec![255u8; 16_384 * 4];
+        assert!(encode_rgba_to_webp(&strip, PhysicalSize::new(16_384, 1), 85, 1.0).is_err());
+        assert!(encode_rgba_to_webp(&strip, PhysicalSize::new(1, 16_384), 85, 1.0).is_err());
+
+        let lossless = encode_rgba_to_webp(&strip, PhysicalSize::new(16_384, 1), 100, 1.0)
+            .expect("lossless 16384x1 webp should succeed");
+        let decoder =
+            image_webp::WebPDecoder::new(std::io::Cursor::new(&lossless)).expect("webp decoder");
+        assert_eq!(decoder.dimensions(), (16_384, 1));
+    }
+
+    #[test]
+    fn encode_rgba_to_webp_with_profile_embeds_display_p3_icc() {
+        let rgba = vec![255u8; 4 * 4 * 4];
+        let srgb = encode_rgba_to_webp_with_profile(
+            &rgba,
+            PhysicalSize::new(4, 4),
+            100,
+            1.0,
+            CaptureColorProfile::Srgb,
+        )
+        .expect("encode srgb webp");
+        let mut srgb_dec =
+            image_webp::WebPDecoder::new(std::io::Cursor::new(&srgb)).expect("srgb decoder");
+        assert!(srgb_dec.icc_profile().expect("srgb icc").is_none());
+
+        let p3 = encode_rgba_to_webp_with_profile(
+            &rgba,
+            PhysicalSize::new(4, 4),
+            100,
+            1.0,
+            CaptureColorProfile::DisplayP3,
+        )
+        .expect("encode p3 webp");
+        let mut p3_dec =
+            image_webp::WebPDecoder::new(std::io::Cursor::new(&p3)).expect("p3 decoder");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                p3_dec.icc_profile().expect("p3 icc").is_some(),
+                "expected Display P3 ICCP chunk in WebP on macOS"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(p3_dec.icc_profile().expect("p3 icc").is_none());
+        }
     }
 }

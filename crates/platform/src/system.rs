@@ -137,14 +137,32 @@ pub fn recover_unresponsive_pins() -> Result<(), PlatformError> {
     }
 }
 
-/// Opens an `https://` URL in the user's default browser.
+/// Returns the local system UTC offset in seconds (e.g. `+28_800` for UTC+8,
+/// `-28_800` for UTC-8), accounting for DST at the current instant.
 ///
-/// Rejects non-HTTPS schemes (such as `file://` or `javascript:`) so untrusted
-/// remote metadata can never invoke local files or handlers.
+/// Returns `0` (UTC) on platforms without a native implementation.
+#[must_use]
+pub fn local_utc_offset_secs() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        macos::local_utc_offset_secs()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+/// Opens a canonical, validated `https://` URL in the user's default browser.
+///
+/// Uses [`apus_core::ocr::is_safe_https_url`] so its contract matches
+/// `DetectedBarcode::is_url()`, rejecting non-HTTPS schemes, whitespace,
+/// control/bidi/zero-width characters, backslashes, userinfo (`@`), and
+/// malformed authorities.
 pub fn open_url_in_browser(url: &str) -> Result<(), PlatformError> {
-    if !url.starts_with("https://") {
+    if !apus_core::ocr::is_safe_https_url(url) {
         return Err(PlatformError::Backend(
-            "refusing to open non-HTTPS URL".to_string(),
+            "refusing to open non-HTTPS or malformed URL".to_string(),
         ));
     }
     #[cfg(target_os = "macos")]
@@ -187,5 +205,18 @@ mod tests {
         assert!(open_url_in_browser("file:///etc/passwd").is_err());
         assert!(open_url_in_browser("http://example.com").is_err());
         assert!(open_url_in_browser("javascript:alert(1)").is_err());
+        assert!(open_url_in_browser("HTTPS://example.com").is_err());
+        assert!(open_url_in_browser("https://trusted.com@evil.com").is_err());
+        assert!(open_url_in_browser("https://\\evil.com").is_err());
+        assert!(open_url_in_browser("https://:80").is_err());
+        assert!(open_url_in_browser("https://example.com\0evil").is_err());
+        assert!(open_url_in_browser("  https://example.com  ").is_err());
+    }
+
+    #[test]
+    fn local_utc_offset_secs_returns_plausible_timezone_offset() {
+        let offset = local_utc_offset_secs();
+        assert!((-14 * 3_600..=14 * 3_600).contains(&offset));
+        assert_eq!(offset % 900, 0);
     }
 }

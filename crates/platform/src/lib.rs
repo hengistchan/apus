@@ -52,9 +52,11 @@ pub mod macos;
 
 pub use error::PlatformError;
 pub use export::{
-    encode_rgba_to_jpeg, encode_rgba_to_png, encode_rgba_to_png_with_profile,
-    encode_rgba_to_png_with_scale, encode_rgba_to_webp, save_rgba_as_jpeg, save_rgba_as_png,
-    save_rgba_as_png_with_profile, save_rgba_as_png_with_scale, save_rgba_as_webp,
+    encode_rgba_to_jpeg, encode_rgba_to_jpeg_with_profile, encode_rgba_to_png,
+    encode_rgba_to_png_with_profile, encode_rgba_to_png_with_scale, encode_rgba_to_webp,
+    encode_rgba_to_webp_with_profile, save_rgba_as_jpeg, save_rgba_as_jpeg_with_profile,
+    save_rgba_as_png, save_rgba_as_png_with_profile, save_rgba_as_png_with_scale,
+    save_rgba_as_webp, save_rgba_as_webp_with_profile,
 };
 pub use media::{
     GifExportOptions, PreviewAudioPlayer, composite_blur_mosaic_gpu, export_mp4_to_gif,
@@ -68,7 +70,7 @@ pub use release::{
 pub use services::{PlatformServices, default_services, system_locale};
 pub use system::{
     ProcessMemorySnapshot, RECORDING_EFFECTS_WINDOW_TITLE, enable_vision_worker_subprocess,
-    open_file_in_default_app, open_url_in_browser, prefers_reduced_motion,
+    local_utc_offset_secs, open_file_in_default_app, open_url_in_browser, prefers_reduced_motion,
     prefers_reduced_transparency, probe_stuck_pin_overlay, process_memory_snapshot,
     reclaim_idle_memory, recover_unresponsive_pins, run_vision_worker, schedule_memory_relief,
     shutdown_vision_worker,
