@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use apus_core::coords::{LogicalPoint, PhysicalSize};
 use apus_core::pin::{PinState, fit_scroll_pin_size};
-use apus_platform::save_rgba_as_png_with_scale;
+use apus_platform::save_rgba_as_png_with_profile;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{Signal, batch, blocking, signal, spawn};
 
@@ -192,13 +192,19 @@ impl ScrollHudState {
             let pipeline = state.pipeline.clone();
             let path_bg = path.clone();
             let scale = state.scale_factor;
+            let bridge_bg = bridge.clone();
             let res = blocking(move || {
                 let Some(image) = pipeline.take_stitched_image() else {
                     return Ok(());
                 };
-                if let Err(err) =
-                    save_rgba_as_png_with_scale(&image.rgba, image.size, scale, &path_bg)
-                {
+                let color_profile = bridge_bg.shared_settings.snapshot().color_profile;
+                if let Err(err) = save_rgba_as_png_with_profile(
+                    &image.rgba,
+                    image.size,
+                    scale,
+                    color_profile,
+                    &path_bg,
+                ) {
                     pipeline.restore_stitched_image(&image);
                     return Err(err.to_string());
                 }

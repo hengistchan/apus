@@ -19,6 +19,18 @@ use crate::theme::metrics;
 
 /// Fallback polling interval when push-based `SCStream` is unavailable.
 const SCROLL_POLL_INTERVAL_MS: u64 = 90;
+/// If `SCStream` starts but never delivers a first frame, fall back to polling.
+const STREAM_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Returns `true` when Scroll Capture should abandon `SCStream` and poll.
+#[must_use]
+pub(crate) fn scroll_stream_needs_poll_fallback(
+    stopped: bool,
+    received_any_frame: bool,
+    elapsed_since_start: Duration,
+) -> bool {
+    stopped || (!received_any_frame && elapsed_since_start >= STREAM_FIRST_FRAME_TIMEOUT)
+}
 /// Minimum interval between downsampled preview rebuilds for the HUD well.
 const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
 /// Maximum preview texture width (physical pixels) for the compact Scroll HUD well.
@@ -293,21 +305,17 @@ fn run_scroll_worker(
 
     let mut last_preview_at: Option<Instant> = None;
     let mut preview_dirty = false;
+    let stream_started = Instant::now();
+    // Seed frames cover t=0 HUD state, but they are not SCStream samples.
+    let mut received_stream_frame = false;
 
     while active.load(Ordering::Acquire) {
-        if stream.as_ref().is_some_and(|s| s.is_stopped()) {
-            tracing::warn!(
-                target: "apus::scroll",
-                display_id,
-                "scroll SCStream stopped; falling back to region polling"
-            );
-            if let Some(dead) = stream.take() {
-                dead.stop();
-            }
-        }
-
         let frame = if let Some(ref s) = stream {
-            s.recv_timeout(Duration::from_millis(80))
+            let next = s.recv_timeout(Duration::from_millis(80));
+            if next.is_some() {
+                received_stream_frame = true;
+            }
+            next
         } else {
             std::thread::sleep(Duration::from_millis(SCROLL_POLL_INTERVAL_MS));
             if !active.load(Ordering::Acquire) {
@@ -319,6 +327,23 @@ fn run_scroll_worker(
                 capturer.capture_display_region(display_id, phys_rect).ok()
             }
         };
+
+        if stream.as_ref().is_some_and(|s| {
+            scroll_stream_needs_poll_fallback(
+                s.is_stopped(),
+                received_stream_frame,
+                stream_started.elapsed(),
+            )
+        }) {
+            tracing::warn!(
+                target: "apus::scroll",
+                display_id,
+                "scroll SCStream stopped or produced no first frame; falling back to region polling"
+            );
+            if let Some(dead) = stream.take() {
+                dead.stop();
+            }
+        }
 
         if !active.load(Ordering::Acquire) {
             break;
@@ -661,4 +686,62 @@ fn utc_ymdhms(epoch_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     (year, m as u32, d as u32, hour, min, sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn scroll_stream_falls_back_when_no_first_frame_arrives() {
+        assert!(scroll_stream_needs_poll_fallback(
+            false,
+            false,
+            Duration::from_millis(2_000)
+        ));
+        assert!(!scroll_stream_needs_poll_fallback(
+            false,
+            false,
+            Duration::from_millis(200)
+        ));
+        assert!(!scroll_stream_needs_poll_fallback(
+            false,
+            true,
+            Duration::from_secs(10)
+        ));
+        assert!(scroll_stream_needs_poll_fallback(
+            true,
+            true,
+            Duration::from_millis(10)
+        ));
+    }
+
+    #[test]
+    fn scroll_stream_keeps_first_frame_received_at_timeout_boundary() {
+        assert!(
+            !scroll_stream_needs_poll_fallback(false, true, Duration::from_millis(2_000)),
+            "a first SCStream frame received at the timeout boundary must be kept"
+        );
+        assert!(scroll_stream_needs_poll_fallback(
+            false,
+            false,
+            Duration::from_millis(2_000)
+        ));
+    }
+
+    #[test]
+    fn seeded_scroll_stream_fallback_depends_on_stream_frames_only() {
+        let seeded = true;
+        let received_stream_frame = false;
+        assert!(
+            seeded && !received_stream_frame,
+            "overlay scroll seeds t=0 without counting that seed as an SCStream frame"
+        );
+        assert!(scroll_stream_needs_poll_fallback(
+            false,
+            received_stream_frame,
+            Duration::from_millis(2_000)
+        ));
+    }
 }

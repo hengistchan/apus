@@ -121,12 +121,12 @@ pub struct MacRegionStream {
 unsafe impl Send for MacRegionStream {}
 
 impl MacRegionStream {
-    /// Starts a live `SCStream` scoped to `phys_rect` on `display` at native
-    /// resolution (30fps, cursor hidden — ideal for Scroll Capture).
-    pub(crate) fn start(
+    /// Starts a scroll-capture stream in the same color space as screenshots.
+    pub(crate) fn start_with_color_profile(
         filter: &SCContentFilter,
         phys_rect: PhysicalRect,
         scale_factor: f64,
+        use_display_p3: bool,
     ) -> Result<Self, PlatformError> {
         Self::start_configured(
             filter,
@@ -135,6 +135,7 @@ impl MacRegionStream {
             PhysicalSize::new(phys_rect.width, phys_rect.height),
             30,
             false,
+            use_display_p3,
         )
     }
 
@@ -150,6 +151,7 @@ impl MacRegionStream {
         output_size: PhysicalSize,
         fps: u32,
         shows_cursor: bool,
+        use_display_p3: bool,
     ) -> Result<Self, PlatformError> {
         if phys_rect.width == 0
             || phys_rect.height == 0
@@ -196,7 +198,11 @@ impl MacRegionStream {
             });
             config.setQueueDepth(5);
             config.setShowsCursor(shows_cursor);
-            config.setColorSpaceName(kCGColorSpaceSRGB);
+            config.setColorSpaceName(if use_display_p3 {
+                objc2_core_graphics::kCGColorSpaceDisplayP3
+            } else {
+                kCGColorSpaceSRGB
+            });
 
             let delegate_proto: &ProtocolObject<dyn SCStreamDelegate> =
                 ProtocolObject::from_ref(&*output);

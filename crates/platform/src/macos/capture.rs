@@ -88,6 +88,12 @@ impl MacScreenCapturer {
         Self::default()
     }
 
+    /// Returns whether screenshots and streams currently capture in Display P3.
+    #[must_use]
+    pub(crate) fn uses_display_p3(&self) -> bool {
+        self.use_display_p3.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn get_or_fetch_shareable(
         &self,
         signature: &[(CGDirectDisplayID, u32, u32)],
@@ -429,7 +435,12 @@ impl MacScreenCapturer {
             .ok_or_else(|| PlatformError::Backend(format!("SCDisplay {display_id} not found")))?;
 
         let filter = build_display_content_filter(&sc_display, &shareable, exclude_pid, false);
-        let stream = MacRegionStream::start(&filter, phys_rect, info.scale_factor)?;
+        let stream = MacRegionStream::start_with_color_profile(
+            &filter,
+            phys_rect,
+            info.scale_factor,
+            self.use_display_p3.load(Ordering::Relaxed),
+        )?;
         Ok(Box::new(stream))
     }
 }
