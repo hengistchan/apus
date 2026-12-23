@@ -10,19 +10,22 @@ use apus_core::annotation::AnnotationTool;
 use apus_core::capture::{RecentCapture, RecentCaptureKind};
 use apus_core::coords::{LogicalPoint, PhysicalSize};
 use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
-use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState};
+use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState, is_safe_https_url};
 use apus_core::pin::PinState;
 use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 use apus_core::settings::{AppSettings, CaptureColorProfile, ImageExportFormat, format_filename};
 use apus_platform::{
-    PermissionStatus, PlatformError, open_url_in_browser, save_rgba_as_jpeg,
-    save_rgba_as_png_with_profile, save_rgba_as_webp,
+    PermissionStatus, PlatformError, open_url_in_browser, save_rgba_as_jpeg_with_profile,
+    save_rgba_as_png_with_profile, save_rgba_as_webp_with_profile,
 };
 use nsh_core::prelude::blocking;
 
 use super::blur_preview::composite_annotations_hybrid;
 use super::state::{OcrCacheEntry, OcrUiState, OverlayController, ToastKind};
-use crate::i18n::{fmt_copied_hex, fmt_copied_text, strings};
+use crate::i18n::{
+    fmt_copied_hex, fmt_copied_text, fmt_notify_copy_failed, fmt_notify_save_failed,
+    fmt_notify_saved, strings,
+};
 
 fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -118,8 +121,22 @@ fn save_rgba_with_format(
         ImageExportFormat::Png => {
             save_rgba_as_png_with_profile(rgba, size, scale_factor, color_profile, path)
         }
-        ImageExportFormat::Jpeg => save_rgba_as_jpeg(rgba, size, jpeg_quality, scale_factor, path),
-        ImageExportFormat::Webp => save_rgba_as_webp(rgba, size, jpeg_quality, scale_factor, path),
+        ImageExportFormat::Jpeg => save_rgba_as_jpeg_with_profile(
+            rgba,
+            size,
+            jpeg_quality,
+            scale_factor,
+            color_profile,
+            path,
+        ),
+        ImageExportFormat::Webp => save_rgba_as_webp_with_profile(
+            rgba,
+            size,
+            jpeg_quality,
+            scale_factor,
+            color_profile,
+            path,
+        ),
     }
 }
 
@@ -186,18 +203,20 @@ impl OverlayController {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     tracing::error!(error = %err, "failed to copy screenshot to clipboard");
+                    let lang = bridge_notify.current_language();
                     bridge_notify.notify(
                         "apus.copy.error",
-                        "Apus",
-                        &format!("Failed to copy image: {err}"),
+                        strings(lang).notify_title,
+                        &fmt_notify_copy_failed(lang, &err),
                     );
                 }
                 Err(join_err) => {
                     tracing::error!(error = %join_err, "copy screenshot task failed");
+                    let lang = bridge_notify.current_language();
                     bridge_notify.notify(
                         "apus.copy.error",
-                        "Apus",
-                        &format!("Failed to copy image: {join_err}"),
+                        strings(lang).notify_title,
+                        &fmt_notify_copy_failed(lang, &join_err.to_string()),
                     );
                 }
             }
@@ -283,27 +302,30 @@ impl OverlayController {
                             height: size.height,
                         });
                         if settings.save_notifications {
+                            let lang = bridge_task.current_language();
                             bridge_task.notify(
                                 "apus.save.ok",
-                                "Apus",
-                                &format!("Saved {display_name}"),
+                                strings(lang).notify_title,
+                                &fmt_notify_saved(lang, &display_name),
                             );
                         }
                     }
                     Ok(Err(err)) => {
                         tracing::error!(error = %err, path = %path.display(), "failed to save screenshot");
+                        let lang = bridge_task.current_language();
                         bridge_task.notify(
                             "apus.save.error",
-                            "Apus",
-                            &format!("Failed to save {display_name}: {err}"),
+                            strings(lang).notify_title,
+                            &fmt_notify_save_failed(lang, &display_name, &err.to_string()),
                         );
                     }
                     Err(join_err) => {
                         tracing::error!(error = %join_err, path = %path.display(), "save screenshot task failed");
+                        let lang = bridge_task.current_language();
                         bridge_task.notify(
                             "apus.save.error",
-                            "Apus",
-                            &format!("Failed to save {display_name}: {join_err}"),
+                            strings(lang).notify_title,
+                            &fmt_notify_save_failed(lang, &display_name, &join_err.to_string()),
                         );
                     }
                 }
@@ -400,12 +422,12 @@ impl OverlayController {
         self.show_toast(fmt_copied_hex(lang, &preview), ToastKind::Success, 1600);
     }
 
-    /// Opens a detected barcode URL in the default browser **only** when
-    /// [`DetectedBarcode::is_url`] returns `true` and the trimmed payload uses
-    /// canonical lowercase `https://` (matching [`open_url_in_browser`]).
+    /// Opens a detected barcode URL in the default browser **only** when the
+    /// trimmed payload passes [`is_safe_https_url`] (matching
+    /// [`DetectedBarcode::is_url`] and [`open_url_in_browser`]).
     pub fn open_barcode_url(&self, barcode: &DetectedBarcode) -> bool {
         let trimmed = barcode.payload.trim();
-        if !barcode.is_url() || !trimmed.starts_with("https://") {
+        if !is_safe_https_url(trimmed) {
             return false;
         }
         match open_url_in_browser(trimmed) {
@@ -731,21 +753,22 @@ mod tests {
             filename_template: "{prefix}-{date}".to_string(),
             ..AppSettings::default()
         };
-        let (name, label, exts) = resolve_save_target(&settings, "Apus", 0);
+        let (name, label, exts) = resolve_save_target_with_offset(&settings, "Apus", 0, 0);
         assert_eq!(name, "Apus-1970-01-01.png");
         assert_eq!(label, "PNG Image");
         assert_eq!(exts, &["png"]);
 
         settings.save_format = ImageExportFormat::Jpeg;
         settings.filename_template = "Shot_{unix}".to_string();
-        let (name, label, exts) = resolve_save_target(&settings, "Apus", 1_700_000_000);
+        let (name, label, exts) =
+            resolve_save_target_with_offset(&settings, "Apus", 1_700_000_000, 0);
         assert_eq!(name, "Shot_1700000000.jpg");
         assert_eq!(label, "JPEG Image");
         assert_eq!(exts, &["jpg", "jpeg"]);
 
         settings.save_format = ImageExportFormat::Webp;
         settings.filename_template = "{prefix}-{date}-{time}".to_string();
-        let (name, label, exts) = resolve_save_target(&settings, "Clip", 86_400);
+        let (name, label, exts) = resolve_save_target_with_offset(&settings, "Clip", 86_400, 0);
         assert_eq!(name, "Clip-1970-01-02-00-00-00.webp");
         assert_eq!(label, "WebP Image");
         assert_eq!(exts, &["webp"]);

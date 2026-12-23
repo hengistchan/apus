@@ -50,11 +50,12 @@ fn barcode_kind_badge(kind: &str) -> &str {
     if trimmed.is_empty() { "Code" } else { trimmed }
 }
 
-/// Returns `true` only when `barcode` is a valid URL whose trimmed payload
-/// uses canonical lowercase `https://` (matching `open_url_in_browser`).
+/// Returns `true` only when `barcode`'s trimmed payload passes
+/// [`apus_core::ocr::is_safe_https_url`] (matching `DetectedBarcode::is_url()`
+/// and `open_url_in_browser`).
 #[must_use]
 pub(super) fn is_openable_barcode_url(barcode: &DetectedBarcode) -> bool {
-    barcode.is_url() && barcode.payload.trim().starts_with("https://")
+    apus_core::ocr::is_safe_https_url(barcode.payload.trim())
 }
 
 /// Computes the bottom offset (in logical points) for the floating barcode pill,
@@ -212,7 +213,7 @@ pub fn overlay_barcode_pill(ctrl: OverlayController) -> AnyElement {
             .cursor(Cursor::Pointer)
             .hover(move |st| st.bg(rgba(hover_bg)))
             .active(move |st| st.bg(rgba(press_bg)))
-            .tooltip(tooltip_pill(s.exit_ocr_tip, theme))
+            .tooltip(tooltip_pill(s.barcode_dismiss_tip, theme))
             .on_press(move |_: &PressEvent| {
                 ctrl_dismiss.barcodes.set(Vec::new());
             })

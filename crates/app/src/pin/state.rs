@@ -26,11 +26,7 @@ use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, strings};
 /// supported by `apus_platform::open_url_in_browser`, or `None` otherwise.
 pub(super) fn openable_barcode_url(barcode: &DetectedBarcode) -> Option<String> {
     let trimmed = barcode.payload.trim();
-    if barcode.is_url() && trimmed.starts_with("https://") {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
+    apus_core::ocr::is_safe_https_url(trimmed).then(|| trimmed.to_string())
 }
 
 fn save_dialog_filter(format: ImageExportFormat) -> (&'static str, &'static [&'static str]) {
@@ -813,18 +809,20 @@ impl PinController {
                     color_profile,
                     &target_path,
                 ),
-                ImageExportFormat::Jpeg => apus_platform::save_rgba_as_jpeg(
+                ImageExportFormat::Jpeg => apus_platform::save_rgba_as_jpeg_with_profile(
                     &rgba,
                     phys_size,
                     jpeg_quality,
                     scale,
+                    color_profile,
                     &target_path,
                 ),
-                ImageExportFormat::Webp => apus_platform::save_rgba_as_webp(
+                ImageExportFormat::Webp => apus_platform::save_rgba_as_webp_with_profile(
                     &rgba,
                     phys_size,
                     jpeg_quality,
                     scale,
+                    color_profile,
                     &target_path,
                 ),
             })

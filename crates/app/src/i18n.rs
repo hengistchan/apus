@@ -915,6 +915,15 @@ pub fn fmt_notify_save_failed(lang: ResolvedLanguage, name: &str, err: &str) -> 
     }
 }
 
+/// Formats localized notification body when copying an image to the clipboard fails.
+#[must_use]
+pub fn fmt_notify_copy_failed(lang: ResolvedLanguage, err: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Failed to copy image: {err}"),
+        ResolvedLanguage::ZhCn => format!("复制图片失败：{err}"),
+    }
+}
+
 /// Formats localized notification body when opening a recent capture fails.
 #[must_use]
 pub fn fmt_notify_open_recent_failed(lang: ResolvedLanguage, name: &str) -> String {

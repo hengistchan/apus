@@ -80,14 +80,11 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Returns the UTC offset in seconds used when formatting local capture filenames.
-///
-/// Always returns `0` (UTC) in pure-safe Rust so `apus-app` avoids FFI calls
-/// to `libc::localtime_r` and avoids spawning a shell/subprocess on every
-/// save. A future `apus-platform` helper can supply the live OS timezone offset.
+/// Returns the local system UTC offset in seconds used when formatting capture
+/// filenames (delegating to [`apus_platform::local_utc_offset_secs`]).
 #[must_use]
 pub fn local_utc_offset_secs() -> i32 {
-    0
+    apus_platform::local_utc_offset_secs()
 }
 
 /// Builds a readable timestamped filename (`"<prefix>-YYYY-MM-DD-HH-MM-SS.<ext>"`).
@@ -190,12 +187,22 @@ fn write_image_no_overwrite(
             color_profile,
             &tmp_path,
         ),
-        ImageExportFormat::Jpeg => {
-            apus_platform::save_rgba_as_jpeg(rgba, size, jpeg_quality, scale_factor, &tmp_path)
-        }
-        ImageExportFormat::Webp => {
-            apus_platform::save_rgba_as_webp(rgba, size, jpeg_quality, scale_factor, &tmp_path)
-        }
+        ImageExportFormat::Jpeg => apus_platform::save_rgba_as_jpeg_with_profile(
+            rgba,
+            size,
+            jpeg_quality,
+            scale_factor,
+            color_profile,
+            &tmp_path,
+        ),
+        ImageExportFormat::Webp => apus_platform::save_rgba_as_webp_with_profile(
+            rgba,
+            size,
+            jpeg_quality,
+            scale_factor,
+            color_profile,
+            &tmp_path,
+        ),
     };
     encode_res.map_err(|err| err.to_string())?;
 
