@@ -238,6 +238,7 @@ pub struct Strings {
     pub notify_pin_clipboard_text_unsupported: &'static str,
     pub notify_clipboard_empty: &'static str,
     pub notify_recent_missing: &'static str,
+    pub notify_capture_failed: &'static str,
 
     // Tray menu
     pub tray_capture_area: &'static str,
@@ -477,6 +478,7 @@ const EN: Strings = Strings {
     notify_pin_clipboard_text_unsupported: "Pinning text directly from the clipboard is not available yet.",
     notify_clipboard_empty: "Clipboard is empty.",
     notify_recent_missing: "File no longer exists and was removed from Recent Captures.",
+    notify_capture_failed: "Could not capture the screen. Try again.",
 
     tray_capture_area: "Capture Area",
     tray_record_screen: "Record Screen",
@@ -713,6 +715,7 @@ const ZH_CN: Strings = Strings {
     notify_pin_clipboard_text_unsupported: "暂不支持直接从剪贴板贴入文字。",
     notify_clipboard_empty: "剪贴板为空。",
     notify_recent_missing: "文件已不存在，已从最近截图中移除。",
+    notify_capture_failed: "无法截取屏幕，请重试。",
 
     tray_capture_area: "截取区域",
     tray_record_screen: "录制屏幕",
@@ -1182,6 +1185,7 @@ mod tests {
                 ),
                 ("notify_clipboard_empty", catalog.notify_clipboard_empty),
                 ("notify_recent_missing", catalog.notify_recent_missing),
+                ("notify_capture_failed", catalog.notify_capture_failed),
                 ("tray_capture_area", catalog.tray_capture_area),
                 ("tray_record_screen", catalog.tray_record_screen),
                 ("tray_recent_captures", catalog.tray_recent_captures),

@@ -106,6 +106,9 @@ pub struct AppBridge {
     overlay_session: Signal<Option<CaptureSession>>,
     /// Display id that currently owns an active drag/selection across multi-display overlays.
     locked_display: Signal<Option<u32>>,
+    /// Monotonic counter raised by the app-scoped Escape fallback so overlay
+    /// windows can run layered dismiss even when they are not key.
+    overlay_escape_seq: Signal<u64>,
     /// Active floating Smart Pin windows.
     pins: Signal<Vec<PinEntry>>,
     /// Active Scroll Capture session, if any.
@@ -292,6 +295,7 @@ impl AppBridge {
             theme_pref: signal(theme_pref),
             overlay_session: signal(None),
             locked_display: signal(None),
+            overlay_escape_seq: signal(0),
             pins: signal(Vec::new()),
             scroll_session: signal(None),
             recording_session: signal(None),

@@ -275,6 +275,10 @@ impl MacRegionStream {
 }
 
 impl RegionFrameStream for MacRegionStream {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
     fn recv_timeout(&self, timeout: Duration) -> Option<RgbaImageData> {
         if self.stopped.load(Ordering::Relaxed) {
             return None;

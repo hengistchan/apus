@@ -259,7 +259,7 @@ fn run_scroll_worker(
 
     // Prefer push-based SCStream (excludes Apus's own guide & HUD windows).
     // Fall back to periodic region capture if streaming is unavailable.
-    let stream = match capturer.start_region_stream(display_id, phys_rect, own_pid) {
+    let mut stream = match capturer.start_region_stream(display_id, phys_rect, own_pid) {
         Ok(stream) => {
             tracing::info!(
                 target: "apus::scroll",
@@ -295,6 +295,17 @@ fn run_scroll_worker(
     let mut preview_dirty = false;
 
     while active.load(Ordering::Acquire) {
+        if stream.as_ref().is_some_and(|s| s.is_stopped()) {
+            tracing::warn!(
+                target: "apus::scroll",
+                display_id,
+                "scroll SCStream stopped; falling back to region polling"
+            );
+            if let Some(dead) = stream.take() {
+                dead.stop();
+            }
+        }
+
         let frame = if let Some(ref s) = stream {
             s.recv_timeout(Duration::from_millis(80))
         } else {

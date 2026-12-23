@@ -209,12 +209,39 @@ impl AppBridge {
                 }
                 Ok(Err(err)) => {
                     tracing::error!(error = %err, "failed to snapshot displays before overlay");
+                    bridge.notify_capture_failed();
                 }
                 Err(join_err) => {
                     tracing::error!(error = %join_err, "capture background task failed");
+                    bridge.notify_capture_failed();
                 }
             }
         });
+    }
+
+    /// Notifies the user that a screenshot snapshot failed before the overlay opened.
+    fn notify_capture_failed(&self) {
+        if !self.owner.is_live() {
+            return;
+        }
+        let t = crate::i18n::strings(self.current_language());
+        self.notify(
+            "apus.capture.failed",
+            t.notify_title,
+            t.notify_capture_failed,
+        );
+    }
+
+    /// Asks every live overlay window to run layered Escape handling.
+    pub fn request_overlay_escape(&self) {
+        self.overlay_escape_seq
+            .update(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    /// Reactive Escape-request counter observed by overlay windows.
+    #[must_use]
+    pub fn overlay_escape_seq_signal(&self) -> nsh_core::prelude::ReadSignal<u64> {
+        self.overlay_escape_seq.read_only()
     }
 
     /// Dismisses all active capture overlay windows.

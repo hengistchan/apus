@@ -65,7 +65,7 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
                         when: When::NotEditing,
                         ..KeyOptions::default()
                     },
-                    move |_| b.close_overlay(),
+                    move |_| b.request_overlay_escape(),
                 );
                 view().into_element()
             },
@@ -228,6 +228,25 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
     }
 
     register_overlay_shortcuts(&ctrl);
+
+    let escape_seq = ctrl.bridge.overlay_escape_seq_signal();
+    let last_escape_seq = std::cell::Cell::new(escape_seq.get_untracked());
+    let ctrl_escape = ctrl.clone();
+    effect(move || {
+        let seq = escape_seq.get();
+        if seq == last_escape_seq.get() {
+            return;
+        }
+        last_escape_seq.set(seq);
+        if ctrl_escape.is_locked_elsewhere() {
+            return;
+        }
+        let locked = ctrl_escape.bridge.locked_display_signal().get_untracked();
+        if locked.is_none() && !focus_on_open {
+            return;
+        }
+        ctrl_escape.handle_escape();
+    });
 
     // Frozen Retina backdrop image sized to exact display logical bounds.
     let expected_len = usize::try_from(ctrl.pixel_size.width).ok().and_then(|w| {
@@ -680,6 +699,90 @@ mod tests {
         // Second Escape closes the overlay cleanly.
         app.press_key("escape")?;
         app.wait_for("overlay-closed")?;
+
+        // App-scoped Escape must peel text editing first instead of closing.
+        struct AppEscapeHarness;
+        impl Component for AppEscapeHarness {
+            type Props = ();
+            type Event = nsh_core::prelude::NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let frame = sample_frame();
+                let windows = sample_windows();
+                seed_overlay_session(&bridge, frame.clone(), Arc::clone(&windows));
+                let ctrl = OverlayController::new(
+                    bridge.clone(),
+                    OverlayMode::Screenshot,
+                    &frame,
+                    windows,
+                );
+                ctrl.text_edit.set(Some(state::ActiveTextEdit {
+                    position: LogicalPoint::new(100.0, 100.0),
+                    text: "draft".to_string(),
+                    color: RgbaColor::new(255, 0, 0, 255),
+                    font_size: 18.0,
+                    editing_index: None,
+                }));
+                let session_sig = bridge.overlay_session_signal();
+                let text_sig = ctrl.text_edit;
+                let bridge_esc = bridge.clone();
+                view()
+                    .relative()
+                    .w(px(960.0))
+                    .h(px(600.0))
+                    .child(overlay_display_content_inner(ctrl, true))
+                    .child(
+                        nsh_core::prelude::view()
+                            .test_id("app-esc-trigger")
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .on_press(move |_: &nsh_core::prelude::PressEvent| {
+                                bridge_esc.request_overlay_escape();
+                            }),
+                    )
+                    .child(
+                        view()
+                            .absolute()
+                            .left(px(4.0))
+                            .top(px(12.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(dynamic(move || {
+                                let open = if session_sig.get().is_some() {
+                                    "app-esc-overlay-open"
+                                } else {
+                                    "app-esc-overlay-closed"
+                                };
+                                let editing = if text_sig.get().is_some() {
+                                    "app-esc-text-editing"
+                                } else {
+                                    "app-esc-text-idle"
+                                };
+                                view()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(text(open))
+                                    .child(text(editing))
+                                    .into_element()
+                            })),
+                    )
+            }
+        }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            AppEscapeHarness,
+        >()))?;
+        app.set_viewport(size(px(960.0), px(600.0)))?;
+        app.wait_for("app-esc-overlay-open")?;
+        app.wait_for("app-esc-text-editing")?;
+        app.press("id:app-esc-trigger")?;
+        app.wait_for("app-esc-text-idle")?;
+        app.wait_for("app-esc-overlay-open")?;
+        app.press("id:app-esc-trigger")?;
+        app.wait_for("app-esc-overlay-closed")?;
 
         // Right-click in HoverSnap also closes the overlay.
         struct RightClickHarness;

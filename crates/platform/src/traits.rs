@@ -78,6 +78,11 @@ pub trait RegionFrameStream: Send {
     /// returning `None` on timeout or after the stream has stopped.
     fn recv_timeout(&self, timeout: std::time::Duration) -> Option<RgbaImageData>;
 
+    /// Returns `true` after the underlying capture stream has stopped or failed.
+    fn is_stopped(&self) -> bool {
+        false
+    }
+
     /// Stops the underlying OS capture stream and releases system resources.
     fn stop(&self);
 }
