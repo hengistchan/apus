@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use apus_core::coords::PhysicalSize;
 use apus_core::recording::{
     DEFAULT_MP4_FRAGMENT_INTERVAL_SECS, RecordingFormat, VideoCodec, even_physical_dimensions,
+    recommended_stream_queue_depth,
 };
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -1024,7 +1025,9 @@ pub(super) fn start_mp4_recording(
         } else {
             kCGColorSpaceSRGB
         });
-        config.setQueueDepth(6);
+        let queue_depth =
+            recommended_stream_queue_depth(even_size.width, even_size.height, fps as u32);
+        config.setQueueDepth(queue_depth as isize);
         config.setMinimumFrameInterval(CMTime {
             value: 1,
             timescale: fps,

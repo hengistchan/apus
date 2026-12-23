@@ -123,11 +123,16 @@ impl MacScreenCapturer {
         }
     }
 
-    fn capture_with_shareable(
+    fn capture_and_extract_with_shareable(
         display_infos: &[DisplayInfo],
         shareable: &SCShareableContent,
         use_display_p3: bool,
-    ) -> Result<Vec<(DisplayInfo, PhysicalSize, CFRetained<CGImage>)>, PlatformError> {
+    ) -> Result<(Vec<CapturedFrame>, bool), PlatformError> {
+        let profile = if use_display_p3 {
+            CaptureColorProfile::DisplayP3
+        } else {
+            CaptureColorProfile::Srgb
+        };
         // SAFETY: `SCShareableContent::displays` returns a retained `NSArray<SCDisplay>`.
         let sc_displays = unsafe { shareable.displays() };
         let empty_windows: Retained<NSArray<SCWindow>> = NSArray::new();
@@ -152,16 +157,26 @@ impl MacScreenCapturer {
             pending.push((*info, physical, rx));
         }
 
+        // Extract lossless RGBA8 pixel buffers per display as soon as each frame
+        // arrives so its `CGImage` and `CFData` are dropped before waiting on or
+        // extracting the next display, avoiding multi-monitor peak stacking.
         let deadline = Instant::now() + CAPTURE_TIMEOUT;
-        let mut captured_images = Vec::with_capacity(pending.len());
+        let mut frames = Vec::with_capacity(pending.len());
+        let mut all_fast_path = true;
         for (info, physical, rx) in pending {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let cg_image = rx.recv_timeout(remaining).map_err(|_| {
                 PlatformError::Backend("timed out waiting for SCScreenshotManager".to_string())
             })??;
-            captured_images.push((info, physical, cg_image));
+            let (rgba, fast_path) = objc2::rc::autoreleasepool(|_| {
+                let res = cg_image_to_opaque_rgba(&cg_image, physical);
+                drop(cg_image);
+                res
+            })?;
+            all_fast_path &= fast_path;
+            frames.push(CapturedFrame::from_rgba(info, physical, rgba).with_color_profile(profile));
         }
-        Ok(captured_images)
+        Ok((frames, all_fast_path))
     }
 }
 
@@ -263,51 +278,32 @@ impl MacScreenCapturer {
         let mut shareable_ms = shareable_started.elapsed().as_millis();
 
         let use_display_p3 = self.use_display_p3.load(Ordering::Relaxed);
-        let profile = if use_display_p3 {
-            CaptureColorProfile::DisplayP3
-        } else {
-            CaptureColorProfile::Srgb
-        };
         let sc_started = Instant::now();
-        let captured_images =
-            match Self::capture_with_shareable(&display_infos, &shareable, use_display_p3) {
-                Ok(images) if !images.is_empty() => images,
-                Err(PlatformError::PermissionDenied(perm)) => {
-                    self.invalidate_cache();
-                    return Err(PlatformError::PermissionDenied(perm));
-                }
-                Ok(_) | Err(_) if cache_hit => {
-                    // Self-heal if cached `SCDisplay` became stale (e.g. sleep/wake
-                    // or monitor hot-plug between captures).
-                    self.invalidate_cache();
-                    let refresh_started = Instant::now();
-                    let (fresh, _) = self.get_or_fetch_shareable(&signature, true)?;
-                    shareable_ms += refresh_started.elapsed().as_millis();
-                    cache_hit = false;
-                    Self::capture_with_shareable(&display_infos, &fresh, use_display_p3)?
-                }
-                Err(err) => return Err(err),
-                Ok(empty) => empty,
-            };
+        let (frames, all_fast_path) = match Self::capture_and_extract_with_shareable(
+            &display_infos,
+            &shareable,
+            use_display_p3,
+        ) {
+            Ok((frames, fast_path)) if !frames.is_empty() => (frames, fast_path),
+            Err(PlatformError::PermissionDenied(perm)) => {
+                self.invalidate_cache();
+                return Err(PlatformError::PermissionDenied(perm));
+            }
+            Ok(_) | Err(_) if cache_hit => {
+                // Self-heal if cached `SCDisplay` became stale (e.g. sleep/wake
+                // or monitor hot-plug between captures).
+                self.invalidate_cache();
+                let refresh_started = Instant::now();
+                let (fresh, _) = self.get_or_fetch_shareable(&signature, true)?;
+                shareable_ms += refresh_started.elapsed().as_millis();
+                cache_hit = false;
+                Self::capture_and_extract_with_shareable(&display_infos, &fresh, use_display_p3)?
+            }
+            Err(err) => return Err(err),
+            Ok(empty) => empty,
+        };
         let sc_capture_ms = sc_started.elapsed().as_millis();
-
-        // Extract lossless RGBA8 pixel buffers per display so each display's
-        // `CGImage` and `CFData` are dropped before the next display allocates,
-        // avoiding multi-monitor peak stacking while still parallelizing row
-        // swizzling across cores inside `cg_image_to_opaque_rgba`.
-        let extract_started = Instant::now();
-        let mut frames = Vec::with_capacity(captured_images.len());
-        let mut all_fast_path = true;
-        for (info, physical, cg_image) in captured_images {
-            let (rgba, fast_path) = objc2::rc::autoreleasepool(|_| {
-                let res = cg_image_to_opaque_rgba(&cg_image, physical);
-                drop(cg_image);
-                res
-            })?;
-            all_fast_path &= fast_path;
-            frames.push(CapturedFrame::from_rgba(info, physical, rgba).with_color_profile(profile));
-        }
-        let extract_ms = extract_started.elapsed().as_millis();
+        let extract_ms = 0u128;
 
         if frames.is_empty() {
             return Err(PlatformError::Backend(

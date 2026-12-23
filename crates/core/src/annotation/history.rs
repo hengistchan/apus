@@ -138,15 +138,11 @@ impl AnnotationStack {
         !self.redo_stack.is_empty()
     }
 
-    /// Returns an owned snapshot of active annotations for background export/OCR.
+    /// Returns a structurally shared snapshot of active annotations for
+    /// background export/OCR (cloning only `Arc` handles, zero deep copies).
     #[must_use]
-    pub fn shared_items(&self) -> Arc<Vec<AnnotationShape>> {
-        Arc::new(
-            self.committed
-                .iter()
-                .map(|shape| shape.as_ref().clone())
-                .collect(),
-        )
+    pub fn shared_items(&self) -> Vec<Arc<AnnotationShape>> {
+        self.committed.clone()
     }
 
     /// Returns all currently active annotations as shared handles in draw order.

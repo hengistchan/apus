@@ -75,7 +75,7 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
                 session_sig
                     .get()
                     .map(|session| {
-                        (0..session.frames.len())
+                        (0..session.display_count)
                             .map(|idx| (session.id, idx))
                             .collect::<Vec<_>>()
                     })
@@ -88,28 +88,25 @@ pub fn overlay_host(bridge: AppBridge) -> AnyElement {
                 let Some(session) = session_sig.get_untracked() else {
                     return view().into_element();
                 };
-                let Some(frame) = session.frames.get(idx) else {
+                let Some(frame) = session.take_frame(idx) else {
                     return view().into_element();
                 };
+                let display_id = frame.display.id;
                 let bounds = frame.display.bounds;
-                let primary_idx = session
-                    .frames
-                    .iter()
-                    .position(|f| f.display.is_primary)
-                    .unwrap_or(0);
-                let is_primary_overlay = idx == primary_idx;
+                let is_primary_overlay = idx == session.primary_index;
                 let attrs = crate::window_presets::interactive_overlay(is_primary_overlay);
 
                 let ctrl = OverlayController::new(
                     bridge.clone(),
                     session.mode,
-                    frame,
+                    &frame,
                     session.windows.clone(),
                 );
+                drop(frame);
                 let bridge_close = bridge.clone();
 
                 desktop_window()
-                    .id(format!("apus-overlay-{session_id}-{}", frame.display.id))
+                    .id(format!("apus-overlay-{session_id}-{display_id}"))
                     .kind(WindowKind::Overlay)
                     .default_position(WindowPosition::At(point(
                         px(bounds.x as f32),
@@ -610,12 +607,12 @@ mod tests {
         windows: Arc<WindowSnapshot>,
     ) {
         let id = bridge.alloc_id();
-        bridge.set_overlay_session_for_test(Some(crate::bridge::CaptureSession {
+        bridge.set_overlay_session_for_test(Some(crate::bridge::CaptureSession::from_frames(
             id,
-            mode: OverlayMode::Screenshot,
-            frames: Arc::new(vec![frame]),
+            OverlayMode::Screenshot,
+            vec![frame],
             windows,
-        }));
+        )));
     }
 
     fn select_snap_region(ctrl: &OverlayController) {

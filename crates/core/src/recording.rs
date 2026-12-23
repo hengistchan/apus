@@ -364,20 +364,45 @@ pub struct GifDeltaPatch {
     pub rgba: Vec<u8>,
 }
 
-/// Computes the tight changed sub-rectangle between `prev` and `curr` (both
-/// tightly packed `width × height` RGBA8 buffers).
+/// Recommends a bounded `SCStreamConfiguration.queueDepth` (`3..=6`) scaled by
+/// frame resolution and target FPS so high-resolution captures avoid excessive
+/// IOSurface memory pressure while preventing dropped frames at high refresh rates.
 ///
-/// Returns `None` when every pixel's per-channel RGB difference is `<= threshold`
-/// (static frame), allowing the caller to extend the previous frame's delay
-/// without writing any bytes.
+/// - Small / `<= 1080p` streams: `4` (or `5` at `>= 120` fps)
+/// - `4K`-class streams (`> 2.5M` pixels): `4` (or `5` at `>= 60` fps)
+/// - `5K+` streams (`> 9M` pixels): `5` (or `6` at `>= 60` fps)
 #[must_use]
-pub fn compute_gif_delta_patch(
+pub fn recommended_stream_queue_depth(width: u32, height: u32, fps: u32) -> usize {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let depth = if pixels > 9_000_000 {
+        if fps >= 60 { 6 } else { 5 }
+    } else if pixels > 2_500_000 {
+        if fps >= 60 { 5 } else { 4 }
+    } else if fps >= 120 {
+        5
+    } else if fps <= 30 {
+        3
+    } else {
+        4
+    };
+    depth.clamp(3, 6)
+}
+
+/// Computes the tight changed sub-rectangle between `prev` and `curr` (both
+/// tightly packed `width × height` RGBA8 buffers), writing the delta patch into
+/// a caller-owned reusable `out_rgba` buffer to avoid per-frame heap churn.
+///
+/// Returns `Some((left, top, width, height))` if any pixel changed beyond
+/// `threshold`, or `None` for a static frame (leaving `out_rgba` cleared).
+pub fn compute_gif_delta_patch_into(
     prev: &[u8],
     curr: &[u8],
     width: u32,
     height: u32,
     threshold: u8,
-) -> Option<GifDeltaPatch> {
+    out_rgba: &mut Vec<u8>,
+) -> Option<(u16, u16, u16, u16)> {
+    out_rgba.clear();
     let w = width as usize;
     let h = height as usize;
     let expected = w.checked_mul(h)?.checked_mul(4)?;
@@ -426,7 +451,7 @@ pub fn compute_gif_delta_patch(
 
     let dirty_w = max_x - min_x + 1;
     let dirty_h = max_y - min_y + 1;
-    let mut rgba = Vec::with_capacity(dirty_w * dirty_h * 4);
+    out_rgba.reserve(dirty_w * dirty_h * 4);
 
     for y in min_y..=max_y {
         let row_off = y * w * 4;
@@ -436,18 +461,38 @@ pub fn compute_gif_delta_patch(
                 || curr[i + 1].abs_diff(prev[i + 1]) > threshold
                 || curr[i + 2].abs_diff(prev[i + 2]) > threshold;
             if changed {
-                rgba.extend_from_slice(&[curr[i], curr[i + 1], curr[i + 2], 255]);
+                out_rgba.extend_from_slice(&[curr[i], curr[i + 1], curr[i + 2], 255]);
             } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                out_rgba.extend_from_slice(&[0, 0, 0, 0]);
             }
         }
     }
 
+    Some((min_x as u16, min_y as u16, dirty_w as u16, dirty_h as u16))
+}
+
+/// Computes the tight changed sub-rectangle between `prev` and `curr` (both
+/// tightly packed `width × height` RGBA8 buffers).
+///
+/// Returns `None` when every pixel's per-channel RGB difference is `<= threshold`
+/// (static frame), allowing the caller to extend the previous frame's delay
+/// without writing any bytes.
+#[must_use]
+pub fn compute_gif_delta_patch(
+    prev: &[u8],
+    curr: &[u8],
+    width: u32,
+    height: u32,
+    threshold: u8,
+) -> Option<GifDeltaPatch> {
+    let mut rgba = Vec::new();
+    let (left, top, width, height) =
+        compute_gif_delta_patch_into(prev, curr, width, height, threshold, &mut rgba)?;
     Some(GifDeltaPatch {
-        left: min_x as u16,
-        top: min_y as u16,
-        width: dirty_w as u16,
-        height: dirty_h as u16,
+        left,
+        top,
+        width,
+        height,
         rgba,
     })
 }
@@ -701,5 +746,31 @@ mod tests {
         assert!(mp4_contains_moof_box(&[
             0, 0, 0, 0, b'm', b'o', b'o', b'f', 1, 2
         ]));
+    }
+
+    #[test]
+    fn recommended_stream_queue_depth_scales_within_bounds() {
+        assert_eq!(recommended_stream_queue_depth(1920, 1080, 30), 3);
+        assert_eq!(recommended_stream_queue_depth(1920, 1080, 60), 4);
+        assert_eq!(recommended_stream_queue_depth(1920, 1080, 120), 5);
+        assert_eq!(recommended_stream_queue_depth(3840, 2160, 30), 4);
+        assert_eq!(recommended_stream_queue_depth(3840, 2160, 60), 5);
+        assert_eq!(recommended_stream_queue_depth(5120, 2880, 30), 5);
+        assert_eq!(recommended_stream_queue_depth(5120, 2880, 60), 6);
+    }
+
+    #[test]
+    fn gif_delta_patch_into_reuses_buffer_across_calls() {
+        let prev = vec![50u8; 4 * 4 * 4];
+        let mut curr = prev.clone();
+        curr[0] = 200;
+        let mut scratch = Vec::with_capacity(64);
+        let bounds =
+            compute_gif_delta_patch_into(&prev, &curr, 4, 4, 4, &mut scratch).expect("dirty patch");
+        assert_eq!(bounds, (0, 0, 1, 1));
+        assert_eq!(scratch, vec![200, 50, 50, 255]);
+        assert!(compute_gif_delta_patch_into(&prev, &prev, 4, 4, 4, &mut scratch).is_none());
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= 64);
     }
 }
