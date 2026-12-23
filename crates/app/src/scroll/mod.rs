@@ -23,9 +23,10 @@ use apus_core::coords::{
     LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, display_local_to_physical,
 };
 use apus_core::settings::ResolvedLanguage;
+use nsh_base::button;
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
-use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, window as desktop_window};
+use nsh_core::element::{ComponentBuilder, ImageSrc};
 use nsh_core::prelude::{
     AnyElement, Cursor, Element, Interactive, IntoElement, KeyEvent, MacOsBackdrop,
     MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, ParentElement, ReadSignal,
@@ -665,9 +666,9 @@ fn hud_icon_btn(
     tip: impl Fn() -> &'static str + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    view()
+    button()
+        .accessibility_label(Some(tip().to_string().into()))
         .flex_shrink_0()
-        .window_drag(false)
         .cursor(Cursor::Pointer)
         .w(px(metrics::CAPSULE_BTN_SIZE))
         .h(px(metrics::CAPSULE_BTN_SIZE))
@@ -681,8 +682,13 @@ fn hud_icon_btn(
         .active(move |s| {
             s.bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).press_bg))
         })
+        .focus_visible(|s| {
+            s.border_color(move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hairline_active)
+            })
+        })
         .tooltip(text(tip))
-        .on_press(on_press)
+        .on_press(move |_: &()| on_press())
         .child(
             image(move || {
                 let theme = SurfaceTheme::resolve(theme_pref_sig.get());
@@ -699,9 +705,9 @@ fn hud_primary_btn(
     label: impl Fn() -> &'static str + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    view()
+    button()
+        .accessibility_label(Some(label().to_string().into()))
         .flex_shrink_0()
-        .window_drag(false)
         .cursor(Cursor::Pointer)
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .px(px(10.0))
@@ -717,10 +723,15 @@ fn hud_primary_btn(
                 SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_press_bg)
             })
         })
+        .focus_visible(|s| {
+            s.border_color(move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hairline_active)
+            })
+        })
         .flex()
         .items_center()
         .justify_center()
-        .on_press(on_press)
+        .on_press(move |_: &()| on_press())
         .child(
             text(label)
                 .text_xs()

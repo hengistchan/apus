@@ -4,9 +4,9 @@
 use apus_core::annotation::{
     AnnotationStyle, AnnotationTool, MosaicDrawMode, MosaicStyle, ShapeFillMode,
 };
-use nsh_core::prelude::{
-    AnyElement, Cursor, Interactive, IntoElement, ParentElement, PressEvent, Styled, px, rgba, view,
-};
+use nsh_base::button;
+use nsh_core::element::ComponentBuilder;
+use nsh_core::prelude::{AnyElement, Cursor, IntoElement, ParentElement, Styled, px, rgba, view};
 
 use super::components::{
     ButtonState, SIZE_DOT_DIAMETERS, SWATCH_BTN_SIZE, capsule_container, divider, icon_button,
@@ -170,12 +170,14 @@ pub(super) fn build_secondary_options_bar(
         }
         _ => {
             // Color swatches with hover & active feedback.
-            for &swatch in COLOR_PALETTE {
+            for (swatch_idx, &swatch) in COLOR_PALETTE.iter().enumerate() {
                 let packed = (u32::from(swatch.r) << 24)
                     | (u32::from(swatch.g) << 16)
                     | (u32::from(swatch.b) << 8)
                     | u32::from(swatch.a);
                 let is_selected = style.color == swatch;
+                let swatch_label = format!("#{:02X}{:02X}{:02X}", swatch.r, swatch.g, swatch.b);
+                let swatch_test_id = format!("color-swatch-{swatch_idx}");
                 let ring = if is_selected {
                     theme.ink_strong
                 } else {
@@ -194,7 +196,9 @@ pub(super) fn build_secondary_options_bar(
                 let press_bg = theme.press_bg;
                 let c = ctrl.clone();
                 bar = bar.child(
-                    view()
+                    button()
+                        .test_id(&swatch_test_id)
+                        .accessibility_label(Some(swatch_label.into()))
                         .w(px(SWATCH_BTN_SIZE))
                         .h(px(SWATCH_BTN_SIZE))
                         .flex()
@@ -206,7 +210,8 @@ pub(super) fn build_secondary_options_bar(
                         .cursor(Cursor::Pointer)
                         .hover(move |s| s.bg(rgba(hover_bg)))
                         .active(move |s| s.bg(rgba(press_bg)))
-                        .on_press(move |_: &PressEvent| c.set_color(swatch))
+                        .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
+                        .on_press(move |_: &()| c.set_color(swatch))
                         .child(
                             view()
                                 .w(px(13.0))

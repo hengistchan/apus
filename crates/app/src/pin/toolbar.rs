@@ -4,6 +4,8 @@
 //! nested radii (`metrics::PIN_BAR_OUTER_RADIUS = PIN_BAR_INNER_RADIUS + PIN_BAR_PAD`).
 
 use apus_core::ocr::DetectedBarcode;
+use nsh_base::button;
+use nsh_core::element::ComponentBuilder;
 use nsh_core::prelude::{
     AnyElement, Cursor, FontWeight, Interactive, IntoElement, ParentElement, PointerEvents,
     PressEvent, Styled, px, rgba, text, view,
@@ -469,9 +471,10 @@ impl PinToolbarCtx {
             theme.ink_primary
         };
 
-        let mut btn = view()
+        let mut btn = button()
             .test_id(test_id)
-            .window_drag(false)
+            .disabled(disabled)
+            .accessibility_label(Some(tooltip_text.to_string().into()))
             .w(px(m.btn_size))
             .h(px(m.btn_size))
             .flex()
@@ -481,8 +484,9 @@ impl PinToolbarCtx {
             .bg(rgba(bg))
             .border_1()
             .border_color(rgba(border))
+            .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
             .tooltip(tooltip_pill(tooltip_text, theme))
-            .on_press(move || {
+            .on_press(move |_: &()| {
                 if !disabled {
                     on_press();
                 }
@@ -508,9 +512,9 @@ fn reset_transform_badge(
     theme: SurfaceTheme,
     on_reset: impl Fn() + 'static,
 ) -> AnyElement {
-    view()
+    button()
         .test_id("pin-opacity-indicator")
-        .window_drag(false)
+        .accessibility_label(Some(tooltip_text.to_string().into()))
         .cursor(Cursor::Pointer)
         .h(px(metrics::PIN_BAR_BTN_SIZE))
         .px(px(4.0))
@@ -521,8 +525,9 @@ fn reset_transform_badge(
         .bg(rgba(theme.active_bg))
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
+        .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
         .tooltip(tooltip_pill(tooltip_text, theme))
-        .on_press(on_reset)
+        .on_press(move |_: &()| on_reset())
         .child(
             text(label)
                 .text_size(px(10.0))
@@ -555,10 +560,10 @@ pub fn pin_click_through_unlock_pill(ctrl: PinController) -> AnyElement {
     let (edge_inset, _, _) = pin_inner_space(pin_w, pin_h);
     let show_label = pin_w >= UNLOCK_PILL_TEXT_MIN_W;
 
-    let mut pill = view()
+    let mut pill = button()
         .test_id("pin-click-through-unlock")
+        .accessibility_label(Some(t.pin_click_through_tip.to_string().into()))
         .pointer_events(PointerEvents::Auto)
-        .window_drag(false)
         .cursor(Cursor::Pointer)
         .h(px(24.0))
         .flex_row()
@@ -568,11 +573,12 @@ pub fn pin_click_through_unlock_pill(ctrl: PinController) -> AnyElement {
         .bg(rgba(theme.bg))
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
         .active(move |s| s.bg(rgba(theme.press_bg)))
+        .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
         .border_1()
         .border_color(rgba(theme.hairline_active))
         .shadow(floating_capsule_shadow_for(theme.is_dark))
         .tooltip(tooltip_pill(t.pin_click_through_tip, theme))
-        .on_press(move || {
+        .on_press(move |_: &()| {
             ctrl.set_click_through(false);
         })
         .child(stroke_icon_sized(
@@ -639,9 +645,9 @@ pub fn pin_barcode_action_pill(
         .border_color(rgba(theme.hairline))
         .shadow(floating_capsule_shadow_for(theme.is_dark))
         .child(
-            view()
+            button()
                 .test_id("pin-qr-copy")
-                .window_drag(false)
+                .accessibility_label(Some(t.pin_qr_copy.to_string().into()))
                 .cursor(Cursor::Pointer)
                 .h(px(22.0))
                 .px(px(6.0))
@@ -651,7 +657,8 @@ pub fn pin_barcode_action_pill(
                 .rounded(px(5.0))
                 .hover(move |s| s.bg(rgba(theme.hover_bg)))
                 .active(move |s| s.bg(rgba(theme.press_bg)))
-                .on_press(move || ctrl_copy.copy_barcode(payload_for_copy.clone()))
+                .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
+                .on_press(move |_: &()| ctrl_copy.copy_barcode(payload_for_copy.clone()))
                 .child(stroke_icon_sized(ICON_COPY, 12.0, theme.ink_primary))
                 .child(
                     text(summary)
@@ -663,9 +670,9 @@ pub fn pin_barcode_action_pill(
 
     if let Some(trimmed_url) = open_url {
         pill = pill.child(
-            view()
+            button()
                 .test_id("pin-qr-open")
-                .window_drag(false)
+                .accessibility_label(Some(t.pin_qr_open.to_string().into()))
                 .cursor(Cursor::Pointer)
                 .h(px(22.0))
                 .px(px(6.0))
@@ -676,7 +683,8 @@ pub fn pin_barcode_action_pill(
                 .bg(rgba(theme.active_bg))
                 .hover(move |s| s.bg(rgba(theme.hover_bg)))
                 .active(move |s| s.bg(rgba(theme.press_bg)))
-                .on_press(move || ctrl_open.open_barcode_url(trimmed_url.clone()))
+                .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
+                .on_press(move |_: &()| ctrl_open.open_barcode_url(trimmed_url.clone()))
                 .child(stroke_icon_sized(
                     ICON_ARROW_UP_RIGHT,
                     12.0,
@@ -692,9 +700,9 @@ pub fn pin_barcode_action_pill(
     }
 
     pill = pill.child(
-        view()
+        button()
             .test_id("pin-qr-dismiss")
-            .window_drag(false)
+            .accessibility_label(Some(t.barcode_dismiss_tip.to_string().into()))
             .cursor(Cursor::Pointer)
             .w(px(20.0))
             .h(px(22.0))
@@ -704,7 +712,8 @@ pub fn pin_barcode_action_pill(
             .rounded(px(5.0))
             .hover(move |s| s.bg(rgba(theme.hover_bg)))
             .active(move |s| s.bg(rgba(theme.press_bg)))
-            .on_press(move || ctrl_close.dismiss_barcodes())
+            .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
+            .on_press(move |_: &()| ctrl_close.dismiss_barcodes())
             .child(stroke_icon_sized(ICON_CLOSE, 11.0, theme.ink_muted)),
     );
 

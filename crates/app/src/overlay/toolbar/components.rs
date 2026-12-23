@@ -6,8 +6,8 @@ use nsh_core::GlassEffect;
 use nsh_core::element::{ComponentBuilder, ImageSrc};
 use nsh_core::prelude::{
     AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
-    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, PressEvent, Styled, image,
-    os_version, px, rgba, text, try_os, view,
+    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, Styled, image, os_version, px, rgba,
+    text, try_os, view,
 };
 
 use crate::theme::{
@@ -159,8 +159,9 @@ pub(super) fn icon_label_button(
     };
     let press_bg = theme.press_bg;
 
-    view()
+    button()
         .test_id(test_id)
+        .accessibility_label(Some(tooltip.to_string().into()))
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .px(px(9.0))
         .flex_row()
@@ -174,8 +175,9 @@ pub(super) fn icon_label_button(
         .cursor(Cursor::Pointer)
         .hover(move |s| s.bg(rgba(hover_bg)))
         .active(move |s| s.bg(rgba(press_bg)))
+        .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
         .tooltip(tooltip_pill(tooltip, theme))
-        .on_press(move |_: &PressEvent| on_press())
+        .on_press(move |_: &()| on_press())
         .child(image(icon_src).w(px(14.0)).h(px(14.0)))
         .child(
             text(label.to_string())
@@ -210,8 +212,10 @@ pub(super) fn tool_button(
         0x00000000
     };
 
-    let mut btn = view()
+    let mut btn = button()
         .test_id(test_id)
+        .disabled(disabled)
+        .accessibility_label(Some(tooltip.to_string().into()))
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .min_w(px(metrics::CAPSULE_BTN_SIZE))
         .px(px(9.0))
@@ -222,6 +226,7 @@ pub(super) fn tool_button(
         .bg(rgba(bg_color))
         .border_1()
         .border_color(rgba(border))
+        .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
         .tooltip(tooltip_pill(tooltip, theme))
         .child(
             text(label.to_string())
@@ -240,7 +245,7 @@ pub(super) fn tool_button(
             .cursor(Cursor::Pointer)
             .hover(move |s| s.bg(rgba(hover_bg)))
             .active(move |s| s.bg(rgba(press_bg)))
-            .on_press(move |_: &PressEvent| on_press());
+            .on_press(move |_: &()| on_press());
     }
 
     btn.into_element()
@@ -274,8 +279,9 @@ pub(super) fn size_dot_button(
     };
     let press_bg = theme.press_bg;
 
-    view()
+    button()
         .test_id(test_id)
+        .accessibility_label(Some(tooltip.to_string().into()))
         .w(px(metrics::CAPSULE_BTN_SIZE))
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .flex()
@@ -288,8 +294,9 @@ pub(super) fn size_dot_button(
         .cursor(Cursor::Pointer)
         .hover(move |s| s.bg(rgba(hover_bg)))
         .active(move |s| s.bg(rgba(press_bg)))
+        .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
         .tooltip(tooltip_pill(tooltip, theme))
-        .on_press(move |_: &PressEvent| on_press())
+        .on_press(move |_: &()| on_press())
         .child(
             view()
                 .w(px(dot_diameter))
@@ -314,8 +321,9 @@ pub(super) fn cta_button(
     let (bg_color, hover_bg, press_bg) =
         accent_override.unwrap_or((theme.cta_bg, theme.cta_hover_bg, theme.cta_press_bg));
 
-    let mut btn = view()
+    let mut btn = button()
         .test_id(test_id)
+        .accessibility_label(Some(tooltip.to_string().into()))
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .px(px(9.0))
         .flex_row()
@@ -327,8 +335,9 @@ pub(super) fn cta_button(
         .cursor(Cursor::Pointer)
         .hover(move |s| s.bg(rgba(hover_bg)))
         .active(move |s| s.bg(rgba(press_bg)))
+        .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
         .tooltip(tooltip_pill(tooltip, theme))
-        .on_press(move |_: &PressEvent| on_press());
+        .on_press(move |_: &()| on_press());
 
     if let Some(src) = icon_src {
         btn = btn.child(image(src).w(px(13.0)).h(px(13.0)));
