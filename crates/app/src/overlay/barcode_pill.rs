@@ -82,7 +82,14 @@ pub fn overlay_barcode_pill(ctrl: OverlayController) -> AnyElement {
         }
 
         for (idx, barcode) in items.iter().take(MAX_VISIBLE_BARCODES).enumerate() {
-            container = container.child(barcode_row(&ctrl, idx, barcode, s.tb_copy, theme));
+            container = container.child(barcode_row(
+                &ctrl,
+                idx,
+                barcode,
+                s.tb_copy,
+                s.pin_qr_open,
+                theme,
+            ));
         }
 
         let ctrl_dismiss = ctrl.clone();
@@ -145,6 +152,7 @@ fn barcode_row(
     idx: usize,
     barcode: &DetectedBarcode,
     copy_label: &'static str,
+    open_label: &'static str,
     theme: crate::theme::SurfaceTheme,
 ) -> AnyElement {
     let payload_for_copy = barcode.payload.clone();
@@ -236,7 +244,7 @@ fn barcode_row(
                         .h(px(12.0)),
                 )
                 .child(
-                    text("Open URL")
+                    text(open_label.to_string())
                         .text_size(px(11.0))
                         .text_color(rgba(theme.cta_ink)),
                 ),

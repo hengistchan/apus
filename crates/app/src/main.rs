@@ -58,8 +58,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Removes stale `apus-recording-*`, `apus-trimmed-*`, and `apus-prebaked-*`
-/// temp files older than 24 hours from the OS temp directory.
+/// Removes stale `apus-recording-*`, `apus-trimmed-*`, `apus-gif-export-*`,
+/// and legacy `apus-prebaked-*` temp files older than 24 hours from the OS
+/// temp directory.
 fn cleanup_stale_recording_temp_files() {
     let max_age = Duration::from_secs(24 * 60 * 60);
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -73,6 +74,7 @@ fn cleanup_stale_recording_temp_files() {
         };
         if !name_str.starts_with("apus-recording-")
             && !name_str.starts_with("apus-trimmed-")
+            && !name_str.starts_with("apus-gif-export-")
             && !name_str.starts_with("apus-prebaked-")
         {
             continue;

@@ -495,7 +495,7 @@ fn render_filename_template_row(
         "Apus",
         save_format.extension(),
         unix_secs,
-        0,
+        crate::bridge::local_utc_offset_secs(),
     );
 
     let mut presets = view().flex_row().items_center().gap(px(6.0)).flex_wrap();
