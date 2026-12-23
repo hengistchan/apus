@@ -8,8 +8,8 @@ use nsh_core::prelude::{
     image, px, relative, rgba, text, view, when,
 };
 
+use super::PreviewController;
 use super::player::format_playback_rate;
-use super::{PREBAKE_DEBOUNCE, PreviewController};
 use crate::i18n::{resolve_language, strings};
 use crate::icons::{ICON_PAUSE, ICON_PLAY, ICON_VOLUME_OFF, ICON_VOLUME_ON, stroke_icon};
 use crate::theme::SurfaceTheme;
@@ -66,7 +66,7 @@ pub(super) fn build_timeline_section(
                 if next != prev {
                     ctrl_ref.trim.set(next);
                     if ctrl_ref.format.get_untracked() == RecordingFormat::Gif {
-                        ctrl_ref.cancel_and_cleanup_prebaked_gif();
+                        ctrl_ref.cancel_and_cleanup_gif_export();
                     }
                 }
                 ctrl_ref.seek_playhead_ms(next.start_ms);
@@ -78,7 +78,7 @@ pub(super) fn build_timeline_section(
                 if next != prev {
                     ctrl_ref.trim.set(next);
                     if ctrl_ref.format.get_untracked() == RecordingFormat::Gif {
-                        ctrl_ref.cancel_and_cleanup_prebaked_gif();
+                        ctrl_ref.cancel_and_cleanup_gif_export();
                     }
                 }
                 ctrl_ref.seek_playhead_ms(next.end_ms);
@@ -156,7 +156,7 @@ pub(super) fn build_timeline_section(
                 && init != Some(c_up.trim.get_untracked())
                 && c_up.format.get_untracked() == RecordingFormat::Gif
             {
-                c_up.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
+                c_up.invalidate_gif_export();
             }
         })
         .on_responder_terminate(move |_: &ResponderEvent| {

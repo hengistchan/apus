@@ -5,7 +5,7 @@
 //! [`apus_platform::PreviewAudioPlayer`] (zero direct `objc2` calls in
 //! `apus-app`). Provides interactive Play/Pause, Mute, Playback Speed,
 //! scrubbing, and `TrimRange` timeline handles, supports live MP4 / GIF
-//! switching with FPS & quality presets, runs background 2-pass MP4-to-GIF export
+//! switching with FPS & quality presets, runs on-demand 2-pass MP4-to-GIF export
 //! with live progress, and offers Save, Save As, Copy, Open, Reveal, and Discard
 //! actions.
 
@@ -16,7 +16,6 @@ pub mod timeline;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use apus_core::recording::{
     DEFAULT_GIF_MAX_WIDTH, RecordingFormat, TrimRange, format_recording_duration,
@@ -32,7 +31,7 @@ use nsh_core::prelude::{
     view, when,
 };
 
-use self::export::{PendingGifAction, PrebakedGifState, TempFileRegistry, format_file_size};
+use self::export::{GifExportState, PendingGifAction, TempFileRegistry, format_file_size};
 use self::player::{
     AudioSyncController, DecodedPreviewFrame, build_video_stage, start_preview_playback,
 };
@@ -45,8 +44,6 @@ const PREVIEW_W: f32 = 740.0;
 const PREVIEW_H: f32 = 540.0;
 const PREVIEW_MIN_W: f32 = 580.0;
 const PREVIEW_MIN_H: f32 = 440.0;
-pub(super) const PREBAKE_INITIAL_DELAY: Duration = Duration::from_millis(1_500);
-pub(super) const PREBAKE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// Supported GIF export frame rates.
 const GIF_FPS_OPTIONS: [u32; 3] = [10, 15, 24];
@@ -230,7 +227,7 @@ fn finalizing_placeholder(
 
 #[derive(Clone)]
 struct PreviewController {
-    /// Window-root NSH [`Owner`] so prebake/export tasks survive `when`/`dynamic` reruns.
+    /// Window-root NSH [`Owner`] so on-demand GIF export tasks survive `when`/`dynamic` reruns.
     owner: Owner,
     bridge: AppBridge,
     temp_path: PathBuf,
@@ -249,10 +246,10 @@ struct PreviewController {
     decoding: Signal<bool>,
     exporting: Signal<bool>,
     status_note: Signal<Option<String>>,
-    prebaked_gif: Signal<PrebakedGifState>,
+    gif_export_state: Signal<GifExportState>,
     pending_gif_action: Signal<Option<PendingGifAction>>,
-    prebake_seq: Arc<AtomicU64>,
-    prebake_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    gif_export_seq: Arc<AtomicU64>,
+    gif_export_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     alive: Arc<AtomicBool>,
     temp_files: TempFileRegistry,
     saved_output_path: Signal<Option<PathBuf>>,
@@ -341,7 +338,7 @@ impl PreviewController {
         if next != prev {
             self.trim.set(next);
             if self.format.get_untracked() == RecordingFormat::Gif {
-                self.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
+                self.invalidate_gif_export();
             }
         }
     }
@@ -356,7 +353,7 @@ impl PreviewController {
         self.trim.set(full);
         self.seek_playhead_ms(0);
         if changed && self.format.get_untracked() == RecordingFormat::Gif {
-            self.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
+            self.invalidate_gif_export();
         }
     }
 }
@@ -379,15 +376,15 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
     let format = signal(rec.format);
     let gif_fps = signal(15u32);
     let gif_quality = signal(GifQualityPreset::default());
-    let prebaked_gif = signal(PrebakedGifState::Idle);
+    let gif_export_state = signal(GifExportState::Idle);
     let pending_gif_action: Signal<Option<PendingGifAction>> = signal(None);
     let saved_output_path: Signal<Option<PathBuf>> = signal(None);
 
     let alive = Arc::new(AtomicBool::new(true));
     let temp_files = TempFileRegistry::default();
     temp_files.track(rec.temp_path.clone());
-    let prebake_seq = Arc::new(AtomicU64::new(0));
-    let prebake_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let gif_export_seq = Arc::new(AtomicU64::new(0));
+    let gif_export_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
     let ctrl = PreviewController {
         owner: Owner::current(),
@@ -408,10 +405,10 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
         decoding,
         exporting,
         status_note,
-        prebaked_gif,
+        gif_export_state,
         pending_gif_action,
-        prebake_seq,
-        prebake_cancel,
+        gif_export_seq,
+        gif_export_cancel,
         alive,
         temp_files,
         saved_output_path,
@@ -425,9 +422,10 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
 
     start_preview_playback(&ctrl, frames, frame_timestamps, drag_target);
 
-    // Speculative GIF prebake if initially in GIF mode.
+    // Clear any stale GIF export state if opened in GIF mode; encoding itself
+    // runs on demand when Save or Copy is triggered.
     if rec.format == RecordingFormat::Gif {
-        ctrl.schedule_speculative_prebake(PREBAKE_INITIAL_DELAY);
+        ctrl.invalidate_gif_export();
     }
 
     // Window-scoped keyboard shortcuts.
@@ -523,18 +521,18 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
 
     // 5. GIF transcode / export progress bar (shown while running).
     let progress_bar = when(
-        move || matches!(prebaked_gif.get(), PrebakedGifState::Running { .. }) || exporting.get(),
+        move || matches!(gif_export_state.get(), GifExportState::Running { .. }) || exporting.get(),
         {
             let b = bridge.clone();
             move || {
                 let b_track = b.clone();
                 let b_ind = b.clone();
-                let pct_sig = move || match prebaked_gif.get() {
-                    PrebakedGifState::Running { progress: p, .. } => (p * 100.0).clamp(0.0, 100.0),
+                let pct_sig = move || match gif_export_state.get() {
+                    GifExportState::Running { progress: p, .. } => (p * 100.0).clamp(0.0, 100.0),
                     _ => 50.0,
                 };
                 let is_indet =
-                    move || !matches!(prebaked_gif.get(), PrebakedGifState::Running { .. });
+                    move || !matches!(gif_export_state.get(), GifExportState::Running { .. });
 
                 view().w_full().px(px(16.0)).pb(px(6.0)).child(
                     progress()
@@ -602,7 +600,7 @@ fn build_header(
     let format = ctrl.format;
     let trim = ctrl.trim;
     let total_ms = ctrl.total_ms;
-    let prebaked_gif = ctrl.prebaked_gif;
+    let gif_export_state = ctrl.gif_export_state;
     let mp4_size = ctrl.mp4_size_bytes;
 
     let c_mp4 = ctrl.clone();
@@ -731,18 +729,18 @@ fn build_header(
                                 };
                                 format!("MP4 · {dur_label} · {size_label}")
                             }
-                            RecordingFormat::Gif => match prebaked_gif.get() {
-                                PrebakedGifState::Ready {
+                            RecordingFormat::Gif => match gif_export_state.get() {
+                                GifExportState::Ready {
                                     file_size_bytes, ..
                                 } => format!(
                                     "GIF · {dur_label} · {}",
                                     format_file_size(file_size_bytes)
                                 ),
-                                PrebakedGifState::Running { progress: p, .. } => {
+                                GifExportState::Running { progress: p, .. } => {
                                     let pct = (p * 100.0).round().clamp(0.0, 99.0) as u32;
                                     format!("GIF · {dur_label} · {pct}%")
                                 }
-                                PrebakedGifState::Idle | PrebakedGifState::Failed(_) => {
+                                GifExportState::Idle | GifExportState::Failed(_) => {
                                     format!("GIF · {dur_label}")
                                 }
                             },
