@@ -137,14 +137,14 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: 'Apus is a native macOS 15+ (Sequoia and later) menu-bar-only utility built with Rust and Native Shell (nsh v0.10.0). It ships without Electron or a webview runtime and runs as an accessory app with no Dock icon.',
+            text: 'Apus is a native macOS 15+ (Sequoia and later) menu-bar-only utility built with Rust and Native Shell (nsh v0.11.0). It ships without Electron or a webview runtime and runs as an accessory app with no Dock icon.',
           },
           {
             type: 'table',
             headers: ['Requirement', 'Details'],
             rows: [
               ['Operating System', 'macOS 15.0+ (Apple Silicon arm64 & Intel x86_64)'],
-              ['UI Runtime', 'Native Shell (nsh v0.10.0) — AppKit + Core Animation + CoreText'],
+              ['UI Runtime', 'Native Shell (nsh v0.11.0) — AppKit + Core Animation + CoreText'],
               ['Capture Backend', 'ScreenCaptureKit (SCShareableContent & SCScreenshotManager)'],
               ['License', 'Dual-licensed under MIT OR Apache-2.0'],
             ],
@@ -224,12 +224,12 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: 'Press ⌘⇧A from any app or full-screen Space. Apus snapshots every connected display at its native backingScaleFactor BEFORE activating the borderless overlay windows, ensuring popup menus and active focus stay intact.',
+            text: 'Press ⌘⇧X (customizable) from any app or full-screen Space. Apus snapshots every connected display at its native backingScaleFactor BEFORE activating the borderless overlay windows, ensuring popup menus and active focus stay intact.',
           },
           {
             type: 'shortcuts',
             items: [
-              { action: 'Region / Smart Snap Capture', keys: ['⌘', '⇧', 'A'] },
+              { action: 'Region / Smart Snap Capture', keys: ['⌘', '⇧', 'X'] },
               { action: 'Confirm & Copy PNG', keys: ['Enter'] },
               { action: 'Cancel Overlay', keys: ['Esc'] },
             ],
@@ -266,7 +266,8 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
             items: [
               'Draw vector arrows, rectangles, highlights, numbered steps, or apply 4-way redaction.',
               'Press O to run offline Apple Vision OCR directly over your selection and copy recognized text.',
-              'Click the Pin icon to float the capture as a borderless Smart Pin card across all Spaces.',
+              'Press P or click Pin to float the capture as a borderless Smart Pin card across all Spaces.',
+              'Press G or click Scroll Capture to start stitching a long page from the current selection.',
               'Press Enter to copy the composited PNG to the clipboard and immediately reclaim overlay memory.',
             ],
           },
@@ -287,7 +288,7 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: 'When you press ⌘⇧A, Apus spawns one borderless WindowKind::Overlay window per active display at WindowLevel::ScreenSaver. Each overlay freezes its own frame independently at the display’s native backingScaleFactor so mixed 1x/2x monitors stay razor-sharp.',
+            text: 'When you press ⌘⇧X, Apus spawns one borderless WindowKind::Overlay window per active display at WindowLevel::ScreenSaver. Each overlay freezes its own frame independently at the display’s native backingScaleFactor so mixed 1x/2x monitors stay razor-sharp.',
           },
           {
             type: 'list',
@@ -412,14 +413,14 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
             type: 'image',
             src: './assets/recording-preview.png',
             alt: 'Apus Recording Preview with trim timeline and export controls',
-            caption: 'Trim in/out points with I/O keys and export either fMP4/HEVC or a perceptually quantized GIF.',
+            caption: 'Trim in/out points with [ and ] and export either fMP4/HEVC or a perceptually quantized GIF.',
           },
           {
             type: 'table',
             headers: ['Format', 'Shortcut', 'Notes'],
             rows: [
               ['fMP4 / HEVC', '⌘ S', 'Hardware-accelerated export preserving native sharpness and frame rate'],
-              ['Animated GIF', '⌘ G', 'Pure-Rust Wu + Oklab 2-pass color quantization with delta frame encoding'],
+              ['Animated GIF', 'Preview export', 'Pure-Rust Wu + Oklab 2-pass color quantization with delta frame encoding'],
             ],
           },
         ],
@@ -439,14 +440,14 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: 'Trigger Scroll Capture with ⌘⇧S, frame the scrollable viewport, and scroll naturally in either direction. apus-core continuously matches overlapping bands to assemble a seamless long image while skipping sticky headers and duplicate frames.',
+            text: 'After a capture selection, press G or use the toolbar to start Scroll Capture, then scroll naturally in either direction. apus-core continuously matches overlapping bands to assemble a seamless long image while skipping sticky headers and duplicate frames.',
           },
           {
             type: 'list',
             ordered: true,
             items: [
-              'Press ⌘⇧S to enter Scroll Capture mode.',
-              'Drag a region covering the scrollable area (avoid fixed sidebars when possible).',
+              'Press ⌘⇧X, then select the scrollable area (avoid fixed sidebars when possible).',
+              'Press G or click Scroll Capture on the toolbar.',
               'Scroll steadily downward (or sideways for wide tables/timelines).',
               'Watch the live floating guide capsule and press Enter to finish stitching and copy.',
             ],
@@ -501,7 +502,7 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
     group: 'core-guides',
     title: 'Smart Pin-to-Screen',
     summary:
-      'Float screenshots and clipboard images as borderless 120fps reference cards across Spaces with scroll-to-scale, opacity control, and built-in OCR.',
+      'Float screenshots as borderless 120fps reference cards across Spaces with scroll-to-scale, opacity control, and built-in OCR.',
     sections: [
       {
         id: 'floating-cards',
@@ -509,7 +510,7 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: 'Smart Pin creates a borderless WindowKind::Panel floating window at WindowLevel::Floating so references stay above regular apps across Spaces. Press ⌘⇧P anytime to pin the current clipboard image directly.',
+            text: 'Smart Pin creates a borderless WindowKind::Panel floating window at WindowLevel::Floating so references stay above regular apps across Spaces. After a capture selection, press P or use the Pin toolbar action to float that selection.',
           },
           {
             type: 'image',
@@ -520,7 +521,7 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
           {
             type: 'shortcuts',
             items: [
-              { action: 'Pin Clipboard Image', keys: ['⌘', '⇧', 'P'] },
+              { action: 'Pin Capture Selection', keys: ['P'] },
               { action: 'Scale Pin Window', keys: ['Scroll'] },
               { action: 'Toggle In-Pin OCR', keys: ['O'] },
               { action: 'Copy Pinned Image', keys: ['⌘', 'C'] },
@@ -545,10 +546,8 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
           {
             type: 'shortcuts',
             items: [
-              { action: 'Capture Region / Smart Snap', keys: ['⌘', '⇧', 'A'] },
-              { action: 'Start Screen Recording', keys: ['⌘', '⇧', 'R'] },
-              { action: 'Scroll Capture', keys: ['⌘', '⇧', 'S'] },
-              { action: 'Pin Clipboard Image', keys: ['⌘', '⇧', 'P'] },
+              { action: 'Capture Region / Smart Snap', keys: ['⌘', '⇧', 'X'], note: 'Customizable' },
+              { action: 'Start Screen Recording', keys: ['⌘', '⇧', 'R'], note: 'Customizable' },
             ],
           },
         ],
@@ -563,6 +562,8 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
               { action: 'Confirm & Copy PNG', keys: ['Enter'] },
               { action: 'Copy Hex Color under Loupe', keys: ['C'] },
               { action: 'Toggle OCR Text Selection', keys: ['O'] },
+              { action: 'Pin Selection to Screen', keys: ['P'] },
+              { action: 'Start Scroll Capture after Selection', keys: ['G'] },
               { action: 'Undo Annotation', keys: ['⌘', 'Z'] },
               { action: 'Redo Annotation', keys: ['⌘', '⇧', 'Z'] },
               { action: 'Cancel Overlay', keys: ['Esc'] },
@@ -578,9 +579,9 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
             type: 'shortcuts',
             items: [
               { action: 'Play / Pause Recording Preview', keys: ['Space'] },
-              { action: 'Set Trim In / Out', keys: ['I', 'O'] },
-              { action: 'Export fMP4 / HEVC', keys: ['⌘', 'S'] },
-              { action: 'Export Wu + Oklab GIF', keys: ['⌘', 'G'] },
+              { action: 'Set Trim In / Out', keys: ['[', ']'] },
+              { action: 'Save Recording', keys: ['⌘', 'S'] },
+              { action: 'Copy Recording', keys: ['⌘', 'C'] },
               { action: 'Scale Smart Pin Window', keys: ['Scroll'] },
               { action: 'Close Active Panel / Pin', keys: ['Esc'] },
             ],
@@ -696,7 +697,7 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
               ],
               [
                 'apus-app',
-                'NSH v0.10.0 UI, AppBridge, overlays, Smart Pin, Recording Preview, Preferences, nsh-testing suites',
+                'NSH v0.11.0 UI, AppBridge, overlays, Smart Pin, Recording Preview, Preferences, nsh-testing suites',
                 'No direct objc2 / AppKit / CoreGraphics calls',
               ],
             ],
@@ -771,14 +772,14 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: 'Apus 是一款基于 Rust 与 Native Shell (nsh v0.10.0) 构建的原生 macOS 15+ 菜单栏工具。无 Electron 或 WebView 运行时，默认以 Accessory 模式运行，不占用 Dock 图标。',
+            text: 'Apus 是一款基于 Rust 与 Native Shell (nsh v0.11.0) 构建的原生 macOS 15+ 菜单栏工具。无 Electron 或 WebView 运行时，默认以 Accessory 模式运行，不占用 Dock 图标。',
           },
           {
             type: 'table',
             headers: ['项目', '说明'],
             rows: [
               ['操作系统', 'macOS 15.0+（Apple Silicon arm64 与 Intel x86_64）'],
-              ['UI 运行时', 'Native Shell (nsh v0.10.0) — AppKit + Core Animation + CoreText'],
+              ['UI 运行时', 'Native Shell (nsh v0.11.0) — AppKit + Core Animation + CoreText'],
               ['采集后端', 'ScreenCaptureKit (SCShareableContent & SCScreenshotManager)'],
               ['开源协议', 'MIT OR Apache-2.0 双许可'],
             ],
@@ -852,12 +853,12 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: '在任意应用或全屏空间按下 ⌘⇧A。Apus 会在激活无边框遮罩窗口之前，先按各显示器原生 backingScaleFactor 冻结画面并快照窗口层级，确保弹出菜单与当前焦点不会丢失。',
+            text: '在任意应用或全屏空间按下 ⌘⇧X（可自定义）。Apus 会在激活无边框遮罩窗口之前，先按各显示器原生 backingScaleFactor 冻结画面并快照窗口层级，确保弹出菜单与当前焦点不会丢失。',
           },
           {
             type: 'shortcuts',
             items: [
-              { action: '区域 / 智能吸附截图', keys: ['⌘', '⇧', 'A'] },
+              { action: '区域 / 智能吸附截图', keys: ['⌘', '⇧', 'X'] },
               { action: '确认并复制 PNG', keys: ['Enter'] },
               { action: '取消遮罩', keys: ['Esc'] },
             ],
@@ -894,7 +895,8 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
             items: [
               '使用箭头、矩形、高亮、序号标记或 4 种脱敏工具进行矢量标注。',
               '按 O 直接在选区内运行离线 Apple Vision OCR 并复制文本。',
-              '点击贴图按钮将选区固定为跨空间悬浮的智能贴图卡片。',
+              '按 P 或点击贴图按钮，将选区固定为跨空间悬浮的智能贴图卡片。',
+              '按 G 或点击滚动长截图，从当前选区开始拼接长页面。',
               '按 Enter 复制合成后的 PNG 到剪贴板，并立即回收遮罩缓存。',
             ],
           },
@@ -915,7 +917,7 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: '按下 ⌘⇧A 时，Apus 为每块活跃显示器独立创建一个 WindowLevel::ScreenSaver 的无边框 WindowKind::Overlay 窗口，并按各自原生 backingScaleFactor 冻结画面，混合 1x/2x 显示器均保持锐利。',
+            text: '按下 ⌘⇧X 时，Apus 为每块活跃显示器独立创建一个 WindowLevel::ScreenSaver 的无边框 WindowKind::Overlay 窗口，并按各自原生 backingScaleFactor 冻结画面，混合 1x/2x 显示器均保持锐利。',
           },
         ],
       },
@@ -1004,7 +1006,7 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
             headers: ['格式', '快捷键', '说明'],
             rows: [
               ['fMP4 / HEVC', '⌘ S', '硬件加速导出，保留原生锐度与帧率'],
-              ['动态 GIF', '⌘ G', '纯 Rust 实现 Wu + Oklab 双遍色彩量化与帧间差分编码'],
+              ['动态 GIF', '预览窗导出', '纯 Rust 实现 Wu + Oklab 双遍色彩量化与帧间差分编码'],
             ],
           },
         ],
@@ -1024,7 +1026,7 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
         blocks: [
           {
             type: 'p',
-            text: '按下 ⌘⇧S 进入滚动截图模式，框选可滚动区域后自由滚动。apus-core 实时匹配重叠像素带，自动跳过重复帧并合成无缝长图。',
+            text: '截图选区完成后按 G 或点击工具栏开始滚动截图，再自由滚动。apus-core 实时匹配重叠像素带，自动跳过重复帧并合成无缝长图。',
           },
         ],
       },
@@ -1066,7 +1068,7 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
     group: 'core-guides',
     title: '120fps 智能贴图',
     summary:
-      '将截图或剪贴板图片固定为无边框跨空间悬浮参考卡片，支持滚轮缩放与内置 OCR。',
+      '将截图选区固定为无边框跨空间悬浮参考卡片，支持滚轮缩放与内置 OCR。',
     sections: [
       {
         id: 'floating-cards',
@@ -1076,7 +1078,7 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
             type: 'image',
             src: './assets/smart-pin.png',
             alt: '无边框智能贴图悬浮窗口',
-            caption: '按 ⌘⇧P 可直接贴图剪贴板内容，支持滚轮缩放与按 O 触发贴图内 OCR。',
+            caption: '截图选区完成后按 P 即可贴图，支持滚轮缩放与按 O 触发贴图内 OCR。',
           },
         ],
       },
@@ -1095,10 +1097,8 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
           {
             type: 'shortcuts',
             items: [
-              { action: '区域 / 智能吸附截图', keys: ['⌘', '⇧', 'A'] },
-              { action: '开始屏幕录制', keys: ['⌘', '⇧', 'R'] },
-              { action: '滚动长截图', keys: ['⌘', '⇧', 'S'] },
-              { action: '贴图剪贴板图片', keys: ['⌘', '⇧', 'P'] },
+              { action: '区域 / 智能吸附截图', keys: ['⌘', '⇧', 'X'], note: '可自定义' },
+              { action: '开始屏幕录制', keys: ['⌘', '⇧', 'R'], note: '可自定义' },
             ],
           },
         ],
@@ -1113,6 +1113,8 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
               { action: '确认并复制 PNG', keys: ['Enter'] },
               { action: '复制放大镜 Hex 色值', keys: ['C'] },
               { action: '切换 OCR 文本选择', keys: ['O'] },
+              { action: '将选区钉在桌面上（贴图）', keys: ['P'] },
+              { action: '选区完成后开始滚动长截图', keys: ['G'] },
               { action: '撤销标注', keys: ['⌘', 'Z'] },
               { action: '取消遮罩', keys: ['Esc'] },
             ],

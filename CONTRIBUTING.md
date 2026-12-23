@@ -4,9 +4,9 @@ Thank you for your interest in contributing to **Apus**! Before opening a pull r
 
 ## Architecture Overview
 
-- `crates/core` (`apus-core`): Pure Rust domain logic (coordinate math, Retina/DPI scaling, Z-order window hit-testing, vector annotations, OCR layout, pin transforms). **Zero GPUI or OS dependencies.**
-- `crates/platform` (`apus-platform`): Cross-platform traits (`ScreenCapturer`, `WindowDetector`, `UiElementDetector`, `OcrEngine`, `ClipboardProvider`, `GlobalHotkeyManager`, `TrayManager`, `WindowOverlayExt`, `PermissionChecker`) and OS backends (`src/macos/`, with extension points for `windows` and `linux`).
-- `crates/app` (`apus-app`): GPUI application built on `gpui-kit`.
+- `crates/core` (`apus-core`): Pure Rust domain logic (coordinate math, Retina/DPI scaling, Z-order window hit-testing, vector annotations, OCR layout, pin transforms). **Zero NSH or OS dependencies.**
+- `crates/platform` (`apus-platform`): Cross-platform traits (`ScreenCapturer`, `ScreenRecorder`, `WindowDetector`, `UiElementDetector`, `OcrEngine`, `ClipboardProvider`, `InputMonitor`, `PermissionChecker`) and OS backends (`src/macos/`, with extension points for `windows` and `linux`).
+- `crates/app` (`apus-app`): Native Shell (NSH v0.11.0) Pure Rust application. Menu-bar tray, global shortcuts, and file dialogs (`nsh` `FileDialog`) are provided by `nsh-core`.
 
 ## Standards
 

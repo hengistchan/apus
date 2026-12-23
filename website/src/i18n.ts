@@ -117,7 +117,7 @@ export const COPY: Record<Locale, Copy> = {
       github: 'GitHub',
     },
     hero: {
-      pill: 'v0.1.4 · macOS 15+ · Rust & NSH v0.10.0',
+      pill: 'v0.1.4 · macOS 15+ · Rust & NSH v0.11.0',
       title: 'Capture at Retina speed.',
       titleAccent: 'Record at 120fps.',
       subtitle:
@@ -226,7 +226,7 @@ export const COPY: Record<Locale, Copy> = {
         preferences: {
           title: 'Native NSH Preferences',
           tag: 'Bilingual & Theme-aware',
-          desc: 'Progressive authorization, global hotkeys, capture/recording presets, and diagnostics crafted with NSH v0.10.0.',
+          desc: 'Progressive authorization, global hotkeys, capture/recording presets, and diagnostics crafted with NSH v0.11.0.',
         },
       },
     },
@@ -262,7 +262,7 @@ export const COPY: Record<Locale, Copy> = {
       crates: [
         {
           name: 'apus-app',
-          role: 'NSH v0.10.0 UI & AppBridge',
+          role: 'NSH v0.11.0 UI & AppBridge',
           details: 'Overlays, inline toolbar, Smart Pin, Recording Preview, Preferences, and nsh-testing headless suites.',
         },
         {
@@ -289,23 +289,23 @@ export const COPY: Record<Locale, Copy> = {
       },
       items: {
         global: [
-          { action: 'Capture Region / Smart Snap', keys: ['⌘', '⇧', 'A'] },
-          { action: 'Start Screen Recording', keys: ['⌘', '⇧', 'R'] },
-          { action: 'Scroll Capture', keys: ['⌘', '⇧', 'S'] },
-          { action: 'Pin Clipboard Image', keys: ['⌘', '⇧', 'P'] },
+          { action: 'Capture Region / Smart Snap (customizable)', keys: ['⌘', '⇧', 'X'] },
+          { action: 'Start Screen Recording (customizable)', keys: ['⌘', '⇧', 'R'] },
         ],
         overlay: [
           { action: 'Confirm & Copy PNG', keys: ['Enter'] },
           { action: 'Copy Hex Color under Loupe', keys: ['C'] },
           { action: 'Toggle OCR Text Selection', keys: ['O'] },
+          { action: 'Pin Selection to Screen', keys: ['P'] },
+          { action: 'Start Scroll Capture after Selection', keys: ['G'] },
           { action: 'Undo / Redo Annotation', keys: ['⌘', 'Z'] },
           { action: 'Cancel Overlay', keys: ['Esc'] },
         ],
         preview: [
           { action: 'Play / Pause Preview', keys: ['Space'] },
-          { action: 'Set Trim In / Out', keys: ['I', 'O'] },
-          { action: 'Export fMP4 / HEVC', keys: ['⌘', 'S'] },
-          { action: 'Export Wu + Oklab GIF', keys: ['⌘', 'G'] },
+          { action: 'Set Trim In / Out', keys: ['[', ']'] },
+          { action: 'Save Recording', keys: ['⌘', 'S'] },
+          { action: 'Copy Recording', keys: ['⌘', 'C'] },
         ],
         pin: [
           { action: 'Scale Pin Window', keys: ['Scroll'] },
@@ -324,7 +324,7 @@ export const COPY: Record<Locale, Copy> = {
       permTitle: 'Progressive Authorization',
       permDesc:
         'Screen Recording is requested only on first capture, while Accessibility and Microphone are strictly opt-in. Starting with v0.1.3, releases use a persistent signing certificate so macOS preserves permissions across future updates, with one-click reset & live status refresh in Settings.',
-      footerNote: 'Apus v0.1.4 · Dual-licensed under MIT OR Apache-2.0 · Built with Rust & NSH v0.10.0',
+      footerNote: 'Apus v0.1.4 · Dual-licensed under MIT OR Apache-2.0 · Built with Rust & NSH v0.11.0',
     },
   },
   zh: {
@@ -338,7 +338,7 @@ export const COPY: Record<Locale, Copy> = {
       github: 'GitHub',
     },
     hero: {
-      pill: 'v0.1.4 · macOS 15+ · Rust & NSH v0.10.0',
+      pill: 'v0.1.4 · macOS 15+ · Rust & NSH v0.11.0',
       title: 'Retina 级瞬时截图，',
       titleAccent: '120fps 流畅录屏。',
       subtitle:
@@ -447,7 +447,7 @@ export const COPY: Record<Locale, Copy> = {
         preferences: {
           title: '原生 NSH 偏好设置',
           tag: '双语与深浅色',
-          desc: '基于 NSH v0.10.0 构建的渐进式权限管理、全局快捷键、录制预设与诊断面板。',
+          desc: '基于 NSH v0.11.0 构建的渐进式权限管理、全局快捷键、录制预设与诊断面板。',
         },
       },
     },
@@ -483,7 +483,7 @@ export const COPY: Record<Locale, Copy> = {
       crates: [
         {
           name: 'apus-app',
-          role: 'NSH v0.10.0 界面与 AppBridge',
+          role: 'NSH v0.11.0 界面与 AppBridge',
           details: '捕获遮罩、内联工具栏、智能贴图、录屏预览、偏好设置与 nsh-testing 无头 UI 测试。',
         },
         {
@@ -510,23 +510,23 @@ export const COPY: Record<Locale, Copy> = {
       },
       items: {
         global: [
-          { action: '区域截图 / 智能吸附', keys: ['⌘', '⇧', 'A'] },
-          { action: '开始屏幕录制', keys: ['⌘', '⇧', 'R'] },
-          { action: '滚动长截图', keys: ['⌘', '⇧', 'S'] },
-          { action: '贴图剪贴板图片', keys: ['⌘', '⇧', 'P'] },
+          { action: '区域截图 / 智能吸附（可自定义）', keys: ['⌘', '⇧', 'X'] },
+          { action: '开始屏幕录制（可自定义）', keys: ['⌘', '⇧', 'R'] },
         ],
         overlay: [
           { action: '确认并复制 PNG', keys: ['Enter'] },
           { action: '复制放大镜处 Hex 色值', keys: ['C'] },
           { action: '切换 OCR 文字选择', keys: ['O'] },
+          { action: '将选区钉在桌面上（贴图）', keys: ['P'] },
+          { action: '选区完成后开始滚动长截图', keys: ['G'] },
           { action: '撤销 / 重做标注', keys: ['⌘', 'Z'] },
           { action: '取消捕获', keys: ['Esc'] },
         ],
         preview: [
           { action: '播放 / 暂停预览', keys: ['Space'] },
-          { action: '设置裁剪入点 / 出点', keys: ['I', 'O'] },
-          { action: '导出 fMP4 / HEVC', keys: ['⌘', 'S'] },
-          { action: '导出 Wu + Oklab GIF', keys: ['⌘', 'G'] },
+          { action: '设置裁剪入点 / 出点', keys: ['[', ']'] },
+          { action: '保存录屏', keys: ['⌘', 'S'] },
+          { action: '复制录屏', keys: ['⌘', 'C'] },
         ],
         pin: [
           { action: '缩放贴图窗口', keys: ['Scroll'] },
@@ -545,7 +545,7 @@ export const COPY: Record<Locale, Copy> = {
       permTitle: '渐进式权限策略',
       permDesc:
         '仅在首次捕获时请求屏幕录制权限，辅助功能与麦克风均按需开启。自 v0.1.3 起发布包使用固定证书签名，后续升级自动保留权限；偏好设置内也提供一键重置重注册与状态自动刷新。',
-      footerNote: 'Apus v0.1.4 · MIT OR Apache-2.0 双许可 · 基于 Rust 与 NSH v0.10.0 构建',
+      footerNote: 'Apus v0.1.4 · MIT OR Apache-2.0 双许可 · 基于 Rust 与 NSH v0.11.0 构建',
     },
   },
 };

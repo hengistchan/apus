@@ -5,7 +5,7 @@ export const TRANSLATIONS = {
     meta: {
       title: 'Apus — 开源原生 macOS 15+ 截屏与录屏工具',
       description:
-        '用 Rust 与 GPUI 打造的开源、GPU 加速 macOS 15+ 截屏与录屏工具。14 MB 闲置内存、74 ms 双屏抓取、120fps 智能吸附、硬件加速 MP4/GIF 录屏、离线 OCR 与原生贴图。',
+        '用 Rust 与 Native Shell (NSH) 打造的开源、GPU 加速 macOS 15+ 截屏与录屏工具。14 MB 闲置内存、74 ms 双屏抓取、120fps 智能吸附、硬件加速 MP4/GIF 录屏、离线 OCR 与原生贴图。',
     },
     nav: {
       features: '功能',
@@ -23,7 +23,7 @@ export const TRANSLATIONS = {
       eyebrowWithVersion: '{version} · macOS 15+ · MIT / Apache-2.0',
       title: '截取、录屏、标注、识字、贴图 —— 一气呵成。',
       subtitle:
-        '用 Rust 与 GPUI 打造的开源原生 macOS 15+ 截屏录屏工具。常驻菜单栏无 Dock 图标，14 MB 闲置内存，120fps 丝滑响应，全程不打断你的心流。',
+        '用 Rust 与 Native Shell (NSH) 打造的开源原生 macOS 15+ 截屏录屏工具。常驻菜单栏无 Dock 图标，14 MB 闲置内存，120fps 丝滑响应，全程不打断你的心流。',
       downloadArm64: '下载 Apple Silicon 版',
       downloadX64: '下载 Intel Mac 版',
       downloadFallback: '前往 GitHub Releases 下载',
@@ -49,7 +49,7 @@ export const TRANSLATIONS = {
       eyebrow: 'Release 构建实测',
       title: '原生性能，克制到每一毫秒与每一兆内存',
       subtitle:
-        '基于 Rust、GPUI 与 Apple 原生框架（ScreenCaptureKit、Core Image、NSPanel + CALayer），告别 Electron 内存膨胀与卡顿。',
+        '基于 Rust、Native Shell (NSH) 与 Apple 原生框架（ScreenCaptureKit、Core Image、NSPanel + CALayer），告别 Electron 内存膨胀与卡顿。',
       m1Value: '14.0 MB',
       m1Label: '闲置脏内存',
       m1Detail: 'vmmap TOTAL DIRTY，常驻菜单栏无 Dock 图标',
@@ -103,7 +103,7 @@ export const TRANSLATIONS = {
       scrollBadge: '双向滚动长截图',
       scrollTitle: '流式无缝拼接长网页与代码',
       scrollDesc:
-        '基于 SCStream 后台采集与独立线程 ScrollStitcher（ZNCC + 动态遮罩 + 视口追踪），约 1.57 ms/帧自动完成向上与向下双向拼接，完成后直接保存、复制或贴图。',
+        '截图选区完成后按 G 或点击工具栏即可开始滚动长截图。基于 SCStream 后台采集与独立线程 ScrollStitcher（ZNCC + 动态遮罩 + 视口追踪），约 1.57 ms/帧自动完成向上与向下双向拼接，完成后直接保存、复制或贴图。',
 
       pinBadge: '纯原生浮窗贴图',
       pinTitle: '按 P 钉在桌面，0.10 ms 丝滑缩放',
@@ -163,6 +163,7 @@ export const TRANSLATIONS = {
         { cat: 'capture', ctx: '截屏选区', action: '复制当前像素 #HEX 色值', keys: ['C'] },
         { cat: 'capture', ctx: '截屏选区', action: '选区内离线 OCR 识字', keys: ['O'] },
         { cat: 'capture', ctx: '截屏选区', action: '将选区钉在桌面上（贴图）', keys: ['P'] },
+        { cat: 'capture', ctx: '截屏选区', action: '选区完成后开始滚动长截图', keys: ['G'] },
         { cat: 'capture', ctx: '截屏选区', action: '复制图片（或选中的 OCR 文字）', keys: ['⌘', 'C'], altKeys: ['Enter'] },
         { cat: 'capture', ctx: '截屏选区', action: '保存 PNG 到默认 / 自定义目录', keys: ['⌘', 'S'] },
         { cat: 'capture', ctx: '截屏选区', action: '撤销 / 重做标注', keys: ['⌘', 'Z'], altKeys: ['⌘', '⇧', 'Z'] },
@@ -183,8 +184,8 @@ export const TRANSLATIONS = {
       subtitle:
         '采用清晰的 Rust Workspace 分层架构，所有系统能力收敛在统一 Trait 边界之后，核心逻辑 100% 脱离显示服务可单测。欢迎社区一起共建 Windows 与 Linux 后端。',
       layer1Name: 'apus-app',
-      layer1Role: 'GPUI 视图与编排层',
-      layer1Desc: '基于 gpui-kit 构建毛玻璃标注栏、选区交互、录屏预览与双语原生偏好设置。',
+      layer1Role: 'NSH 视图与编排层',
+      layer1Desc: '基于 Native Shell (NSH v0.11.0) 构建毛玻璃标注栏、选区交互、录屏预览与双语原生偏好设置。',
       layer2Name: 'apus-platform',
       layer2Role: '跨平台 OS Trait 与系统适配层',
       layer2Desc: '所有系统调用收敛在 traits.rs；当前内置 macOS 15+ 实现（ScreenCaptureKit / SCRecordingOutput / objc2 / Vision），预留 Windows & Linux 扩展位。',
@@ -214,7 +215,7 @@ export const TRANSLATIONS = {
     meta: {
       title: 'Apus — Open-Source Native macOS 15+ Screenshot & Screen Recording',
       description:
-        'An open-source, GPU-accelerated macOS 15+ screenshot and screen recording app built with Rust and GPUI. 14 MB idle RAM, 74 ms dual-display capture, 120fps Smart Snap, hardware MP4/GIF recording, offline OCR, and native pins.',
+        'An open-source, GPU-accelerated macOS 15+ screenshot and screen recording app built with Rust and Native Shell (NSH). 14 MB idle RAM, 74 ms dual-display capture, 120fps Smart Snap, hardware MP4/GIF recording, offline OCR, and native pins.',
     },
     nav: {
       features: 'Features',
@@ -232,7 +233,7 @@ export const TRANSLATIONS = {
       eyebrowWithVersion: '{version} · macOS 15+ · MIT / Apache-2.0',
       title: 'Snap, record, annotate, extract text, and pin — in a blink.',
       subtitle:
-        'An open-source, GPU-accelerated screenshot & screen recording app built with Rust and GPUI for macOS 15+. Menu-bar native with 14 MB idle RAM and 120fps responsiveness — never breaking your flow.',
+        'An open-source, GPU-accelerated screenshot & screen recording app built with Rust and Native Shell (NSH) for macOS 15+. Menu-bar native with 14 MB idle RAM and 120fps responsiveness — never breaking your flow.',
       downloadArm64: 'Download for Apple Silicon',
       downloadX64: 'Download for Intel Mac',
       downloadFallback: 'Download on GitHub Releases',
@@ -258,7 +259,7 @@ export const TRANSLATIONS = {
       eyebrow: 'Verified on Release Builds',
       title: 'Native speed measured in milliseconds and megabytes',
       subtitle:
-        'Engineered directly on Rust, GPUI, and native Apple frameworks (ScreenCaptureKit, Core Image, NSPanel + CALayer) — zero Electron bloat.',
+        'Engineered directly on Rust, Native Shell (NSH), and native Apple frameworks (ScreenCaptureKit, Core Image, NSPanel + CALayer) — zero Electron bloat.',
       m1Value: '14.0 MB',
       m1Label: 'Idle Dirty Memory',
       m1Detail: 'vmmap TOTAL DIRTY — menu-bar resident, zero Dock clutter',
@@ -312,7 +313,7 @@ export const TRANSLATIONS = {
       scrollBadge: 'Bidirectional Scrolling',
       scrollTitle: 'Stitch long pages, chats, and code seamlessly',
       scrollDesc:
-        'Streams live frames via SCStream while a background ScrollStitcher (ZNCC + dynamic masking + viewport tracking) aligns upward and downward scrolling at ~1.57 ms/frame.',
+        'After a capture selection, press G or use the toolbar to start scroll capture. Streams live frames via SCStream while a background ScrollStitcher (ZNCC + dynamic masking + viewport tracking) aligns upward and downward scrolling at ~1.57 ms/frame.',
 
       pinBadge: 'Native Smart Pin',
       pinTitle: 'Press P to float borderless reference pins',
@@ -372,6 +373,7 @@ export const TRANSLATIONS = {
         { cat: 'capture', ctx: 'Capture Overlay', action: 'Copy hovered pixel #HEX color', keys: ['C'] },
         { cat: 'capture', ctx: 'Capture Overlay', action: 'In-selection offline OCR', keys: ['O'] },
         { cat: 'capture', ctx: 'Capture Overlay', action: 'Pin selection to screen', keys: ['P'] },
+        { cat: 'capture', ctx: 'Capture Overlay', action: 'Start scroll capture after a selection', keys: ['G'] },
         { cat: 'capture', ctx: 'Capture Overlay', action: 'Copy image (or selected OCR text)', keys: ['⌘', 'C'], altKeys: ['Enter'] },
         { cat: 'capture', ctx: 'Capture Overlay', action: 'Save PNG to default / custom folder', keys: ['⌘', 'S'] },
         { cat: 'capture', ctx: 'Capture Overlay', action: 'Undo / Redo annotation', keys: ['⌘', 'Z'], altKeys: ['⌘', '⇧', 'Z'] },
@@ -392,8 +394,8 @@ export const TRANSLATIONS = {
       subtitle:
         'Clean unidirectional dependencies keep domain logic 100% pure Rust and testable without a display server. Contributors are warmly invited to build Windows and Linux backends.',
       layer1Name: 'apus-app',
-      layer1Role: 'GPUI Views & Orchestration',
-      layer1Desc: 'Frosted-glass inline toolbar, selection interactions, recording preview modal, and bilingual native preferences built with gpui-kit.',
+      layer1Role: 'NSH Views & Orchestration',
+      layer1Desc: 'Frosted-glass inline toolbar, selection interactions, recording preview modal, and bilingual native preferences built with Native Shell (NSH v0.11.0).',
       layer2Name: 'apus-platform',
       layer2Role: 'Cross-Platform OS Traits & Backends',
       layer2Desc: 'Clean trait boundary in traits.rs; ships with macOS 15+ backend (ScreenCaptureKit, SCRecordingOutput, objc2, Vision) and room for Windows & Linux.',
