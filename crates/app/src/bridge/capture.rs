@@ -130,6 +130,9 @@ impl AppBridge {
     ///    BEFORE showing any overlay window (`AGENTS.md` section 4.2).
     /// 4. Publishes the [`CaptureSession`] to `self.overlay_session`.
     pub fn start_capture(&self, mode: OverlayMode) {
+        // Cancel any pending delayed capture so a stale timer never wipes this session.
+        self.capture_delay_generation.fetch_add(1, Ordering::AcqRel);
+
         if self
             .capture_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

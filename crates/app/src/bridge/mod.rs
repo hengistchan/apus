@@ -430,19 +430,35 @@ impl AppBridge {
     /// or `preferences`).
     ///
     /// Returns `true` when the URL matched a supported command and was
-    /// dispatched, or `false` if rejected.
+    /// dispatched, or `false` if rejected, inactive, or not yet supported
+    /// (currently `apus://pin-clipboard` notifies users that clipboard pinning
+    /// is unavailable and returns `false`).
     pub fn handle_url_command(&self, url: &str) -> bool {
+        if !self.owner.is_live() {
+            return false;
+        }
         let Some(cmd) = parse_url_command(url) else {
             tracing::debug!(url = %url, "ignoring unrecognized or invalid apus:// command");
             return false;
         };
         match cmd {
-            UrlCommand::Capture => self.start_capture(OverlayMode::Screenshot),
-            UrlCommand::Record => self.trigger_record_shortcut(),
-            UrlCommand::PinClipboard => self.pin_from_clipboard(),
-            UrlCommand::Preferences => self.open_preferences(),
+            UrlCommand::Capture => {
+                self.start_capture(OverlayMode::Screenshot);
+                true
+            }
+            UrlCommand::Record => {
+                self.trigger_record_shortcut();
+                true
+            }
+            UrlCommand::PinClipboard => {
+                self.pin_from_clipboard();
+                false
+            }
+            UrlCommand::Preferences => {
+                self.open_preferences();
+                true
+            }
         }
-        true
     }
 
     /// Registers or clears the active Preferences [`WindowRef`] so re-opening
@@ -459,6 +475,9 @@ impl AppBridge {
 
     /// Opens or focuses the Preferences window.
     pub fn open_preferences(&self) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.preferences_check_updates.set(false);
         let already_open = self.preferences_open.get_untracked();
         self.preferences_open.set(true);
@@ -469,6 +488,9 @@ impl AppBridge {
 
     /// Opens the Preferences window and triggers an immediate update check.
     pub fn open_preferences_check_updates(&self) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.preferences_check_updates.set(true);
         let already_open = self.preferences_open.get_untracked();
         self.preferences_open.set(true);
@@ -637,7 +659,7 @@ mod tests {
     #[test]
     fn timestamp_filename_and_auto_save_write_png_to_save_dir() {
         use nsh_core::prelude::{
-            Component, Interactive, IntoElement, NoEvent, Scope, Styled, view,
+            Component, Interactive, IntoElement, NoEvent, ParentElement, Scope, Styled, view,
         };
         use nsh_engine::EngineConfig;
 
@@ -680,23 +702,41 @@ mod tests {
                 let rgba: Arc<[u8]> = vec![255_u8; 2 * 2 * 4].into();
                 let path = bridge.save_rgba_auto_png("Apus-Pin", PhysicalSize::new(2, 2), rgba);
                 assert!(path.starts_with(&tmp));
-                assert_eq!(bridge.recent_captures_signal().get_untracked().len(), 1);
-                assert_eq!(
-                    bridge.recent_captures_signal().get_untracked()[0].path,
-                    path.to_string_lossy()
+                // RecentCaptureList must NOT contain the path before background write completes.
+                assert!(
+                    bridge.recent_captures_signal().get_untracked().is_empty(),
+                    "recent captures must not update before background file write finishes"
                 );
 
                 // Wait briefly for the background writer thread to flush the PNG.
-                for _ in 0..40 {
-                    if path.exists() {
+                for _ in 0..80 {
+                    if path.exists() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 assert!(
-                    path.exists(),
-                    "expected auto-saved PNG at {}",
+                    path.exists() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0),
+                    "expected non-empty auto-saved PNG at {}",
                     path.display()
+                );
+
+                // Rapid second save of the same prefix in the same second must not collide.
+                let rgba_dup: Arc<[u8]> = vec![200_u8; 2 * 2 * 4].into();
+                let path_dup =
+                    bridge.save_rgba_auto_png("Apus-Pin", PhysicalSize::new(2, 2), rgba_dup);
+                assert_ne!(path, path_dup, "rapid auto-saves must reserve unique paths");
+                for _ in 0..80 {
+                    if path_dup.exists() && std::fs::metadata(&path_dup).is_ok_and(|m| m.len() > 0)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(
+                    path_dup.exists() && std::fs::metadata(&path_dup).is_ok_and(|m| m.len() > 0),
+                    "expected non-empty duplicate-safe PNG at {}",
+                    path_dup.display()
                 );
 
                 // Multi-format auto-save (WebP works cross-platform in pure Rust).
@@ -712,21 +752,40 @@ mod tests {
                     webp_rgba,
                 );
                 assert_eq!(webp_path.extension().and_then(|e| e.to_str()), Some("webp"));
-                for _ in 0..40 {
-                    if webp_path.exists() {
+                for _ in 0..80 {
+                    if webp_path.exists()
+                        && std::fs::metadata(&webp_path).is_ok_and(|m| m.len() > 0)
+                    {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 assert!(
-                    webp_path.exists(),
-                    "expected auto-saved WebP at {}",
+                    webp_path.exists() && std::fs::metadata(&webp_path).is_ok_and(|m| m.len() > 0),
+                    "expected non-empty auto-saved WebP at {}",
                     webp_path.display()
                 );
-                assert_eq!(bridge.recent_captures_signal().get_untracked().len(), 2);
 
-                let _ = std::fs::remove_dir_all(&tmp);
-                view().size_full().test_id("autosave-verified")
+                let tmp_for_cleanup = tmp;
+                view()
+                    .size_full()
+                    .test_id("autosave-verified")
+                    .child(nsh_core::prelude::dynamic(move || {
+                        let count = bridge.recent_captures_signal().get().len();
+                        if count == 3 {
+                            let _ = std::fs::remove_dir_all(&tmp_for_cleanup);
+                            view()
+                                .size_full()
+                                .test_id("autosave-recent-ready")
+                                .child(nsh_core::prelude::text("recent:3"))
+                                .into_element()
+                        } else {
+                            view()
+                                .size_full()
+                                .child(nsh_core::prelude::text(format!("recent:{count}")))
+                                .into_element()
+                        }
+                    }))
             }
         }
 
@@ -736,6 +795,137 @@ mod tests {
             >()))
             .expect("headless start");
         app.wait_for("id:autosave-verified").expect("verified");
+        app.wait_for("id:autosave-recent-ready")
+            .expect("recent captures should populate after background writes succeed");
+    }
+
+    #[test]
+    fn unique_save_path_reservation_handles_in_flight_and_overflow_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "apus-save-reserve-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let r1 = export::reserve_unique_path_with_limit(&tmp, "Shot.png", "png", 3);
+        let r2 = export::reserve_unique_path_with_limit(&tmp, "Shot.png", "png", 3);
+        let r3 = export::reserve_unique_path_with_limit(&tmp, "Shot.png", "png", 3);
+        let r4 = export::reserve_unique_path_with_limit(&tmp, "Shot.png", "png", 3);
+
+        assert_eq!(
+            r1.path().file_name().and_then(|s| s.to_str()),
+            Some("Shot.png")
+        );
+        assert_eq!(
+            r2.path().file_name().and_then(|s| s.to_str()),
+            Some("Shot-2.png")
+        );
+        assert_eq!(
+            r3.path().file_name().and_then(|s| s.to_str()),
+            Some("Shot-3.png")
+        );
+        // After max_suffix collisions, must NEVER fall back to Shot.png.
+        assert_ne!(r4.path(), r1.path());
+        assert_ne!(r4.path(), r2.path());
+        assert_ne!(r4.path(), r3.path());
+        let r4_name = r4
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("utf8 filename");
+        assert!(r4_name.starts_with("Shot-") && r4_name.ends_with(".png"));
+
+        // Dropping r1 releases its reservation so it can be acquired again if absent on disk.
+        drop(r1);
+        let r_reused = export::reserve_unique_path_with_limit(&tmp, "Shot.png", "png", 3);
+        assert_eq!(
+            r_reused.path().file_name().and_then(|s| s.to_str()),
+            Some("Shot.png")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tray_filename_truncation_respects_utf8_boundaries() {
+        assert_eq!(
+            tray::truncate_tray_filename("short.png", tray::MAX_RECENT_LABEL_CHARS),
+            "short.png"
+        );
+        let long_cjk =
+            "截图测试文件名称非常非常长超过四十个字符的边界检查场景演示测试额外补充截图文件.png";
+        assert!(long_cjk.chars().count() > tray::MAX_RECENT_LABEL_CHARS);
+        let truncated = tray::truncate_tray_filename(long_cjk, tray::MAX_RECENT_LABEL_CHARS);
+        assert_eq!(truncated.chars().count(), tray::MAX_RECENT_LABEL_CHARS);
+        assert!(truncated.ends_with('…'));
+        assert!(!truncated.contains("..."));
+    }
+
+    #[test]
+    fn direct_capture_scroll_and_recording_cancel_pending_delayed_capture() {
+        use nsh_core::prelude::{
+            Component, Interactive, IntoElement, NoEvent, Scope, Styled, view,
+        };
+        use nsh_engine::EngineConfig;
+
+        struct DelayCancelFixture;
+        impl Component for DelayCancelFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let display = DisplayInfo {
+                    id: 1,
+                    bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
+                    scale_factor: 2.0,
+                    is_primary: true,
+                };
+                let region = LogicalRect::new(0.0, 0.0, 200.0, 150.0);
+
+                bridge.start_capture_delayed(OverlayMode::Screenshot, CaptureDelay::Secs5);
+                let g1 = bridge.capture_delay_generation.load(Ordering::Acquire);
+                bridge.start_capture(OverlayMode::Screenshot);
+                let g2 = bridge.capture_delay_generation.load(Ordering::Acquire);
+                assert!(
+                    g2 > g1,
+                    "start_capture must invalidate pending delayed capture"
+                );
+
+                bridge.start_capture_delayed(OverlayMode::Screenshot, CaptureDelay::Secs5);
+                let g3 = bridge.capture_delay_generation.load(Ordering::Acquire);
+                let _ = bridge.start_scroll_with_seed(display, region, None);
+                let g4 = bridge.capture_delay_generation.load(Ordering::Acquire);
+                assert!(
+                    g4 > g3,
+                    "start_scroll_with_seed must invalidate pending delayed capture"
+                );
+
+                bridge.start_capture_delayed(OverlayMode::Screenshot, CaptureDelay::Secs5);
+                let g5 = bridge.capture_delay_generation.load(Ordering::Acquire);
+                let _ = bridge.start_recording_with_options(
+                    display,
+                    region,
+                    apus_core::recording::RecordingOptions::default(),
+                );
+                let g6 = bridge.capture_delay_generation.load(Ordering::Acquire);
+                assert!(
+                    g6 > g5,
+                    "start_recording_with_options must invalidate pending delayed capture"
+                );
+
+                view().size_full().test_id("delay-cancel-verified")
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                DelayCancelFixture,
+            >()))
+            .expect("headless start");
+        app.wait_for("id:delay-cancel-verified").expect("verified");
     }
 
     #[test]
@@ -838,7 +1028,8 @@ mod tests {
                 bridge.close_preferences();
                 assert!(bridge.handle_url_command("apus://capture"));
                 assert!(bridge.handle_url_command("apus://record"));
-                assert!(bridge.handle_url_command("apus://pin-clipboard"));
+                // Clipboard pinning is not yet implemented, so handle_url_command must return false.
+                assert!(!bridge.handle_url_command("apus://pin-clipboard"));
                 assert!(!bridge.handle_url_command("apus://capture/bad"));
                 assert!(!bridge.handle_url_command("https://example.com"));
 

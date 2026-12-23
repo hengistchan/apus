@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use apus_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState};
 use apus_core::pin::PinState;
-use apus_core::settings::ResolvedLanguage;
+use apus_core::settings::{ImageExportFormat, ResolvedLanguage};
 use apus_platform::BarcodeDetection;
 use nsh_core::desktop::{WindowAttributes, WindowFrame, WindowPointerEvents};
 use nsh_core::element::ImageSrc;
@@ -19,8 +19,44 @@ use super::{
     DOUBLE_CLICK_ARM_MS, LIFECYCLE_SETTLE_MS, MAX_PIN_GPU_DIM, MIPMAP_MIN_DIM_PX,
     TOAST_AUTO_DISMISS_MS, ZOOM_SYNC_GRACE,
 };
-use crate::bridge::{AppBridge, PinEntry, timestamp_filename};
+use crate::bridge::{AppBridge, PinEntry};
 use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, strings};
+
+/// Returns the trimmed canonical `https://` payload when `barcode` is safe and
+/// supported by `apus_platform::open_url_in_browser`, or `None` otherwise.
+pub(super) fn openable_barcode_url(barcode: &DetectedBarcode) -> Option<String> {
+    let trimmed = barcode.payload.trim();
+    if barcode.is_url() && trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn save_dialog_filter(format: ImageExportFormat) -> (&'static str, &'static [&'static str]) {
+    match format {
+        ImageExportFormat::Png => ("PNG Image", &["png"]),
+        ImageExportFormat::Jpeg => ("JPEG Image", &["jpg", "jpeg"]),
+        ImageExportFormat::Webp => ("WebP Image", &["webp"]),
+    }
+}
+
+fn resolve_save_format_for_path(
+    path: &std::path::Path,
+    default_format: ImageExportFormat,
+) -> ImageExportFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => ImageExportFormat::Jpeg,
+        Some("webp") => ImageExportFormat::Webp,
+        Some("png") => ImageExportFormat::Png,
+        _ => default_format,
+    }
+}
 
 /// Shared reactive controller for a single Smart Pin panel instance.
 ///
@@ -594,12 +630,21 @@ impl PinController {
 
     /// Opens a detected barcode URL in the default browser off-thread.
     ///
-    /// Callers must only invoke this for validated `http://`/`https://` payloads
-    /// (`DetectedBarcode::is_url()`).
+    /// Trims whitespace and verifies canonical `https://` URL syntax matching
+    /// `apus_platform::open_url_in_browser`.
     pub(crate) fn open_barcode_url(&self, url: String) {
+        let probe = DetectedBarcode {
+            payload: url,
+            kind: String::new(),
+            normalized_bounds: LogicalRect::new(0.0, 0.0, 0.0, 0.0),
+        };
+        let Some(trimmed_url) = openable_barcode_url(&probe) else {
+            self.show_toast(strings(self.lang()).pin_qr_open_failed);
+            return;
+        };
         let ctrl = self.clone();
         self.spawn_in_window(async move {
-            let res = blocking(move || apus_platform::open_url_in_browser(&url)).await;
+            let res = blocking(move || apus_platform::open_url_in_browser(&trimmed_url)).await;
             if !ctrl.owner.is_live() {
                 return;
             }
@@ -700,10 +745,13 @@ impl PinController {
     }
 
     /// Saves the pinned RGBA buffer directly to the configured save directory
-    /// off-thread (`Cmd+S` / Save button) and shows a confirmation toast.
+    /// off-thread (`Cmd+S` / Save button), honoring `save_format`,
+    /// `jpeg_quality`, `filename_template`, `RecentCaptureList`, and
+    /// save notifications.
     pub(crate) fn save_png_action(&self) {
         let scale = self.native_scale_factor();
-        let path = self.bridge.save_rgba_auto_png_with_scale(
+        let format = self.bridge.shared_settings.snapshot().save_format;
+        let path = self.bridge.save_rgba_auto_image(
             "Apus-Pin",
             self.pixel_size,
             scale,
@@ -712,14 +760,25 @@ impl PinController {
         let display_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| timestamp_filename("Apus-Pin", "png"));
+            .unwrap_or_else(|| {
+                self.bridge
+                    .format_capture_filename("Apus-Pin", format.extension())
+            });
         self.show_toast(display_name);
     }
 
-    /// Prompts for a PNG destination via NSH's native Save Dialog (`Shift+Cmd+S`)
+    /// Prompts for a save destination via NSH's native Save Dialog (`Shift+Cmd+S`),
+    /// honoring `save_format`, `jpeg_quality`, and `filename_template` defaults,
     /// and writes the pinned RGBA buffer off-thread.
     pub(crate) fn save_png_as_action(&self) {
-        let default_name = timestamp_filename("Apus-Pin", "png");
+        let settings = self.bridge.shared_settings.snapshot();
+        let default_format = settings.save_format;
+        let color_profile = settings.color_profile;
+        let jpeg_quality = settings.jpeg_quality;
+        let (filter_name, extensions) = save_dialog_filter(default_format);
+        let default_name = self
+            .bridge
+            .format_capture_filename("Apus-Pin", default_format.extension());
         let rgba = Arc::clone(&self.rgba);
         let phys_size = self.pixel_size;
         let scale = self.native_scale_factor();
@@ -728,7 +787,7 @@ impl PinController {
         self.spawn_in_window(async move {
             let target_path = match ctrl
                 .bridge
-                .prompt_save_file(&default_name, "PNG Image", &["png"])
+                .prompt_save_file(&default_name, filter_name, extensions)
                 .await
             {
                 Ok(Some(path)) => path,
@@ -744,26 +803,45 @@ impl PinController {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or(default_name);
+            let export_format = resolve_save_format_for_path(&target_path, default_format);
 
-            let color_profile = ctrl.bridge.shared_settings.snapshot().color_profile;
-            let write_res = blocking(move || {
-                apus_platform::save_rgba_as_png_with_profile(
+            let write_res = blocking(move || match export_format {
+                ImageExportFormat::Png => apus_platform::save_rgba_as_png_with_profile(
                     &rgba,
                     phys_size,
                     scale,
                     color_profile,
                     &target_path,
-                )
+                ),
+                ImageExportFormat::Jpeg => apus_platform::save_rgba_as_jpeg(
+                    &rgba,
+                    phys_size,
+                    jpeg_quality,
+                    scale,
+                    &target_path,
+                ),
+                ImageExportFormat::Webp => apus_platform::save_rgba_as_webp(
+                    &rgba,
+                    phys_size,
+                    jpeg_quality,
+                    scale,
+                    &target_path,
+                ),
             })
             .await;
 
+            if !ctrl.owner.is_live() {
+                return;
+            }
             match write_res {
                 Ok(Ok(())) => ctrl.show_toast(display_name),
                 Ok(Err(err)) => {
-                    tracing::error!(error = %err, "failed to save Smart Pin PNG");
+                    tracing::error!(error = %err, format = export_format.id(), "failed to save Smart Pin image");
+                    ctrl.show_toast(strings(ctrl.lang()).scroll_export_failed);
                 }
                 Err(join_err) => {
-                    tracing::error!(error = %join_err, "Smart Pin PNG save task failed");
+                    tracing::error!(error = %join_err, "Smart Pin image save task failed");
+                    ctrl.show_toast(strings(ctrl.lang()).scroll_export_failed);
                 }
             }
         });
@@ -843,5 +921,41 @@ mod tests {
         assert!(mapped[0].is_url());
         assert_eq!(mapped[0].kind, "QR");
         assert!(!mapped[1].is_url());
+    }
+
+    #[test]
+    fn openable_barcode_url_trims_and_matches_https_only_policy() {
+        let make = |payload: &str| DetectedBarcode {
+            payload: payload.to_string(),
+            kind: "QR".to_string(),
+            normalized_bounds: LogicalRect::new(0.0, 0.0, 0.2, 0.2),
+        };
+        assert_eq!(
+            openable_barcode_url(&make("  https://example.com/path  ")).as_deref(),
+            Some("https://example.com/path")
+        );
+        assert_eq!(openable_barcode_url(&make("http://example.com")), None);
+        assert_eq!(openable_barcode_url(&make("HTTPS://example.com")), None);
+        assert_eq!(openable_barcode_url(&make("javascript:alert(1)")), None);
+    }
+
+    #[test]
+    fn resolve_save_format_respects_extension_and_default() {
+        assert_eq!(
+            resolve_save_format_for_path(std::path::Path::new("pin.jpg"), ImageExportFormat::Png),
+            ImageExportFormat::Jpeg
+        );
+        assert_eq!(
+            resolve_save_format_for_path(std::path::Path::new("pin.WEBP"), ImageExportFormat::Png),
+            ImageExportFormat::Webp
+        );
+        assert_eq!(
+            resolve_save_format_for_path(std::path::Path::new("pin.png"), ImageExportFormat::Jpeg),
+            ImageExportFormat::Png
+        );
+        assert_eq!(
+            resolve_save_format_for_path(std::path::Path::new("pin"), ImageExportFormat::Webp),
+            ImageExportFormat::Webp
+        );
     }
 }

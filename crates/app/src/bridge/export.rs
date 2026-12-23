@@ -1,13 +1,17 @@
 //! Clipboard copy, file dialogs, multi-format auto-save, readable timestamped
 //! filename formatting, and system notifications.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use apus_core::capture::{RecentCapture, RecentCaptureKind};
 use apus_core::coords::PhysicalSize;
-use apus_core::settings::{DEFAULT_FILENAME_TEMPLATE, ImageExportFormat, format_filename};
+use apus_core::settings::{
+    CaptureColorProfile, DEFAULT_FILENAME_TEMPLATE, ImageExportFormat, format_filename,
+};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::{
@@ -16,6 +20,65 @@ use nsh_core::prelude::{
 };
 
 use super::AppBridge;
+use crate::i18n::{fmt_notify_save_failed, fmt_notify_saved, strings};
+
+/// Maximum numbered suffix (`-2`..`-999`) tried before switching to a
+/// PID + nanosecond + sequence fallback filename.
+const MAX_COLLISION_SUFFIX: u32 = 999;
+
+static IN_FLIGHT_SAVE_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static SAVE_RESERVATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn in_flight_save_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    IN_FLIGHT_SAVE_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// RAII reservation keeping a destination path out of contention across
+/// concurrent auto-save calls until the background writer completes or fails.
+#[derive(Debug)]
+pub(super) struct SavePathReservation {
+    path: PathBuf,
+}
+
+impl SavePathReservation {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SavePathReservation {
+    fn drop(&mut self) {
+        let mut set = in_flight_save_paths()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.remove(&self.path);
+    }
+}
+
+/// RAII guard removing a temporary staging file if final atomic linking fails
+/// or the writer thread unwinds early.
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// Returns the UTC offset in seconds used when formatting local capture filenames.
 ///
@@ -46,22 +109,116 @@ fn current_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn unique_path_for_filename(dir: &Path, filename: String, ext: &str) -> PathBuf {
+fn current_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+pub(super) fn reserve_unique_path(dir: &Path, filename: &str, ext: &str) -> SavePathReservation {
+    reserve_unique_path_with_limit(dir, filename, ext, MAX_COLLISION_SUFFIX)
+}
+
+pub(super) fn reserve_unique_path_with_limit(
+    dir: &Path,
+    filename: &str,
+    ext: &str,
+    max_suffix: u32,
+) -> SavePathReservation {
     let ext = ext.trim_start_matches('.');
-    let first = dir.join(&filename);
-    if !first.exists() {
-        return first;
-    }
     let stem = filename
         .strip_suffix(&format!(".{ext}"))
-        .unwrap_or(&filename);
-    for n in 2_u32..=999 {
+        .unwrap_or(filename);
+
+    let mut set = in_flight_save_paths()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let first = dir.join(filename);
+    if !set.contains(&first) && !first.exists() {
+        set.insert(first.clone());
+        return SavePathReservation { path: first };
+    }
+
+    for n in 2_u32..=max_suffix {
         let candidate = dir.join(format!("{stem}-{n}.{ext}"));
-        if !candidate.exists() {
-            return candidate;
+        if !set.contains(&candidate) && !candidate.exists() {
+            set.insert(candidate.clone());
+            return SavePathReservation { path: candidate };
         }
     }
-    first
+
+    let pid = std::process::id();
+    let nanos = current_unix_nanos();
+    loop {
+        let seq = SAVE_RESERVATION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("{stem}-{pid}-{nanos}-{seq}.{ext}"));
+        if !set.contains(&candidate) && !candidate.exists() {
+            set.insert(candidate.clone());
+            return SavePathReservation { path: candidate };
+        }
+    }
+}
+
+/// Encodes `rgba` into a sibling temporary file and publishes it atomically at
+/// `dest` via `hard_link` so an existing file is never silently overwritten
+/// and no 0-byte placeholder is ever left behind on failure.
+fn write_image_no_overwrite(
+    format: ImageExportFormat,
+    rgba: &[u8],
+    size: PhysicalSize,
+    scale_factor: f64,
+    color_profile: CaptureColorProfile,
+    jpeg_quality: u8,
+    dest: &Path,
+) -> Result<(), String> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    let seq = SAVE_RESERVATION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".apus-save-{pid}-{seq}.tmp");
+    let tmp_path = parent.join(tmp_name);
+    let tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+    let encode_res = match format {
+        ImageExportFormat::Png => apus_platform::save_rgba_as_png_with_profile(
+            rgba,
+            size,
+            scale_factor,
+            color_profile,
+            &tmp_path,
+        ),
+        ImageExportFormat::Jpeg => {
+            apus_platform::save_rgba_as_jpeg(rgba, size, jpeg_quality, scale_factor, &tmp_path)
+        }
+        ImageExportFormat::Webp => {
+            apus_platform::save_rgba_as_webp(rgba, size, jpeg_quality, scale_factor, &tmp_path)
+        }
+    };
+    encode_res.map_err(|err| err.to_string())?;
+
+    // Atomically link tmp -> dest without overwriting any pre-existing file.
+    match std::fs::hard_link(&tmp_path, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            tmp_guard.disarm();
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(format!("destination already exists: {}", dest.display()))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            if dest.exists() {
+                return Err(format!("destination already exists: {}", dest.display()));
+            }
+            std::fs::rename(&tmp_path, dest).map_err(|rename_err| rename_err.to_string())?;
+            tmp_guard.disarm();
+            Ok(())
+        }
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 impl AppBridge {
@@ -75,10 +232,12 @@ impl AppBridge {
     }
 
     /// Shows a concise desktop notification via NSH when running in a real OS
-    /// session with an active reactive [`Owner`](nsh_core::prelude::Owner).
+    /// session with an active reactive [`Owner`](nsh_core::prelude::Owner) and
+    /// notification permission already granted.
     ///
-    /// Skips cleanly in headless tests or when notification permission is
-    /// denied/unavailable.
+    /// Never prompts for notification permission from background code; call
+    /// [`Self::request_notifications_if_default`] only from an explicit user
+    /// action such as toggling notifications ON in Preferences.
     pub fn notify(&self, id: &str, title: &str, body: &str) {
         self.notify_with_sound(id, title, body, true);
     }
@@ -89,12 +248,22 @@ impl AppBridge {
         }
         let notification = Notification::new(id, title, body).silent(silent);
         self.spawn_detached(async move {
-            let mut perm = notification_permission().await;
-            if perm == NotificationPermission::Default {
-                perm = request_notification_permission().await;
-            }
-            if perm == NotificationPermission::Granted {
+            if notification_permission().await == NotificationPermission::Granted {
                 let _ = show_notification(notification).await;
+            }
+        });
+    }
+
+    /// Requests OS notification permission if its current status is `Default`.
+    ///
+    /// Must only be invoked in response to an explicit user toggle ON in Preferences.
+    pub fn request_notifications_if_default(&self) {
+        if self.services.is_none() || try_os().is_none() || !self.owner.is_live() {
+            return;
+        }
+        self.spawn_detached(async move {
+            if notification_permission().await == NotificationPermission::Default {
+                let _ = request_notification_permission().await;
             }
         });
     }
@@ -112,6 +281,10 @@ impl AppBridge {
 
     /// Copies a raw straight RGBA8 image directly to the system clipboard with
     /// `pHYs` DPI metadata matching `scale_factor` (e.g. `144 DPI` at `2.0`).
+    ///
+    /// Returns `Err(String)` without emitting notifications because callers
+    /// invoke this on `blocking()` worker threads where UI notification APIs
+    /// are unavailable; callers should surface errors on the engine thread.
     pub fn copy_rgba_image_with_scale(
         &self,
         width: u32,
@@ -131,16 +304,7 @@ impl AppBridge {
                 scale_factor,
                 color_profile,
             )
-            .map_err(|err| {
-                let msg = err.to_string();
-                self.notify_with_sound(
-                    "apus.copy.error",
-                    "Apus",
-                    &format!("Failed to copy image: {msg}"),
-                    false,
-                );
-                msg
-            })
+            .map_err(|err| err.to_string())
     }
 
     /// Prompts the user for a destination path using NSH's native Save Dialog.
@@ -184,13 +348,19 @@ impl AppBridge {
         scale_factor: f64,
         rgba: Arc<[u8]>,
     ) -> PathBuf {
-        self.save_rgba_auto_with_format(prefix, ImageExportFormat::Png, size, scale_factor, rgba)
+        self.save_rgba_auto_with_format(
+            prefix,
+            Some(ImageExportFormat::Png),
+            size,
+            scale_factor,
+            rgba,
+        )
     }
 
     /// Resolves a unique path inside [`SharedSettings::save_directory`] using the
     /// user's configured `save_format`, `jpeg_quality`, and `filename_template`,
-    /// spawns off-thread encoding, records the entry in recent captures, and
-    /// returns the destination path immediately.
+    /// spawns off-thread encoding, records the entry in recent captures after the
+    /// write succeeds, and returns the destination path immediately.
     #[must_use]
     pub fn save_rgba_auto_image(
         &self,
@@ -199,62 +369,50 @@ impl AppBridge {
         scale_factor: f64,
         rgba: Arc<[u8]>,
     ) -> PathBuf {
-        let format = self.shared_settings.snapshot().save_format;
-        self.save_rgba_auto_with_format(prefix, format, size, scale_factor, rgba)
+        self.save_rgba_auto_with_format(prefix, None, size, scale_factor, rgba)
     }
 
     fn save_rgba_auto_with_format(
         &self,
         prefix: &str,
-        format: ImageExportFormat,
+        format_override: Option<ImageExportFormat>,
         size: PhysicalSize,
         scale_factor: f64,
         rgba: Arc<[u8]>,
     ) -> PathBuf {
+        // Snapshot settings and wall-clock time exactly once per save.
         let snapshot = self.shared_settings.snapshot();
+        let ts = current_unix_secs();
+        let format = format_override.unwrap_or(snapshot.save_format);
         let dir = self.shared_settings.save_directory();
         let ext = format.extension();
-        let filename = self.format_capture_filename(prefix, ext);
-        let path = unique_path_for_filename(&dir, filename, ext);
+        let filename = format_filename(
+            &snapshot.filename_template,
+            prefix,
+            ext,
+            ts,
+            local_utc_offset_secs(),
+        );
+        let reservation = reserve_unique_path(&dir, &filename, ext);
+        let path = reservation.path().to_path_buf();
         let path_str = path.to_string_lossy().into_owned();
         let color_profile = snapshot.color_profile;
         let jpeg_quality = snapshot.jpeg_quality;
         let notify_on_success = snapshot.save_notifications;
 
-        self.record_recent_capture(RecentCapture {
-            path: path_str.clone(),
-            kind: RecentCaptureKind::Screenshot,
-            timestamp_unix_secs: current_unix_secs(),
-            width: size.width,
-            height: size.height,
-        });
-
         let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let path_bg = path.clone();
         std::thread::spawn(move || {
-            let result = match format {
-                ImageExportFormat::Png => apus_platform::save_rgba_as_png_with_profile(
-                    &rgba,
-                    size,
-                    scale_factor,
-                    color_profile,
-                    &path_bg,
-                ),
-                ImageExportFormat::Jpeg => apus_platform::save_rgba_as_jpeg(
-                    &rgba,
-                    size,
-                    jpeg_quality,
-                    scale_factor,
-                    &path_bg,
-                ),
-                ImageExportFormat::Webp => apus_platform::save_rgba_as_webp(
-                    &rgba,
-                    size,
-                    jpeg_quality,
-                    scale_factor,
-                    &path_bg,
-                ),
-            };
+            let _reservation = reservation;
+            let result = write_image_no_overwrite(
+                format,
+                &rgba,
+                size,
+                scale_factor,
+                color_profile,
+                jpeg_quality,
+                &path_bg,
+            );
             match result {
                 Ok(()) => {
                     tracing::info!(
@@ -266,8 +424,7 @@ impl AppBridge {
                     );
                     let _ = tx.send(Ok(()));
                 }
-                Err(err) => {
-                    let msg = err.to_string();
+                Err(msg) => {
                     tracing::error!(
                         format = format.id(),
                         error = %msg,
@@ -279,7 +436,7 @@ impl AppBridge {
             }
         });
 
-        if self.services.is_some() && try_os().is_some() && self.owner.is_live() {
+        if self.owner.is_live() {
             let bridge = self.clone();
             let display_name = path
                 .file_name()
@@ -290,18 +447,33 @@ impl AppBridge {
                 let Ok(Ok(outcome)) = blocking(move || rx.recv()).await else {
                     return;
                 };
+                if !bridge.owner.is_live() {
+                    return;
+                }
+                let lang = bridge.current_language();
+                let t = strings(lang);
                 match outcome {
                     Ok(()) => {
+                        bridge.record_recent_capture(RecentCapture {
+                            path: path_str,
+                            kind: RecentCaptureKind::Screenshot,
+                            timestamp_unix_secs: ts,
+                            width: size.width,
+                            height: size.height,
+                        });
                         if notify_on_success {
-                            bridge.notify("apus.save.ok", "Apus", &format!("Saved {display_name}"));
+                            bridge.notify(
+                                "apus.save.ok",
+                                t.notify_title,
+                                &fmt_notify_saved(lang, &display_name),
+                            );
                         }
                     }
                     Err(msg) => {
-                        bridge.remove_recent_capture(&path_str);
                         bridge.notify_with_sound(
                             "apus.save.error",
-                            "Apus",
-                            &format!("Failed to save {display_name}: {msg}"),
+                            t.notify_title,
+                            &fmt_notify_save_failed(lang, &display_name, &msg),
                             false,
                         );
                     }

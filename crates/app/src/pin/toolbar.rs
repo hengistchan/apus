@@ -15,7 +15,26 @@ use crate::icons::{
     ICON_SAVE, ICON_SQUARE_DASHED, IconMask, stroke_icon_sized,
 };
 use crate::pin::PinController;
+use crate::pin::state::openable_barcode_url;
 use crate::theme::{SurfaceTheme, floating_capsule_shadow_for, metrics};
+
+/// Minimum pin width before the click-through unlock pill expands to show text.
+const UNLOCK_PILL_TEXT_MIN_W: f64 = 120.0;
+/// Minimum pin width required to show the bottom-right QR/barcode action pill.
+const QR_PILL_MIN_W: f64 = 180.0;
+/// Minimum pin height required to show the bottom-right QR/barcode action pill.
+const QR_PILL_MIN_H: f64 = 80.0;
+/// Bottom offset for [`pin_toast_badge`] when no QR pill is visible.
+const TOAST_BOTTOM_PX: f32 = 8.0;
+/// Bottom offset for [`pin_toast_badge`] when stacked cleanly above `pin-qr-pill`.
+const TOAST_BOTTOM_ABOVE_QR_PX: f32 = 44.0;
+
+/// Returns whether a Smart Pin of `(pin_w, pin_h)` has room to render the
+/// bottom-right QR/barcode pill without clipping or colliding with the toolbar.
+#[must_use]
+pub(super) const fn should_show_pin_qr_pill(pin_w: f64, pin_h: f64) -> bool {
+    pin_w >= QR_PILL_MIN_W && pin_h >= QR_PILL_MIN_H
+}
 
 /// Button size (`24×24px`) used in compact single-row / vertical pin toolbars.
 const COMPACT_BTN_SIZE: f32 = 24.0;
@@ -523,20 +542,28 @@ pub fn pin_click_through_unlock_pill(ctrl: PinController) -> AnyElement {
     let t = strings(lang);
     let live = ctrl.live_size.get();
     let current = ctrl.pin_state.get().current_size();
-    let pin_w = live.width.max(current.width);
-    let pin_h = live.height.max(current.height);
+    let pin_w = if live.width > 1.0 {
+        live.width
+    } else {
+        current.width
+    };
+    let pin_h = if live.height > 1.0 {
+        live.height
+    } else {
+        current.height
+    };
     let (edge_inset, _, _) = pin_inner_space(pin_w, pin_h);
+    let show_label = pin_w >= UNLOCK_PILL_TEXT_MIN_W;
 
-    let pill = view()
+    let mut pill = view()
         .test_id("pin-click-through-unlock")
         .pointer_events(PointerEvents::Auto)
         .window_drag(false)
         .cursor(Cursor::Pointer)
         .h(px(24.0))
-        .px(px(8.0))
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .justify_center()
         .rounded_full()
         .bg(rgba(theme.bg))
         .hover(move |s| s.bg(rgba(theme.hover_bg)))
@@ -552,13 +579,18 @@ pub fn pin_click_through_unlock_pill(ctrl: PinController) -> AnyElement {
             ICON_SQUARE_DASHED,
             12.0,
             theme.ink_strong,
-        ))
-        .child(
+        ));
+
+    if show_label {
+        pill = pill.px(px(8.0)).gap(px(5.0)).child(
             text(t.pin_click_through_unlock)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgba(theme.ink_strong)),
         );
+    } else {
+        pill = pill.w(px(24.0));
+    }
 
     view()
         .absolute()
@@ -581,9 +613,8 @@ pub fn pin_barcode_action_pill(
     let theme = ctrl.bridge.surface_theme();
     let lang = resolve_language(ctrl.bridge.settings_signal().get().language);
     let t = strings(lang);
-    let is_url = barcode.is_url();
-    let payload_for_copy = barcode.payload.clone();
-    let payload_for_open = barcode.payload.clone();
+    let open_url = openable_barcode_url(&barcode);
+    let payload_for_copy = barcode.payload;
     let summary = if extra_count > 0 {
         format!("{} (+{extra_count})", t.pin_qr_copy)
     } else {
@@ -630,7 +661,7 @@ pub fn pin_barcode_action_pill(
                 ),
         );
 
-    if is_url {
+    if let Some(trimmed_url) = open_url {
         pill = pill.child(
             view()
                 .test_id("pin-qr-open")
@@ -645,7 +676,7 @@ pub fn pin_barcode_action_pill(
                 .bg(rgba(theme.active_bg))
                 .hover(move |s| s.bg(rgba(theme.hover_bg)))
                 .active(move |s| s.bg(rgba(theme.press_bg)))
-                .on_press(move || ctrl_open.open_barcode_url(payload_for_open.clone()))
+                .on_press(move || ctrl_open.open_barcode_url(trimmed_url.clone()))
                 .child(stroke_icon_sized(
                     ICON_ARROW_UP_RIGHT,
                     12.0,
@@ -686,13 +717,19 @@ pub fn pin_barcode_action_pill(
         .into_element()
 }
 
-/// Renders the subtle transient toast badge in the bottom-left corner of the pin.
+/// Renders the subtle transient toast badge in the bottom-left corner of the pin,
+/// stacked cleanly above `pin-qr-pill` when barcodes are present.
 #[must_use]
-pub fn pin_toast_badge(message: String, theme: SurfaceTheme) -> AnyElement {
+pub fn pin_toast_badge(message: String, stack_above_qr: bool, theme: SurfaceTheme) -> AnyElement {
+    let bottom_px = if stack_above_qr {
+        TOAST_BOTTOM_ABOVE_QR_PX
+    } else {
+        TOAST_BOTTOM_PX
+    };
     view()
         .test_id("pin-toast-badge")
         .absolute()
-        .bottom(px(8.0))
+        .bottom(px(bottom_px))
         .left(px(8.0))
         .pointer_events(PointerEvents::None)
         .child(status_toast_pill(
@@ -748,5 +785,13 @@ mod tests {
             select_pin_toolbar_layout(48.0, 48.0, true),
             PinToolbarLayout::HorizontalPaged { max_slots: 1 }
         );
+    }
+
+    #[test]
+    fn qr_pill_visibility_threshold_guards_tiny_pins() {
+        assert!(!should_show_pin_qr_pill(179.0, 120.0));
+        assert!(!should_show_pin_qr_pill(240.0, 79.0));
+        assert!(should_show_pin_qr_pill(180.0, 80.0));
+        assert!(should_show_pin_qr_pill(320.0, 180.0));
     }
 }

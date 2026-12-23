@@ -1,5 +1,7 @@
 //! Scroll Capture and Screen Recording session lifecycle orchestration.
 
+use std::sync::atomic::Ordering;
+
 use apus_core::coords::{DisplayInfo, LogicalRect};
 use apus_core::image::RgbaImageData;
 use apus_core::recording::RecordingOptions;
@@ -21,6 +23,8 @@ impl AppBridge {
         region: LogicalRect,
         seed: Option<RgbaImageData>,
     ) -> u64 {
+        // Cancel any pending delayed capture so a stale timer never wipes this scroll session.
+        self.capture_delay_generation.fetch_add(1, Ordering::AcqRel);
         let id = self.alloc_id();
         self.locked_display.set(None);
         self.overlay_session.set(None);
@@ -58,6 +62,9 @@ impl AppBridge {
     /// Handles the global Record Screen shortcut: stops an active recording
     /// if one is running, otherwise enters recording region selection.
     pub fn trigger_record_shortcut(&self) {
+        if !self.owner.is_live() {
+            return;
+        }
         if let Some(active) = self.recording_session.get_untracked()
             && active.is_recording
         {
@@ -81,6 +88,8 @@ impl AppBridge {
         region: LogicalRect,
         options: RecordingOptions,
     ) -> u64 {
+        // Cancel any pending delayed capture so a stale timer never wipes this recording.
+        self.capture_delay_generation.fetch_add(1, Ordering::AcqRel);
         let id = self.alloc_id();
         self.overlay_session.set(None);
         self.recording_session.set(Some(RecordingSession {

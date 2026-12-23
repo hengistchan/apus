@@ -556,7 +556,12 @@ fn render_save_notifications_row(
             enabled,
             t.save_notifications_label,
             theme_sig,
-            move |checked| state_toggle.toggle_save_notifications(checked),
+            move |checked| {
+                state_toggle.toggle_save_notifications(checked);
+                if checked {
+                    state_toggle.bridge.request_notifications_if_default();
+                }
+            },
         ))
         .child(caption_text(t.save_notifications_desc, theme_sig))
         .into_element()

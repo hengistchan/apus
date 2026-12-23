@@ -230,10 +230,19 @@ pub struct Strings {
     pub pin_qr_open: &'static str,
     pub pin_qr_copied: &'static str,
     pub pin_qr_open_failed: &'static str,
+    pub barcode_dismiss_tip: &'static str,
+
+    // Notifications
+    pub notify_title: &'static str,
+    pub notify_pin_clipboard_image_unsupported: &'static str,
+    pub notify_pin_clipboard_text_unsupported: &'static str,
+    pub notify_clipboard_empty: &'static str,
+    pub notify_recent_missing: &'static str,
 
     // Tray menu
     pub tray_capture_area: &'static str,
     pub tray_record_screen: &'static str,
+    pub tray_recent_captures: &'static str,
     pub tray_preferences: &'static str,
     pub tray_check_updates: &'static str,
     pub tray_quit: &'static str,
@@ -461,9 +470,17 @@ const EN: Strings = Strings {
     pin_qr_open: "Open URL",
     pin_qr_copied: "Copied barcode",
     pin_qr_open_failed: "Could not open URL",
+    barcode_dismiss_tip: "Dismiss barcode",
+
+    notify_title: "Apus",
+    notify_pin_clipboard_image_unsupported: "Pinning images directly from the clipboard is not available yet.",
+    notify_pin_clipboard_text_unsupported: "Pinning text directly from the clipboard is not available yet.",
+    notify_clipboard_empty: "Clipboard is empty.",
+    notify_recent_missing: "File no longer exists and was removed from Recent Captures.",
 
     tray_capture_area: "Capture Area",
     tray_record_screen: "Record Screen",
+    tray_recent_captures: "Recent Captures",
     tray_preferences: "Preferences…",
     tray_check_updates: "Check for Updates…",
     tray_quit: "Quit Apus",
@@ -689,9 +706,17 @@ const ZH_CN: Strings = Strings {
     pin_qr_open: "打开链接",
     pin_qr_copied: "已复制码内容",
     pin_qr_open_failed: "无法打开链接",
+    barcode_dismiss_tip: "关闭二维码",
+
+    notify_title: "Apus",
+    notify_pin_clipboard_image_unsupported: "暂不支持直接从剪贴板贴图。",
+    notify_pin_clipboard_text_unsupported: "暂不支持直接从剪贴板贴入文字。",
+    notify_clipboard_empty: "剪贴板为空。",
+    notify_recent_missing: "文件已不存在，已从最近截图中移除。",
 
     tray_capture_area: "截取区域",
     tray_record_screen: "录制屏幕",
+    tray_recent_captures: "最近截图",
     tray_preferences: "偏好设置…",
     tray_check_updates: "检查更新…",
     tray_quit: "退出 Apus",
@@ -869,6 +894,33 @@ pub fn fmt_update_available(lang: ResolvedLanguage, tag: &str) -> String {
     match lang {
         ResolvedLanguage::En => format!("Update available ({tag})"),
         ResolvedLanguage::ZhCn => format!("有可用更新 ({tag})"),
+    }
+}
+
+/// Formats localized notification body when an image save succeeds.
+#[must_use]
+pub fn fmt_notify_saved(lang: ResolvedLanguage, name: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Saved {name}"),
+        ResolvedLanguage::ZhCn => format!("已保存 {name}"),
+    }
+}
+
+/// Formats localized notification body when an image save fails.
+#[must_use]
+pub fn fmt_notify_save_failed(lang: ResolvedLanguage, name: &str, err: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Failed to save {name}: {err}"),
+        ResolvedLanguage::ZhCn => format!("保存 {name} 失败：{err}"),
+    }
+}
+
+/// Formats localized notification body when opening a recent capture fails.
+#[must_use]
+pub fn fmt_notify_open_recent_failed(lang: ResolvedLanguage, name: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Could not open {name}"),
+        ResolvedLanguage::ZhCn => format!("无法打开 {name}"),
     }
 }
 
@@ -1109,8 +1161,21 @@ mod tests {
                 ("pin_qr_open", catalog.pin_qr_open),
                 ("pin_qr_copied", catalog.pin_qr_copied),
                 ("pin_qr_open_failed", catalog.pin_qr_open_failed),
+                ("barcode_dismiss_tip", catalog.barcode_dismiss_tip),
+                ("notify_title", catalog.notify_title),
+                (
+                    "notify_pin_clipboard_image_unsupported",
+                    catalog.notify_pin_clipboard_image_unsupported,
+                ),
+                (
+                    "notify_pin_clipboard_text_unsupported",
+                    catalog.notify_pin_clipboard_text_unsupported,
+                ),
+                ("notify_clipboard_empty", catalog.notify_clipboard_empty),
+                ("notify_recent_missing", catalog.notify_recent_missing),
                 ("tray_capture_area", catalog.tray_capture_area),
                 ("tray_record_screen", catalog.tray_record_screen),
+                ("tray_recent_captures", catalog.tray_recent_captures),
                 ("tray_preferences", catalog.tray_preferences),
                 ("tray_check_updates", catalog.tray_check_updates),
                 ("tray_quit", catalog.tray_quit),

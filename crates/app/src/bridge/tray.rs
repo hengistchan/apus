@@ -15,7 +15,23 @@ use nsh_core::prelude::{Owner, open_path, set_timeout};
 use super::AppBridge;
 use super::sessions::OverlayMode;
 use super::shortcuts::{ShortcutSuspensionGuard, hotkey_to_nsh_keystroke, tray_labels};
-use crate::i18n::{resolve_language, strings};
+use crate::i18n::{fmt_notify_open_recent_failed, resolve_language, strings};
+
+/// Maximum Unicode scalar values shown for a recent-capture filename in the tray submenu.
+pub(super) const MAX_RECENT_LABEL_CHARS: usize = 40;
+
+/// Truncates `name` to at most `max_chars` Unicode scalar values, appending a
+/// single ellipsis (`…`) when shortened so UTF-8 char boundaries are always respected.
+pub(super) fn truncate_tray_filename(name: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    let prefix: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
 
 impl AppBridge {
     /// Registers `capture_hotkey` and `record_hotkey` under a detached NSH
@@ -180,25 +196,51 @@ impl AppBridge {
             let recent_items: Vec<MenuItem> = recent
                 .into_iter()
                 .map(|entry| {
-                    let label = Path::new(&entry.path)
+                    let raw_name = Path::new(&entry.path)
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or(&entry.path)
                         .to_string();
+                    let label = truncate_tray_filename(&raw_name, MAX_RECENT_LABEL_CHARS);
+                    let display_name_for_err = label.clone();
                     let path_to_open = entry.path;
                     let bridge_open = self.clone();
                     MenuItem::new(label).on_select(move || {
+                        if !bridge_open.owner.is_live() {
+                            return;
+                        }
+                        if !Path::new(&path_to_open).exists() {
+                            bridge_open.remove_recent_capture(&path_to_open);
+                            let t = strings(bridge_open.current_language());
+                            bridge_open.notify(
+                                "apus.recent.missing",
+                                t.notify_title,
+                                t.notify_recent_missing,
+                            );
+                            return;
+                        }
                         let target = path_to_open.clone();
+                        let bridge_task = bridge_open.clone();
+                        let err_name = display_name_for_err.clone();
                         bridge_open.spawn_detached(async move {
                             if let Err(err) = open_path(target).await {
                                 tracing::warn!(error = %err, "failed to open recent capture");
+                                if bridge_task.owner.is_live() {
+                                    let lang = bridge_task.current_language();
+                                    let t = strings(lang);
+                                    bridge_task.notify(
+                                        "apus.recent.error",
+                                        t.notify_title,
+                                        &fmt_notify_open_recent_failed(lang, &err_name),
+                                    );
+                                }
                             }
                         });
                     })
                 })
                 .collect();
             menu.push(MenuItem::separator());
-            menu.push(MenuItem::submenu("Recent Captures", recent_items));
+            menu.push(MenuItem::submenu(t.tray_recent_captures, recent_items));
         }
 
         menu.push(MenuItem::separator());

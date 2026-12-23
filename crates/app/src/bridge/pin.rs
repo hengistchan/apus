@@ -18,6 +18,7 @@ use nsh_core::prelude::{
 use super::AppBridge;
 use super::sessions::PinEntry;
 use crate::diagnostics::{self, PinStuckOverlayReport};
+use crate::i18n::strings;
 
 impl AppBridge {
     /// Registers a live Smart Pin [`WindowRef`] for watchdog bounds probing.
@@ -194,14 +195,23 @@ impl AppBridge {
                         height = image.size.height.0,
                         "pin_from_clipboard found clipboard image; raw RGBA read not yet exposed in apus-platform"
                     );
+                } else {
+                    tracing::info!(
+                        target: "apus::pin",
+                        "pin_from_clipboard detected clipboard image; clipboard_image() returned None"
+                    );
+                }
+                if bridge.owner.is_live() {
+                    let t = strings(bridge.current_language());
                     bridge.notify(
                         "apus.pin.clipboard",
-                        "Apus",
-                        "Pinning images directly from the clipboard is not available yet.",
+                        t.notify_title,
+                        t.notify_pin_clipboard_image_unsupported,
                     );
-                    return;
                 }
-            } else if clipboard_has_text().await {
+                return;
+            }
+            if clipboard_has_text().await {
                 let text = clipboard_text().await;
                 if !text.trim().is_empty() {
                     tracing::info!(
@@ -209,11 +219,14 @@ impl AppBridge {
                         text_len = text.len(),
                         "pin_from_clipboard found clipboard text; text-card pinning not yet wired"
                     );
-                    bridge.notify(
-                        "apus.pin.clipboard",
-                        "Apus",
-                        "Pinning text directly from the clipboard is not available yet.",
-                    );
+                    if bridge.owner.is_live() {
+                        let t = strings(bridge.current_language());
+                        bridge.notify(
+                            "apus.pin.clipboard",
+                            t.notify_title,
+                            t.notify_pin_clipboard_text_unsupported,
+                        );
+                    }
                     return;
                 }
             }
@@ -221,7 +234,14 @@ impl AppBridge {
                 target: "apus::pin",
                 "pin_from_clipboard: clipboard contains no pinnable content"
             );
-            bridge.notify("apus.pin.clipboard", "Apus", "Clipboard is empty.");
+            if bridge.owner.is_live() {
+                let t = strings(bridge.current_language());
+                bridge.notify(
+                    "apus.pin.clipboard",
+                    t.notify_title,
+                    t.notify_clipboard_empty,
+                );
+            }
         });
     }
 
@@ -305,7 +325,7 @@ impl AppBridge {
             resident_mb = format_args!("{:.1}", mem.resident_mb),
             "pin_created"
         );
-        if was_empty && try_os().is_some() {
+        if was_empty && try_os().is_some() && self.owner.is_live() {
             self.sync_tray();
         }
         id
@@ -344,7 +364,7 @@ impl AppBridge {
                 resident_mb = format_args!("{:.1}", mem.resident_mb),
                 "pin_closed"
             );
-            if now_empty && try_os().is_some() {
+            if now_empty && try_os().is_some() && self.owner.is_live() {
                 self.sync_tray();
             }
             nsh_core::image::budget().clear();

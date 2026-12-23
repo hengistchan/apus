@@ -36,7 +36,7 @@ use nsh_core::prelude::{
 
 use self::toolbar::{
     pin_barcode_action_pill, pin_click_through_unlock_pill, pin_hover_trigger, pin_micro_toolbar,
-    pin_toast_badge,
+    pin_toast_badge, should_show_pin_qr_pill,
 };
 use crate::bridge::{AppBridge, PinEntry};
 use crate::theme::metrics;
@@ -189,6 +189,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     let ctrl_layout = ctrl.clone();
     let ctrl_toolbar = ctrl.clone();
     let ctrl_qr = ctrl.clone();
+    let ctrl_toast = ctrl.clone();
     let ctrl_ocr_down = ctrl.clone();
     let ctrl_ocr_move = ctrl.clone();
     let ctrl_ocr_up = ctrl;
@@ -340,9 +341,24 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         }
     });
 
-    // Detected QR code / barcode action pill (bottom-right).
+    // Detected QR code / barcode action pill (bottom-right), hidden on tiny pins.
     let qr_overlay = dynamic(move || {
         if click_through_sig.get() {
+            return view().into_element();
+        }
+        let live = ctrl_qr.live_size.get();
+        let current = ctrl_qr.pin_state.get().current_size();
+        let pin_w = if live.width > 1.0 {
+            live.width
+        } else {
+            current.width
+        };
+        let pin_h = if live.height > 1.0 {
+            live.height
+        } else {
+            current.height
+        };
+        if !should_show_pin_qr_pill(pin_w, pin_h) {
             return view().into_element();
         }
         let detected = barcodes_sig.get();
@@ -353,13 +369,27 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         pin_barcode_action_pill(ctrl_qr.clone(), primary, extra)
     });
 
-    // Subtle transient status toast badge (bottom-left).
+    // Subtle transient status toast badge (bottom-left), stacked above the QR pill when visible.
     let toast_overlay = dynamic(move || {
-        if let Some(message) = toast_sig.get() {
-            pin_toast_badge(message, bridge_toast.surface_theme())
+        let Some(message) = toast_sig.get() else {
+            return view().into_element();
+        };
+        let live = ctrl_toast.live_size.get();
+        let current = ctrl_toast.pin_state.get().current_size();
+        let pin_w = if live.width > 1.0 {
+            live.width
         } else {
-            view().into_element()
-        }
+            current.width
+        };
+        let pin_h = if live.height > 1.0 {
+            live.height
+        } else {
+            current.height
+        };
+        let stack_above_qr = !click_through_sig.get()
+            && should_show_pin_qr_pill(pin_w, pin_h)
+            && !barcodes_sig.get().is_empty();
+        pin_toast_badge(message, stack_above_qr, bridge_toast.surface_theme())
     });
 
     let pin_test_id = format!("apus-smart-pin-{}", entry.id);
@@ -1021,6 +1051,74 @@ mod tests {
         app_text.wait_for("id:pin-qr-pill")?;
         assert!(app_text.screen().matches("id:pin-qr-copy")?);
         assert!(!app_text.screen().matches("id:pin-qr-open")?);
+
+        // Plain http:// must NOT display Open URL (aligned with open_url_in_browser).
+        struct QrHttpFixture;
+        impl Component for QrHttpFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let entry = sample_pin_entry(53);
+                let ctrl = PinController::new(&entry, bridge, current_window());
+                let barcode = DetectedBarcode {
+                    payload: "http://example.com/insecure".to_string(),
+                    kind: "QR".to_string(),
+                    normalized_bounds: LogicalRect::new(0.1, 0.1, 0.4, 0.4),
+                };
+                view()
+                    .size_full()
+                    .child(pin_barcode_action_pill(ctrl, barcode, 0))
+            }
+        }
+
+        let mut cfg_http = EngineConfig::new(nsh_testing::windowed_root::<QrHttpFixture>());
+        cfg_http.viewport = size(px(280.0), px(120.0));
+        let mut app_http = nsh_testing::Headless::start(cfg_http)?;
+        app_http.wait_for("id:pin-qr-pill")?;
+        assert!(app_http.screen().matches("id:pin-qr-copy")?);
+        assert!(!app_http.screen().matches("id:pin-qr-open")?);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_narrow_pin_click_through_pill_collapses_to_icon_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct NarrowUnlockFixture;
+        impl Component for NarrowUnlockFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let entry = PinEntry {
+                    id: 61,
+                    rgba: Arc::from(vec![200_u8; 96 * 96 * 4]),
+                    pixel_size: PhysicalSize::new(96, 96),
+                    origin: LogicalPoint::new(100.0, 100.0),
+                    scale_factor: 1.0,
+                    state: PinState::new(LogicalSize::new(96.0, 96.0)),
+                };
+                let ctrl = PinController::new(&entry, bridge, current_window());
+                ctrl.click_through.set(true);
+                view()
+                    .size_full()
+                    .child(pin_click_through_unlock_pill(ctrl))
+            }
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<NarrowUnlockFixture>());
+        cfg.viewport = size(px(96.0), px(96.0));
+        let mut app = nsh_testing::Headless::start(cfg)?;
+        app.wait_for("id:pin-click-through-unlock")?;
+        assert!(!app.screen().matches("Interactive")?);
         Ok(())
     }
 
