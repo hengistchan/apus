@@ -28,6 +28,16 @@ pub const MAX_OCR_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum error message or text block length accepted in a single response.
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum cumulative response frame size (header + metadata + strings)
+/// accepted or emitted for a single OCR or barcode response (16 MiB).
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Fixed response frame header size (magic + status + count/length).
+const RESPONSE_HEADER_BYTES: usize = 9;
+
+/// Fixed per-entry metadata size for OCR block and barcode response entries.
+const RESPONSE_META_BYTES: usize = 40;
+
 /// Maximum number of OCR blocks accepted in a single response.
 const MAX_OCR_BLOCKS: usize = 65_536;
 
@@ -36,6 +46,34 @@ const MAX_BARCODE_RESULTS: usize = 1_024;
 
 /// Maximum length of a barcode symbology identifier string.
 const MAX_BARCODE_KIND_BYTES: usize = 256;
+
+/// Upper bound on initial `Vec::with_capacity` so a forged count on a
+/// truncated stream cannot preallocate megabytes before reads fail.
+const INITIAL_CAPACITY_CAP: usize = 256;
+
+fn add_response_bytes(
+    total: &mut usize,
+    additional: usize,
+    err_kind: io::ErrorKind,
+    context: &'static str,
+) -> io::Result<()> {
+    let next = total
+        .checked_add(additional)
+        .filter(|&n| n <= MAX_RESPONSE_BYTES)
+        .ok_or_else(|| io::Error::new(err_kind, context))?;
+    *total = next;
+    Ok(())
+}
+
+fn validate_bounds(x: f64, y: f64, width: f64, height: f64) -> io::Result<LogicalRect> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worker returned non-finite bounding box",
+        ));
+    }
+    Ok(LogicalRect::new(x, y, width, height))
+}
 
 /// Operation requested from the isolated `--vision-worker` subprocess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,13 +233,35 @@ pub fn write_response<W: Write>(
     writer: &mut W,
     result: &Result<Vec<OcrBlock>, String>,
 ) -> io::Result<()> {
-    let mut header = [0u8; 9];
+    let mut header = [0u8; RESPONSE_HEADER_BYTES];
     header[0..4].copy_from_slice(&RESP_MAGIC);
     match result {
         Ok(blocks) => {
+            if blocks.len() > MAX_OCR_BLOCKS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "OCR block count exceeds limit",
+                ));
+            }
             let count = u32::try_from(blocks.len()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "OCR block count exceeds u32")
             })?;
+            let mut total_bytes = RESPONSE_HEADER_BYTES;
+            for block in blocks {
+                let text_len = block.text.len();
+                if text_len > MAX_TEXT_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "OCR text block exceeds limit",
+                    ));
+                }
+                add_response_bytes(
+                    &mut total_bytes,
+                    RESPONSE_META_BYTES.saturating_add(text_len),
+                    io::ErrorKind::InvalidInput,
+                    "OCR response exceeds maximum frame size",
+                )?;
+            }
             header[4] = STATUS_OK;
             header[5..9].copy_from_slice(&count.to_le_bytes());
             writer.write_all(&header)?;
@@ -210,7 +270,7 @@ pub fn write_response<W: Write>(
                 let text_len = u32::try_from(text_bytes.len()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "OCR text exceeds u32")
                 })?;
-                let mut meta = [0u8; 40];
+                let mut meta = [0u8; RESPONSE_META_BYTES];
                 meta[0..4].copy_from_slice(&block.confidence.to_le_bytes());
                 meta[4..12].copy_from_slice(&block.normalized_bounds.x.to_le_bytes());
                 meta[12..20].copy_from_slice(&block.normalized_bounds.y.to_le_bytes());
@@ -236,7 +296,7 @@ pub fn write_response<W: Write>(
 
 /// Reads a framed OCR response from `reader`.
 pub fn read_response<R: Read>(reader: &mut R) -> io::Result<Result<Vec<OcrBlock>, PlatformError>> {
-    let mut header = [0u8; 9];
+    let mut header = [0u8; RESPONSE_HEADER_BYTES];
     reader.read_exact(&mut header)?;
     if header[0..4] != RESP_MAGIC {
         return Err(io::Error::new(
@@ -255,11 +315,18 @@ pub fn read_response<R: Read>(reader: &mut R) -> io::Result<Result<Vec<OcrBlock>
                     "OCR worker block count exceeds limit",
                 ));
             }
-            let mut blocks = Vec::with_capacity(count_or_len);
-            let mut meta = [0u8; 40];
+            let mut total_bytes = RESPONSE_HEADER_BYTES;
+            let mut blocks = Vec::with_capacity(count_or_len.min(INITIAL_CAPACITY_CAP));
+            let mut meta = [0u8; RESPONSE_META_BYTES];
             for _ in 0..count_or_len {
                 reader.read_exact(&mut meta)?;
                 let confidence = f32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]);
+                if !confidence.is_finite() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "OCR worker returned non-finite confidence",
+                    ));
+                }
                 let x = f64::from_le_bytes([
                     meta[4], meta[5], meta[6], meta[7], meta[8], meta[9], meta[10], meta[11],
                 ]);
@@ -272,6 +339,7 @@ pub fn read_response<R: Read>(reader: &mut R) -> io::Result<Result<Vec<OcrBlock>
                 let height = f64::from_le_bytes([
                     meta[28], meta[29], meta[30], meta[31], meta[32], meta[33], meta[34], meta[35],
                 ]);
+                let normalized_bounds = validate_bounds(x, y, width, height)?;
                 let text_len =
                     u32::from_le_bytes([meta[36], meta[37], meta[38], meta[39]]) as usize;
                 if text_len > MAX_TEXT_BYTES {
@@ -280,6 +348,18 @@ pub fn read_response<R: Read>(reader: &mut R) -> io::Result<Result<Vec<OcrBlock>
                         "OCR worker text block exceeds limit",
                     ));
                 }
+                let entry_bytes = RESPONSE_META_BYTES.checked_add(text_len).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "OCR worker response size overflow",
+                    )
+                })?;
+                add_response_bytes(
+                    &mut total_bytes,
+                    entry_bytes,
+                    io::ErrorKind::InvalidData,
+                    "OCR worker response exceeds maximum frame size",
+                )?;
                 let mut text_buf = vec![0u8; text_len];
                 reader.read_exact(&mut text_buf)?;
                 let text = String::from_utf8(text_buf).map_err(|_| {
@@ -290,7 +370,7 @@ pub fn read_response<R: Read>(reader: &mut R) -> io::Result<Result<Vec<OcrBlock>
                 })?;
                 blocks.push(OcrBlock {
                     text,
-                    normalized_bounds: LogicalRect::new(x, y, width, height),
+                    normalized_bounds,
                     confidence,
                 });
             }
@@ -320,13 +400,48 @@ pub fn write_barcode_response<W: Write>(
     writer: &mut W,
     result: &Result<Vec<BarcodeDetection>, String>,
 ) -> io::Result<()> {
-    let mut header = [0u8; 9];
+    let mut header = [0u8; RESPONSE_HEADER_BYTES];
     header[0..4].copy_from_slice(&BARCODE_RESP_MAGIC);
     match result {
         Ok(barcodes) => {
+            if barcodes.len() > MAX_BARCODE_RESULTS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "barcode count exceeds limit",
+                ));
+            }
             let count = u32::try_from(barcodes.len()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "barcode count exceeds u32")
             })?;
+            let mut total_bytes = RESPONSE_HEADER_BYTES;
+            for item in barcodes {
+                let kind_len = item.kind.len();
+                let payload_len = item.payload.len();
+                if kind_len > MAX_BARCODE_KIND_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "barcode kind exceeds limit",
+                    ));
+                }
+                if payload_len > MAX_TEXT_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "barcode payload exceeds limit",
+                    ));
+                }
+                let entry_bytes = RESPONSE_META_BYTES
+                    .checked_add(kind_len)
+                    .and_then(|n| n.checked_add(payload_len))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "barcode response overflow")
+                    })?;
+                add_response_bytes(
+                    &mut total_bytes,
+                    entry_bytes,
+                    io::ErrorKind::InvalidInput,
+                    "barcode response exceeds maximum frame size",
+                )?;
+            }
             header[4] = STATUS_OK;
             header[5..9].copy_from_slice(&count.to_le_bytes());
             writer.write_all(&header)?;
@@ -339,7 +454,7 @@ pub fn write_barcode_response<W: Write>(
                 let payload_len = u32::try_from(payload_bytes.len()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "barcode payload exceeds u32")
                 })?;
-                let mut meta = [0u8; 40];
+                let mut meta = [0u8; RESPONSE_META_BYTES];
                 meta[0..8].copy_from_slice(&item.normalized_bounds.x.to_le_bytes());
                 meta[8..16].copy_from_slice(&item.normalized_bounds.y.to_le_bytes());
                 meta[16..24].copy_from_slice(&item.normalized_bounds.width.to_le_bytes());
@@ -368,7 +483,7 @@ pub fn write_barcode_response<W: Write>(
 pub fn read_barcode_response<R: Read>(
     reader: &mut R,
 ) -> io::Result<Result<Vec<BarcodeDetection>, PlatformError>> {
-    let mut header = [0u8; 9];
+    let mut header = [0u8; RESPONSE_HEADER_BYTES];
     reader.read_exact(&mut header)?;
     if header[0..4] != BARCODE_RESP_MAGIC {
         return Err(io::Error::new(
@@ -387,8 +502,9 @@ pub fn read_barcode_response<R: Read>(
                     "barcode worker result count exceeds limit",
                 ));
             }
-            let mut results = Vec::with_capacity(count_or_len);
-            let mut meta = [0u8; 40];
+            let mut total_bytes = RESPONSE_HEADER_BYTES;
+            let mut results = Vec::with_capacity(count_or_len.min(INITIAL_CAPACITY_CAP));
+            let mut meta = [0u8; RESPONSE_META_BYTES];
             for _ in 0..count_or_len {
                 reader.read_exact(&mut meta)?;
                 let x = f64::from_le_bytes([
@@ -403,6 +519,7 @@ pub fn read_barcode_response<R: Read>(
                 let height = f64::from_le_bytes([
                     meta[24], meta[25], meta[26], meta[27], meta[28], meta[29], meta[30], meta[31],
                 ]);
+                let normalized_bounds = validate_bounds(x, y, width, height)?;
                 let kind_len =
                     u32::from_le_bytes([meta[32], meta[33], meta[34], meta[35]]) as usize;
                 let payload_len =
@@ -413,6 +530,21 @@ pub fn read_barcode_response<R: Read>(
                         "barcode worker field exceeds limit",
                     ));
                 }
+                let entry_bytes = RESPONSE_META_BYTES
+                    .checked_add(kind_len)
+                    .and_then(|n| n.checked_add(payload_len))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "barcode worker response size overflow",
+                        )
+                    })?;
+                add_response_bytes(
+                    &mut total_bytes,
+                    entry_bytes,
+                    io::ErrorKind::InvalidData,
+                    "barcode worker response exceeds maximum frame size",
+                )?;
                 let mut kind_buf = vec![0u8; kind_len];
                 reader.read_exact(&mut kind_buf)?;
                 let kind = String::from_utf8(kind_buf).map_err(|_| {
@@ -432,7 +564,7 @@ pub fn read_barcode_response<R: Read>(
                 results.push(BarcodeDetection {
                     payload,
                     kind,
-                    normalized_bounds: LogicalRect::new(x, y, width, height),
+                    normalized_bounds,
                 });
             }
             Ok(Ok(results))
@@ -702,5 +834,220 @@ mod tests {
         bad_kind.extend_from_slice(&((MAX_BARCODE_KIND_BYTES as u32) + 1).to_le_bytes());
         bad_kind.extend_from_slice(&0u32.to_le_bytes());
         assert!(read_barcode_response(&mut Cursor::new(bad_kind)).is_err());
+    }
+
+    #[test]
+    fn ocr_response_enforces_cumulative_byte_budget_on_read_and_write() {
+        let chunk = "a".repeat(MAX_TEXT_BYTES);
+        let blocks: Vec<OcrBlock> = (0..4)
+            .map(|_| OcrBlock {
+                text: chunk.clone(),
+                normalized_bounds: LogicalRect::new(0.0, 0.0, 1.0, 1.0),
+                confidence: 0.9,
+            })
+            .collect();
+
+        // 4 * 4 MiB + header/metadata exceeds MAX_RESPONSE_BYTES (16 MiB).
+        let mut out = Vec::new();
+        let write_err = write_response(&mut out, &Ok(blocks));
+        assert_eq!(
+            write_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert!(out.is_empty(), "header must not be written when cap fails");
+
+        // Build a raw frame exceeding MAX_RESPONSE_BYTES and confirm reader rejects
+        // with InvalidData before allocating the overflowing block.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&RESP_MAGIC);
+        raw.push(STATUS_OK);
+        raw.extend_from_slice(&5u32.to_le_bytes());
+        for i in 0..5 {
+            let mut meta = [0u8; RESPONSE_META_BYTES];
+            meta[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+            meta[36..40].copy_from_slice(&(MAX_TEXT_BYTES as u32).to_le_bytes());
+            raw.extend_from_slice(&meta);
+            if i < 4 {
+                raw.extend(std::iter::repeat_n(b'x', MAX_TEXT_BYTES));
+            }
+        }
+        let read_err = read_response(&mut Cursor::new(raw));
+        assert_eq!(
+            read_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+    }
+
+    #[test]
+    fn barcode_response_enforces_cumulative_byte_budget_on_read_and_write() {
+        let chunk = "b".repeat(MAX_TEXT_BYTES);
+        let items: Vec<BarcodeDetection> = (0..4)
+            .map(|_| BarcodeDetection {
+                payload: chunk.clone(),
+                kind: "QR".to_string(),
+                normalized_bounds: LogicalRect::new(0.0, 0.0, 1.0, 1.0),
+            })
+            .collect();
+
+        let mut out = Vec::new();
+        let write_err = write_barcode_response(&mut out, &Ok(items));
+        assert_eq!(
+            write_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert!(out.is_empty(), "header must not be written when cap fails");
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&BARCODE_RESP_MAGIC);
+        raw.push(STATUS_OK);
+        raw.extend_from_slice(&5u32.to_le_bytes());
+        for i in 0..5 {
+            let mut meta = [0u8; RESPONSE_META_BYTES];
+            meta[32..36].copy_from_slice(&2u32.to_le_bytes()); // kind "QR"
+            meta[36..40].copy_from_slice(&(MAX_TEXT_BYTES as u32).to_le_bytes());
+            raw.extend_from_slice(&meta);
+            if i < 4 {
+                raw.extend_from_slice(b"QR");
+                raw.extend(std::iter::repeat_n(b'y', MAX_TEXT_BYTES));
+            }
+        }
+        let read_err = read_barcode_response(&mut Cursor::new(raw));
+        assert_eq!(
+            read_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+    }
+
+    #[test]
+    fn writers_enforce_count_and_field_caps() {
+        let too_many_blocks: Vec<OcrBlock> = (0..=MAX_OCR_BLOCKS)
+            .map(|_| OcrBlock {
+                text: String::new(),
+                normalized_bounds: LogicalRect::new(0.0, 0.0, 0.0, 0.0),
+                confidence: 1.0,
+            })
+            .collect();
+        let mut buf = Vec::new();
+        assert_eq!(
+            write_response(&mut buf, &Ok(too_many_blocks))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert!(buf.is_empty());
+
+        let oversized_text = vec![OcrBlock {
+            text: "a".repeat(MAX_TEXT_BYTES + 1),
+            normalized_bounds: LogicalRect::new(0.0, 0.0, 1.0, 1.0),
+            confidence: 1.0,
+        }];
+        assert_eq!(
+            write_response(&mut buf, &Ok(oversized_text))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert!(buf.is_empty());
+
+        let too_many_barcodes: Vec<BarcodeDetection> = (0..=MAX_BARCODE_RESULTS)
+            .map(|_| BarcodeDetection {
+                payload: "ok".to_string(),
+                kind: "QR".to_string(),
+                normalized_bounds: LogicalRect::new(0.0, 0.0, 1.0, 1.0),
+            })
+            .collect();
+        assert_eq!(
+            write_barcode_response(&mut buf, &Ok(too_many_barcodes))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert!(buf.is_empty());
+
+        let oversized_kind = vec![BarcodeDetection {
+            payload: "ok".to_string(),
+            kind: "K".repeat(MAX_BARCODE_KIND_BYTES + 1),
+            normalized_bounds: LogicalRect::new(0.0, 0.0, 1.0, 1.0),
+        }];
+        assert_eq!(
+            write_barcode_response(&mut buf, &Ok(oversized_kind))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert!(buf.is_empty());
+
+        let oversized_payload = vec![BarcodeDetection {
+            payload: "p".repeat(MAX_TEXT_BYTES + 1),
+            kind: "QR".to_string(),
+            normalized_bounds: LogicalRect::new(0.0, 0.0, 1.0, 1.0),
+        }];
+        assert_eq!(
+            write_barcode_response(&mut buf, &Ok(oversized_payload))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn readers_reject_non_finite_floats() {
+        let ocr_cases = [
+            (f32::NAN, [0.0, 0.0, 1.0, 1.0]),
+            (f32::INFINITY, [0.0, 0.0, 1.0, 1.0]),
+            (f32::NEG_INFINITY, [0.0, 0.0, 1.0, 1.0]),
+            (0.9, [f64::NAN, 0.0, 1.0, 1.0]),
+            (0.9, [0.0, f64::INFINITY, 1.0, 1.0]),
+            (0.9, [0.0, 0.0, f64::NEG_INFINITY, 1.0]),
+            (0.9, [0.0, 0.0, 1.0, f64::NAN]),
+        ];
+        for (conf, [x, y, w, h]) in ocr_cases {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&RESP_MAGIC);
+            raw.push(STATUS_OK);
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            let mut meta = [0u8; RESPONSE_META_BYTES];
+            meta[0..4].copy_from_slice(&conf.to_le_bytes());
+            meta[4..12].copy_from_slice(&x.to_le_bytes());
+            meta[12..20].copy_from_slice(&y.to_le_bytes());
+            meta[20..28].copy_from_slice(&w.to_le_bytes());
+            meta[28..36].copy_from_slice(&h.to_le_bytes());
+            meta[36..40].copy_from_slice(&0u32.to_le_bytes());
+            raw.extend_from_slice(&meta);
+            let res = read_response(&mut Cursor::new(raw));
+            assert_eq!(
+                res.err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData),
+                "expected InvalidData for OCR ({conf}, [{x}, {y}, {w}, {h}])"
+            );
+        }
+
+        let barcode_cases = [
+            [f64::NAN, 0.0, 1.0, 1.0],
+            [0.0, f64::INFINITY, 1.0, 1.0],
+            [0.0, 0.0, f64::NEG_INFINITY, 1.0],
+            [0.0, 0.0, 1.0, f64::NAN],
+        ];
+        for [x, y, w, h] in barcode_cases {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&BARCODE_RESP_MAGIC);
+            raw.push(STATUS_OK);
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            let mut meta = [0u8; RESPONSE_META_BYTES];
+            meta[0..8].copy_from_slice(&x.to_le_bytes());
+            meta[8..16].copy_from_slice(&y.to_le_bytes());
+            meta[16..24].copy_from_slice(&w.to_le_bytes());
+            meta[24..32].copy_from_slice(&h.to_le_bytes());
+            meta[32..36].copy_from_slice(&0u32.to_le_bytes());
+            meta[36..40].copy_from_slice(&0u32.to_le_bytes());
+            raw.extend_from_slice(&meta);
+            let res = read_barcode_response(&mut Cursor::new(raw));
+            assert_eq!(
+                res.err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData),
+                "expected InvalidData for barcode [{x}, {y}, {w}, {h}]"
+            );
+        }
     }
 }

@@ -10,13 +10,14 @@
 //! returned to macOS rather than staying resident in the main process.
 
 use std::ffi::c_char;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter};
 use std::os::fd::FromRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use apus_core::coords::PhysicalSize;
 use apus_core::ocr::vision_normalized_to_top_left;
@@ -54,6 +55,47 @@ const WORKER_IDLE_TIMEOUT_MS: i32 = 25_000;
 
 static WORKER_ENABLED: AtomicBool = AtomicBool::new(false);
 static WORKER_CLIENT: OnceLock<Mutex<Option<WorkerHandle>>> = OnceLock::new();
+static STARTUP_EXE_IDENTITY: OnceLock<Option<ExeIdentity>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExeIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl ExeIdentity {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+fn capture_exe_identity() -> Option<ExeIdentity> {
+    let exe = std::env::current_exe().ok()?;
+    let meta = fs::metadata(exe).ok()?;
+    Some(ExeIdentity::from_metadata(&meta))
+}
+
+fn verify_exe_identity(
+    expected: Option<ExeIdentity>,
+    actual: Option<ExeIdentity>,
+) -> io::Result<()> {
+    if let Some(expected) = expected
+        && actual != Some(expected)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vision worker executable changed on disk; restart Apus to resume OCR",
+        ));
+    }
+    Ok(())
+}
 
 #[repr(C)]
 struct PollFd {
@@ -81,6 +123,12 @@ struct WorkerHandle {
 impl WorkerHandle {
     fn spawn() -> io::Result<Self> {
         let exe = std::env::current_exe()?;
+        let expected = *STARTUP_EXE_IDENTITY.get_or_init(capture_exe_identity);
+        let actual = fs::metadata(&exe)
+            .ok()
+            .map(|meta| ExeIdentity::from_metadata(&meta));
+        verify_exe_identity(expected, actual)?;
+
         let mut child = Command::new(exe)
             .arg(VISION_WORKER_FLAG)
             .stdin(Stdio::piped())
@@ -147,6 +195,7 @@ pub fn enable_vision_worker_subprocess() {
     if std::env::var_os("APUS_OCR_IN_PROCESS").is_some() {
         return;
     }
+    let _ = STARTUP_EXE_IDENTITY.get_or_init(capture_exe_identity);
     WORKER_ENABLED.store(true, Ordering::Release);
 }
 
@@ -247,27 +296,58 @@ fn poll_stdin_ready(timeout_ms: i32) -> bool {
     }
 }
 
-fn with_vision_worker<T, F>(op_name: &str, mut f: F) -> Option<Result<T, PlatformError>>
+fn run_with_worker_policy<H, T, S, A, D, F>(
+    slot: &mut Option<H>,
+    op_name: &str,
+    mut spawn: S,
+    mut is_alive: A,
+    mut shutdown: D,
+    mut call: F,
+) -> Option<Result<T, PlatformError>>
 where
-    F: FnMut(&mut WorkerHandle) -> io::Result<Result<T, PlatformError>>,
+    S: FnMut() -> io::Result<H>,
+    A: FnMut(&mut H) -> bool,
+    D: FnMut(H),
+    F: FnMut(&mut H) -> io::Result<Result<T, PlatformError>>,
 {
-    let lock = WORKER_CLIENT.get_or_init(|| Mutex::new(None));
-    let mut guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut saw_worker_failure = false;
 
     for attempt in 0..2 {
-        let needs_spawn = match guard.as_mut() {
-            Some(handle) => !handle.is_alive(),
+        let mut spawned_this_attempt = false;
+        let needs_spawn = match slot.as_mut() {
+            Some(handle) => !is_alive(handle),
             None => true,
         };
         if needs_spawn {
-            if let Some(stale) = guard.take() {
-                stale.shutdown();
+            if let Some(stale) = slot.take() {
+                shutdown(stale);
             }
-            match WorkerHandle::spawn() {
-                Ok(handle) => *guard = Some(handle),
+            match spawn() {
+                Ok(handle) => {
+                    *slot = Some(handle);
+                    spawned_this_attempt = true;
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    tracing::warn!(
+                        op = op_name,
+                        error = %err,
+                        "--vision-worker binary mismatch; refusing to spawn or fall back in-process"
+                    );
+                    return Some(Err(PlatformError::Backend(format!(
+                        "vision worker unavailable ({op_name}): {err}"
+                    ))));
+                }
                 Err(err) => {
+                    if saw_worker_failure {
+                        tracing::warn!(
+                            op = op_name,
+                            error = %err,
+                            "failed to respawn --vision-worker after crash; refusing in-process fallback"
+                        );
+                        return Some(Err(PlatformError::Backend(format!(
+                            "vision worker failed to respawn ({op_name}): {err}"
+                        ))));
+                    }
                     tracing::warn!(
                         op = op_name,
                         error = %err,
@@ -278,8 +358,8 @@ where
             }
         }
 
-        if let Some(handle) = guard.as_mut() {
-            match f(handle) {
+        if let Some(handle) = slot.as_mut() {
+            match call(handle) {
                 Ok(result) => return Some(result),
                 Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
                     tracing::debug!(
@@ -289,26 +369,72 @@ where
                     );
                     return None;
                 }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    tracing::warn!(
+                        op = op_name,
+                        attempt,
+                        error = %err,
+                        "--vision-worker returned invalid or mismatched protocol frame; terminating worker without retry or in-process fallback"
+                    );
+                    if let Some(broken) = slot.take() {
+                        shutdown(broken);
+                    }
+                    return Some(Err(PlatformError::Backend(format!(
+                        "vision worker protocol error ({op_name}): {err}"
+                    ))));
+                }
                 Err(err) => {
+                    if let Some(broken) = slot.take() {
+                        shutdown(broken);
+                    }
+                    // Retry once only if a previously alive worker exited mid-call
+                    // (e.g. idle-timeout race); never retry a freshly spawned worker
+                    // or fall back to in-process Vision after a crash.
+                    if spawned_this_attempt || attempt == 1 {
+                        tracing::warn!(
+                            op = op_name,
+                            attempt,
+                            error = %err,
+                            "--vision-worker failed; refusing in-process Vision fallback to preserve crash isolation"
+                        );
+                        return Some(Err(PlatformError::Backend(format!(
+                            "vision worker failed ({op_name}): {err}"
+                        ))));
+                    }
+                    saw_worker_failure = true;
                     tracing::debug!(
                         op = op_name,
                         attempt,
                         error = %err,
-                        "--vision-worker IPC failed; recycling worker"
+                        "--vision-worker IPC failed on reused worker; recycling once"
                     );
-                    if let Some(broken) = guard.take() {
-                        broken.shutdown();
-                    }
                 }
             }
         }
     }
 
-    tracing::warn!(
-        op = op_name,
-        "--vision-worker failed after retry; falling back to in-process Vision"
-    );
-    None
+    Some(Err(PlatformError::Backend(format!(
+        "vision worker failed ({op_name})"
+    ))))
+}
+
+fn with_vision_worker<T, F>(op_name: &str, f: F) -> Option<Result<T, PlatformError>>
+where
+    F: FnMut(&mut WorkerHandle) -> io::Result<Result<T, PlatformError>>,
+{
+    let lock = WORKER_CLIENT.get_or_init(|| Mutex::new(None));
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    run_with_worker_policy(
+        &mut *guard,
+        op_name,
+        WorkerHandle::spawn,
+        WorkerHandle::is_alive,
+        WorkerHandle::shutdown,
+        f,
+    )
 }
 
 fn recognize_via_worker(
@@ -386,6 +512,30 @@ fn normalize_symbology_name(raw: &str) -> String {
         .to_string()
 }
 
+fn sanitize_barcode_payload(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|&ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .collect();
+    if cleaned.trim().is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 fn detect_barcodes_rgba_in_process(
     rgba: &[u8],
     size: PhysicalSize,
@@ -429,10 +579,9 @@ fn detect_barcodes_rgba_in_process(
             let Some(payload_ns) = (unsafe { obs.payloadStringValue() }) else {
                 continue;
             };
-            let payload = payload_ns.to_string();
-            if payload.is_empty() {
+            let Some(payload) = sanitize_barcode_payload(&payload_ns.to_string()) else {
                 continue;
-            }
+            };
             // SAFETY: `symbology()` returns the observation's symbology identifier string.
             let kind = normalize_symbology_name(&unsafe { obs.symbology() }.to_string());
             // SAFETY: `boundingBox()` returns the normalized bottom-left CGRect in `[0, 1]`.
@@ -628,6 +777,223 @@ fn render_prewarm_glyph_rgba() -> (Vec<u8>, PhysicalSize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_barcode_payload_strips_controls_bidi_and_skips_blank() {
+        assert_eq!(sanitize_barcode_payload(""), None);
+        assert_eq!(sanitize_barcode_payload("   \t\n\r  "), None);
+        assert_eq!(
+            sanitize_barcode_payload("\u{200b}\u{202e}\u{2066}\u{feff}\x00\x1b"),
+            None
+        );
+        assert_eq!(sanitize_barcode_payload("  \u{200f}\u{202a}  "), None);
+        assert_eq!(
+            sanitize_barcode_payload("https://example.com/\u{202e}a\x07b\u{200b}\u{feff}\n"),
+            Some("https://example.com/ab".to_string())
+        );
+        assert_eq!(
+            sanitize_barcode_payload("Wi-Fi Name 123"),
+            Some("Wi-Fi Name 123".to_string())
+        );
+        // Ensure all characters in the specified bidi/format ranges are removed.
+        for ch in ('\u{200b}'..='\u{200f}')
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(std::iter::once('\u{feff}'))
+        {
+            let input = format!("a{ch}b");
+            assert_eq!(
+                sanitize_barcode_payload(&input),
+                Some("ab".to_string()),
+                "failed to strip U+{:04X}",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn verify_exe_identity_detects_in_place_replacement() {
+        let base = ExeIdentity {
+            dev: 1,
+            ino: 42,
+            len: 1024,
+            modified: None,
+        };
+        assert!(verify_exe_identity(Some(base), Some(base)).is_ok());
+        assert!(verify_exe_identity(None, Some(base)).is_ok());
+
+        let replaced = ExeIdentity { ino: 43, ..base };
+        assert_eq!(
+            verify_exe_identity(Some(base), Some(replaced))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(
+            verify_exe_identity(Some(base), None)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+    }
+
+    #[test]
+    fn worker_policy_preserves_crash_isolation_and_no_invalid_data_retry() {
+        // 1. Spawn failure on attempt 0 allows in-process fallback (None).
+        let mut slot: Option<u32> = None;
+        let res = run_with_worker_policy(
+            &mut slot,
+            "ocr",
+            || Err(io::Error::new(io::ErrorKind::NotFound, "no binary")),
+            |_| true,
+            |_| {},
+            |_| Ok(Ok(1usize)),
+        );
+        assert!(res.is_none());
+
+        // 2. Binary mismatch (InvalidData on spawn) fails cleanly without fallback.
+        let mut slot: Option<u32> = None;
+        let mut spawns = 0;
+        let res = run_with_worker_policy(
+            &mut slot,
+            "ocr",
+            || {
+                spawns += 1;
+                Err(io::Error::new(io::ErrorKind::InvalidData, "exe replaced"))
+            },
+            |_| true,
+            |_| {},
+            |_| Ok(Ok(1usize)),
+        );
+        assert_eq!(spawns, 1);
+        assert!(matches!(res, Some(Err(PlatformError::Backend(_)))));
+
+        // 3. InvalidInput skips IPC without recycling or retrying.
+        let mut slot: Option<u32> = Some(1);
+        let mut shutdowns = 0;
+        let mut calls = 0;
+        let res: Option<Result<usize, PlatformError>> = run_with_worker_policy(
+            &mut slot,
+            "ocr",
+            || panic!("should not spawn"),
+            |_| true,
+            |_| shutdowns += 1,
+            |_| {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "too large"))
+            },
+        );
+        assert!(res.is_none());
+        assert_eq!(calls, 1);
+        assert_eq!(shutdowns, 0);
+        assert_eq!(slot, Some(1));
+
+        // 4. InvalidData response terminates worker with zero retry and zero fallback.
+        let mut slot: Option<u32> = Some(2);
+        let mut shutdowns = 0;
+        let mut calls = 0;
+        let res: Option<Result<usize, PlatformError>> = run_with_worker_policy(
+            &mut slot,
+            "ocr",
+            || panic!("must not retry on InvalidData"),
+            |_| true,
+            |_| shutdowns += 1,
+            |_| {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"))
+            },
+        );
+        assert!(matches!(res, Some(Err(PlatformError::Backend(_)))));
+        assert_eq!(calls, 1);
+        assert_eq!(shutdowns, 1);
+        assert_eq!(slot, None);
+
+        // 5. Crash on freshly spawned worker does NOT retry or fall back in-process.
+        let mut slot: Option<u32> = None;
+        let mut spawns = 0;
+        let mut calls = 0;
+        let mut shutdowns = 0;
+        let res: Option<Result<usize, PlatformError>> = run_with_worker_policy(
+            &mut slot,
+            "barcode",
+            || {
+                spawns += 1;
+                Ok(spawns)
+            },
+            |_| true,
+            |_| shutdowns += 1,
+            |_| {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "sigsegv"))
+            },
+        );
+        assert!(matches!(res, Some(Err(PlatformError::Backend(_)))));
+        assert_eq!(spawns, 1);
+        assert_eq!(calls, 1);
+        assert_eq!(shutdowns, 1);
+        assert_eq!(slot, None);
+
+        // 6. Crash on reused worker retries once; if fresh worker also crashes,
+        //    returns Err without falling back in-process.
+        let mut slot: Option<u32> = Some(10);
+        let mut spawns = 0;
+        let mut calls = 0;
+        let mut shutdowns = 0;
+        let res: Option<Result<usize, PlatformError>> = run_with_worker_policy(
+            &mut slot,
+            "ocr",
+            || {
+                spawns += 1;
+                Ok(20 + spawns)
+            },
+            |_| true,
+            |_| shutdowns += 1,
+            |_| {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "crashed"))
+            },
+        );
+        assert!(matches!(res, Some(Err(PlatformError::Backend(_)))));
+        assert_eq!(spawns, 1);
+        assert_eq!(calls, 2);
+        assert_eq!(shutdowns, 2);
+        assert_eq!(slot, None);
+
+        // 7. Crash on reused worker followed by respawn failure returns Err (no fallback).
+        let mut slot: Option<u32> = Some(30);
+        let res: Option<Result<usize, PlatformError>> = run_with_worker_policy(
+            &mut slot,
+            "ocr",
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            |_| true,
+            |_| {},
+            |_| Err(io::Error::new(io::ErrorKind::BrokenPipe, "crashed")),
+        );
+        assert!(matches!(res, Some(Err(PlatformError::Backend(_)))));
+        assert_eq!(slot, None);
+
+        // 8. Crash on reused worker (e.g. idle exit race) succeeds when respawn works.
+        let mut slot: Option<u32> = Some(40);
+        let mut calls = 0;
+        let res = run_with_worker_policy(
+            &mut slot,
+            "ocr",
+            || Ok(41),
+            |_| true,
+            |_| {},
+            |id| {
+                calls += 1;
+                if *id == 40 {
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "idle exit"))
+                } else {
+                    Ok(Ok(99usize))
+                }
+            },
+        );
+        assert!(matches!(res, Some(Ok(99))));
+        assert_eq!(calls, 2);
+        assert_eq!(slot, Some(41));
+    }
 
     #[test]
     fn vision_ocr_handles_empty_and_blank_rgba_buffers_without_error() {
