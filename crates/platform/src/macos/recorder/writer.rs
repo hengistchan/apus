@@ -51,6 +51,8 @@ const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
 const K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN: u32 = 1 << 1;
 const K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
+const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
+const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
 
 /// Maximum bytes copied onto the stack per mic callback when computing RMS level.
 const MIC_METER_MAX_BYTES: usize = 4_096;
@@ -70,7 +72,9 @@ struct PauseTracker {
     session_start_pts_ns: Option<i64>,
     last_video_pts_ns: Option<i64>,
     last_sys_audio_pts_ns: Option<i64>,
+    last_sys_audio_end_pts_ns: Option<i64>,
     last_mic_pts_ns: Option<i64>,
+    last_mic_end_pts_ns: Option<i64>,
 }
 
 impl PauseTracker {
@@ -109,24 +113,49 @@ impl PauseTracker {
         {
             return false;
         }
-        let prev = match track {
-            MediaTrack::Video => self.last_video_pts_ns,
-            MediaTrack::SysAudio => self.last_sys_audio_pts_ns,
-            MediaTrack::Microphone => self.last_mic_pts_ns,
+        let (prev_pts, prev_end) = match track {
+            MediaTrack::Video => (self.last_video_pts_ns, None),
+            MediaTrack::SysAudio => (self.last_sys_audio_pts_ns, self.last_sys_audio_end_pts_ns),
+            MediaTrack::Microphone => (self.last_mic_pts_ns, self.last_mic_end_pts_ns),
         };
-        prev.is_none_or(|p| adjusted_pts_ns > p)
+        if prev_pts.is_some_and(|p| adjusted_pts_ns <= p) {
+            return false;
+        }
+        prev_end.is_none_or(|end| adjusted_pts_ns >= end)
     }
 
-    fn record_written(&mut self, track: MediaTrack, adjusted_pts_ns: i64) {
-        if track == MediaTrack::Video && self.session_start_pts_ns.is_none() {
-            self.session_start_pts_ns = Some(adjusted_pts_ns);
+    fn record_session_start(&mut self, start_pts_ns: i64) {
+        if self.session_start_pts_ns.is_none() {
+            self.session_start_pts_ns = Some(start_pts_ns);
         }
-        let slot = match track {
-            MediaTrack::Video => &mut self.last_video_pts_ns,
-            MediaTrack::SysAudio => &mut self.last_sys_audio_pts_ns,
-            MediaTrack::Microphone => &mut self.last_mic_pts_ns,
+    }
+
+    fn record_written(
+        &mut self,
+        track: MediaTrack,
+        adjusted_pts_ns: i64,
+        duration_ns: Option<i64>,
+    ) {
+        if track == MediaTrack::Video {
+            self.record_session_start(adjusted_pts_ns);
+        }
+        let (pts_slot, end_slot) = match track {
+            MediaTrack::Video => (&mut self.last_video_pts_ns, None),
+            MediaTrack::SysAudio => (
+                &mut self.last_sys_audio_pts_ns,
+                Some(&mut self.last_sys_audio_end_pts_ns),
+            ),
+            MediaTrack::Microphone => (
+                &mut self.last_mic_pts_ns,
+                Some(&mut self.last_mic_end_pts_ns),
+            ),
         };
-        *slot = Some(adjusted_pts_ns);
+        *pts_slot = Some(adjusted_pts_ns);
+        if let Some(end_slot) = end_slot {
+            *end_slot = duration_ns
+                .filter(|&d| d > 0)
+                .map(|d| adjusted_pts_ns.saturating_add(d));
+        }
     }
 }
 
@@ -156,6 +185,14 @@ fn subtract_ns_from_cmtime(time: CMTime, offset_ns: i64) -> CMTime {
         flags: time.flags,
         epoch: time.epoch,
     }
+}
+
+fn validated_timing_count(actual: isize, capacity: usize) -> Option<usize> {
+    if actual <= 0 {
+        return None;
+    }
+    let count = usize::try_from(actual).ok()?;
+    (count <= capacity).then_some(count)
 }
 
 /// Returns a shallow copy of `sample_buffer` with PTS (and valid DTS) shifted
@@ -197,10 +234,10 @@ unsafe fn shift_sample_buffer_timing(
     let fill_status = unsafe {
         sample_buffer.sample_timing_info_array(needed, timings.as_mut_ptr(), &mut actual)
     };
-    if fill_status != 0 || actual <= 0 {
+    if fill_status != 0 {
         return None;
     }
-    let actual_count = usize::try_from(actual).ok()?.min(timings.len());
+    let actual_count = validated_timing_count(actual, timings.len())?;
     for entry in &mut timings[..actual_count] {
         entry.presentationTimeStamp =
             subtract_ns_from_cmtime(entry.presentationTimeStamp, offset_ns);
@@ -210,12 +247,12 @@ unsafe fn shift_sample_buffer_timing(
     }
 
     let mut out_ptr: *mut CMSampleBuffer = std::ptr::null_mut();
-    // SAFETY: `timings[..actual_count]` holds valid timing entries and `out_ptr` is non-null.
+    // SAFETY: `actual_count <= timings.len()`, `timings[..actual_count]` holds valid timing entries, and `out_ptr` is non-null.
     let copy_status = unsafe {
         CMSampleBuffer::create_copy_with_new_timing(
             None,
             sample_buffer,
-            actual,
+            actual_count as isize,
             timings.as_ptr(),
             NonNull::from(&mut out_ptr),
         )
@@ -240,20 +277,42 @@ fn classify_pcm_format(
     format_id: u32,
     format_flags: u32,
     bits_per_channel: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
 ) -> Option<PcmSampleFormat> {
-    if format_id != K_AUDIO_FORMAT_LINEAR_PCM {
+    if format_id != K_AUDIO_FORMAT_LINEAR_PCM || channels_per_frame == 0 {
+        return None;
+    }
+    let is_packed = (format_flags & K_AUDIO_FORMAT_FLAG_IS_PACKED) != 0;
+    if !is_packed {
+        return None;
+    }
+    let is_non_interleaved = (format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
+    // Non-interleaved multi-channel buffers store separate channel planes; reject
+    // them so the meter never silently reads only channel 0.
+    if is_non_interleaved && channels_per_frame > 1 {
         return None;
     }
     let is_float = (format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) != 0;
     let is_signed_int = (format_flags & K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER) != 0;
     let is_big_endian = (format_flags & K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN) != 0;
-    match (is_float, is_signed_int, bits_per_channel, is_big_endian) {
-        (true, _, 32, false) => Some(PcmSampleFormat::Float32Le),
-        (true, _, 32, true) => Some(PcmSampleFormat::Float32Be),
-        (false, true, 16, false) => Some(PcmSampleFormat::Int16Le),
-        (false, true, 16, true) => Some(PcmSampleFormat::Int16Be),
-        _ => None,
+    let format = match (is_float, is_signed_int, bits_per_channel, is_big_endian) {
+        (true, _, 32, false) => PcmSampleFormat::Float32Le,
+        (true, _, 32, true) => PcmSampleFormat::Float32Be,
+        (false, true, 16, false) => PcmSampleFormat::Int16Le,
+        (false, true, 16, true) => PcmSampleFormat::Int16Be,
+        _ => return None,
+    };
+    let sample_bytes = bits_per_channel / 8;
+    let expected_bytes_per_frame = if is_non_interleaved {
+        sample_bytes
+    } else {
+        sample_bytes.checked_mul(channels_per_frame)?
+    };
+    if bytes_per_frame != expected_bytes_per_frame {
+        return None;
     }
+    Some(format)
 }
 
 fn compute_pcm_rms_level(bytes: &[u8], format: PcmSampleFormat) -> f32 {
@@ -309,11 +368,23 @@ unsafe fn compute_sample_buffer_mic_level(sample_buffer: &CMSampleBuffer) -> f32
         return 0.0;
     }
     // SAFETY: `asbd_ptr` is non-null and owned by the retained `fmt_desc`.
-    let (format_id, format_flags, bits_per_channel) = unsafe {
+    let (format_id, format_flags, bits_per_channel, bytes_per_frame, channels_per_frame) = unsafe {
         let asbd = &*asbd_ptr;
-        (asbd.mFormatID, asbd.mFormatFlags, asbd.mBitsPerChannel)
+        (
+            asbd.mFormatID,
+            asbd.mFormatFlags,
+            asbd.mBitsPerChannel,
+            asbd.mBytesPerFrame,
+            asbd.mChannelsPerFrame,
+        )
     };
-    let Some(pcm_fmt) = classify_pcm_format(format_id, format_flags, bits_per_channel) else {
+    let Some(pcm_fmt) = classify_pcm_format(
+        format_id,
+        format_flags,
+        bits_per_channel,
+        bytes_per_frame,
+        channels_per_frame,
+    ) else {
         return 0.0;
     };
 
@@ -332,13 +403,29 @@ unsafe fn compute_sample_buffer_mic_level(sample_buffer: &CMSampleBuffer) -> f32
         return 0.0;
     }
     let mut scratch = [0u8; MIC_METER_MAX_BYTES];
-    // SAFETY: `scratch` holds at least `copy_len` writable bytes and `copy_len <= total_len`.
-    let status =
-        unsafe { block_buf.copy_data_bytes(0, copy_len, NonNull::from(&mut scratch[0]).cast()) };
+    let dst = NonNull::from(&mut scratch[..copy_len]).cast();
+    // SAFETY: `dst` covers the full writable `scratch[..copy_len]` slice and `copy_len <= total_len`.
+    let status = unsafe { block_buf.copy_data_bytes(0, copy_len, dst) };
     if status != 0 {
         return 0.0;
     }
     compute_pcm_rms_level(&scratch[..copy_len], pcm_fmt)
+}
+
+fn store_mic_level_if_active(
+    stopped: &AtomicBool,
+    pause_tracker: &Mutex<PauseTracker>,
+    mic_level: &AtomicU32,
+    level: f32,
+) {
+    // Hold `pause_tracker` across the paused check and store so a preempted
+    // callback cannot overwrite the `0.0` written by `pause()`.
+    if let Ok(tracker) = pause_tracker.lock()
+        && !tracker.paused
+        && !stopped.load(Ordering::Acquire)
+    {
+        mic_level.store(level.to_bits(), Ordering::Release);
+    }
 }
 
 /// Computes a crisp high-bitrate target (bps) scaled by pixel rate and codec
@@ -399,17 +486,24 @@ impl WriterDelegateIvars {
         }
         let shifted = if offset_ns > 0 {
             // SAFETY: `sample_buffer` is valid for the duration of this callback.
-            unsafe { shift_sample_buffer_timing(sample_buffer, offset_ns) }
+            let Some(buf) = (unsafe { shift_sample_buffer_timing(sample_buffer, offset_ns) })
+            else {
+                self.dropped_audio_samples.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            Some(buf)
         } else {
             None
         };
         let to_append = shifted.as_deref().unwrap_or(sample_buffer);
+        // SAFETY: `duration` is a read-only getter on a valid `CMSampleBuffer`.
+        let duration_ns = cmtime_to_ns(unsafe { CMSampleBuffer::duration(to_append) });
         // SAFETY: Serialized on `com.apus.mp4-writer`.
         if unsafe { input.appendSampleBuffer(to_append) } {
             if let Some(adj_ns) = adjusted_pts_ns
                 && let Ok(mut tracker) = self.pause_tracker.lock()
             {
-                tracker.record_written(track, adj_ns);
+                tracker.record_written(track, adj_ns, duration_ns);
             }
         } else {
             self.dropped_audio_samples.fetch_add(1, Ordering::Relaxed);
@@ -472,8 +566,18 @@ define_class!(
                             {
                                 return;
                             }
+                            if !ivars.video_input.isReadyForMoreMediaData() {
+                                ivars.dropped_video_frames.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
                             let shifted = if offset_ns > 0 {
-                                shift_sample_buffer_timing(sample_buffer, offset_ns)
+                                let Some(buf) =
+                                    shift_sample_buffer_timing(sample_buffer, offset_ns)
+                                else {
+                                    ivars.dropped_video_frames.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                };
+                                Some(buf)
                             } else {
                                 None
                             };
@@ -481,15 +585,18 @@ define_class!(
                             let session_pts = CMSampleBuffer::presentation_time_stamp(to_append);
                             if !ivars.session_started.swap(true, Ordering::AcqRel) {
                                 ivars.writer.startSessionAtSourceTime(session_pts);
+                                if let Some(start_ns) = cmtime_to_ns(session_pts)
+                                    && let Ok(mut tracker) = ivars.pause_tracker.lock()
+                                {
+                                    tracker.record_session_start(start_ns);
+                                }
                             }
-                            if ivars.video_input.isReadyForMoreMediaData()
-                                && ivars.video_input.appendSampleBuffer(to_append)
-                            {
+                            if ivars.video_input.appendSampleBuffer(to_append) {
                                 ivars.written_video_frames.fetch_add(1, Ordering::Relaxed);
                                 if let Some(adj_ns) = adjusted_pts_ns
                                     && let Ok(mut tracker) = ivars.pause_tracker.lock()
                                 {
-                                    tracker.record_written(MediaTrack::Video, adj_ns);
+                                    tracker.record_written(MediaTrack::Video, adj_ns, None);
                                 }
                             } else {
                                 ivars.dropped_video_frames.fetch_add(1, Ordering::Relaxed);
@@ -507,7 +614,12 @@ define_class!(
                         }
                         SCStreamOutputType::Microphone => {
                             let level = compute_sample_buffer_mic_level(sample_buffer);
-                            ivars.mic_level.store(level.to_bits(), Ordering::Release);
+                            store_mic_level_if_active(
+                                &ivars.stopped,
+                                &ivars.pause_tracker,
+                                &ivars.mic_level,
+                                level,
+                            );
                             if let Some(ref input) = ivars.mic_input {
                                 ivars.append_audio_sample(
                                     MediaTrack::Microphone,
@@ -1305,7 +1417,7 @@ mod tests {
         assert_eq!(tracker.snapshot(), (false, 0));
 
         // Multiple pause/resume cycles after session starts accumulate cleanly.
-        tracker.record_written(MediaTrack::Video, 1_000_000_000);
+        tracker.record_written(MediaTrack::Video, 1_000_000_000, None);
         assert!(tracker.pause(t0 + Duration::from_secs(1)));
         assert!(tracker.resume(t0 + Duration::from_secs(3), true));
         assert_eq!(tracker.snapshot(), (false, 2_000_000_000));
@@ -1318,7 +1430,7 @@ mod tests {
     #[test]
     fn pause_tracker_enforces_monotonic_pts_and_session_start() {
         let mut tracker = PauseTracker::default();
-        tracker.record_written(MediaTrack::Video, 500_000_000);
+        tracker.record_written(MediaTrack::Video, 500_000_000, None);
         assert!(!tracker.can_accept(MediaTrack::Video, 500_000_000));
         assert!(!tracker.can_accept(MediaTrack::Video, 499_999_999));
         assert!(tracker.can_accept(MediaTrack::Video, 516_666_667));
@@ -1326,10 +1438,66 @@ mod tests {
         // Audio earlier than video session start is rejected.
         assert!(!tracker.can_accept(MediaTrack::SysAudio, 499_000_000));
         assert!(tracker.can_accept(MediaTrack::SysAudio, 500_000_000));
-        tracker.record_written(MediaTrack::SysAudio, 500_000_000);
+        tracker.record_written(MediaTrack::SysAudio, 500_000_000, Some(20_000_000));
+        // Overlapping audio buffer inside previous frame duration is rejected.
         assert!(!tracker.can_accept(MediaTrack::SysAudio, 500_000_000));
+        assert!(!tracker.can_accept(MediaTrack::SysAudio, 519_999_999));
+        // Contiguous buffer starting at previous end PTS is accepted.
+        assert!(tracker.can_accept(MediaTrack::SysAudio, 520_000_000));
+        // Missing/zero duration clears the previous end-time bound.
+        tracker.record_written(MediaTrack::SysAudio, 520_000_000, None);
+        assert!(tracker.can_accept(MediaTrack::SysAudio, 521_000_000));
+
         // Microphone track is tracked independently of system audio.
         assert!(tracker.can_accept(MediaTrack::Microphone, 500_000_000));
+        tracker.record_written(MediaTrack::Microphone, 500_000_000, Some(10_000_000));
+        assert!(!tracker.can_accept(MediaTrack::Microphone, 505_000_000));
+        assert!(tracker.can_accept(MediaTrack::Microphone, 510_000_000));
+    }
+
+    #[test]
+    fn pause_tracker_record_session_start_gates_audio_without_advancing_video_pts() {
+        let mut tracker = PauseTracker::default();
+        tracker.record_session_start(1_000_000_000);
+        // Subsequent call does not overwrite the initial session start.
+        tracker.record_session_start(2_000_000_000);
+        assert!(!tracker.can_accept(MediaTrack::SysAudio, 999_999_999));
+        assert!(tracker.can_accept(MediaTrack::SysAudio, 1_000_000_000));
+        // First frame retry remains allowed when only session start was latched.
+        assert!(tracker.can_accept(MediaTrack::Video, 1_000_000_000));
+    }
+
+    #[test]
+    fn validated_timing_count_rejects_out_of_bounds_counts() {
+        assert_eq!(validated_timing_count(0, 4), None);
+        assert_eq!(validated_timing_count(-1, 4), None);
+        assert_eq!(validated_timing_count(1, 4), Some(1));
+        assert_eq!(validated_timing_count(4, 4), Some(4));
+        assert_eq!(validated_timing_count(5, 4), None);
+    }
+
+    #[test]
+    fn store_mic_level_if_active_respects_paused_and_stopped_states() {
+        let stopped = AtomicBool::new(false);
+        let pause_tracker = Mutex::new(PauseTracker::default());
+        let mic_level = AtomicU32::new(0.0f32.to_bits());
+
+        store_mic_level_if_active(&stopped, &pause_tracker, &mic_level, 0.75);
+        assert_eq!(f32::from_bits(mic_level.load(Ordering::Acquire)), 0.75);
+
+        if let Ok(mut tracker) = pause_tracker.lock() {
+            tracker.pause(Instant::now());
+            mic_level.store(0.0f32.to_bits(), Ordering::Release);
+        }
+        store_mic_level_if_active(&stopped, &pause_tracker, &mic_level, 0.9);
+        assert_eq!(f32::from_bits(mic_level.load(Ordering::Acquire)), 0.0);
+
+        if let Ok(mut tracker) = pause_tracker.lock() {
+            tracker.resume(Instant::now(), true);
+        }
+        stopped.store(true, Ordering::Release);
+        store_mic_level_if_active(&stopped, &pause_tracker, &mic_level, 0.5);
+        assert_eq!(f32::from_bits(mic_level.load(Ordering::Acquire)), 0.0);
     }
 
     #[test]
@@ -1370,37 +1538,124 @@ mod tests {
     #[test]
     fn pcm_format_classification_and_rms_computation() {
         assert_eq!(
-            classify_pcm_format(K_AUDIO_FORMAT_LINEAR_PCM, K_AUDIO_FORMAT_FLAG_IS_FLOAT, 32),
+            classify_pcm_format(
+                K_AUDIO_FORMAT_LINEAR_PCM,
+                K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                32,
+                8,
+                2
+            ),
             Some(PcmSampleFormat::Float32Le)
         );
         assert_eq!(
             classify_pcm_format(
                 K_AUDIO_FORMAT_LINEAR_PCM,
-                K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN,
-                32
+                K_AUDIO_FORMAT_FLAG_IS_FLOAT
+                    | K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN
+                    | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                32,
+                4,
+                1
             ),
             Some(PcmSampleFormat::Float32Be)
         );
         assert_eq!(
             classify_pcm_format(
                 K_AUDIO_FORMAT_LINEAR_PCM,
-                K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER,
-                16
+                K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                16,
+                4,
+                2
             ),
             Some(PcmSampleFormat::Int16Le)
         );
         assert_eq!(
             classify_pcm_format(
                 K_AUDIO_FORMAT_LINEAR_PCM,
-                K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER | K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN,
-                16
+                K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER
+                    | K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN
+                    | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                16,
+                2,
+                1
             ),
             Some(PcmSampleFormat::Int16Be)
         );
-        // Compressed AAC or unsupported bit depths return None.
-        assert_eq!(classify_pcm_format(K_AUDIO_FORMAT_MPEG4_AAC, 0, 16), None);
+        // Mono non-interleaved packed PCM has all samples in one contiguous buffer.
         assert_eq!(
-            classify_pcm_format(K_AUDIO_FORMAT_LINEAR_PCM, K_AUDIO_FORMAT_FLAG_IS_FLOAT, 24),
+            classify_pcm_format(
+                K_AUDIO_FORMAT_LINEAR_PCM,
+                K_AUDIO_FORMAT_FLAG_IS_FLOAT
+                    | K_AUDIO_FORMAT_FLAG_IS_PACKED
+                    | K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED,
+                32,
+                4,
+                1
+            ),
+            Some(PcmSampleFormat::Float32Le)
+        );
+        // Reject unpacked, padded stride, zero channels, and multi-channel non-interleaved.
+        assert_eq!(
+            classify_pcm_format(
+                K_AUDIO_FORMAT_LINEAR_PCM,
+                K_AUDIO_FORMAT_FLAG_IS_FLOAT,
+                32,
+                4,
+                1
+            ),
+            None
+        );
+        assert_eq!(
+            classify_pcm_format(
+                K_AUDIO_FORMAT_LINEAR_PCM,
+                K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                32,
+                12,
+                2
+            ),
+            None
+        );
+        assert_eq!(
+            classify_pcm_format(
+                K_AUDIO_FORMAT_LINEAR_PCM,
+                K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                32,
+                4,
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            classify_pcm_format(
+                K_AUDIO_FORMAT_LINEAR_PCM,
+                K_AUDIO_FORMAT_FLAG_IS_FLOAT
+                    | K_AUDIO_FORMAT_FLAG_IS_PACKED
+                    | K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED,
+                32,
+                4,
+                2
+            ),
+            None
+        );
+        // Compressed AAC or unsupported bit depths return None.
+        assert_eq!(
+            classify_pcm_format(
+                K_AUDIO_FORMAT_MPEG4_AAC,
+                K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                16,
+                4,
+                2
+            ),
+            None
+        );
+        assert_eq!(
+            classify_pcm_format(
+                K_AUDIO_FORMAT_LINEAR_PCM,
+                K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                24,
+                6,
+                2
+            ),
             None
         );
 
