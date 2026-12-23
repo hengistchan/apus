@@ -20,7 +20,7 @@ use apus_core::window::WindowSnapshot;
 use apus_platform::CapturedFrame;
 use nsh_core::prelude::{Cursor, Owner, Signal, SignalEquals, signal, signal_with, spawn, timer};
 
-use super::blur_preview::{BlurPreviewState, BlurPreviewTexture};
+use super::blur_preview::{BlurPreviewLayer, BlurPreviewState, BlurPreviewTexture};
 use crate::bridge::{AppBridge, OverlayMode};
 use crate::i18n::fmt_copied_hex;
 
@@ -115,7 +115,7 @@ pub(super) struct OcrCacheEntry {
 pub struct OverlayController {
     /// Window-root NSH [`Owner`] so tasks spawned from `dynamic` toolbar
     /// callbacks survive toolbar reruns and cancel cleanly when the overlay closes.
-    owner: Owner,
+    pub(super) owner: Owner,
     /// Global app bridge (settings, platform services, cross-window actions).
     pub bridge: AppBridge,
     /// Screenshot vs. Screen Recording region selection mode.
@@ -160,7 +160,9 @@ pub struct OverlayController {
     pub(super) shift_held: Signal<bool>,
     /// Last raw pointer position recorded while dragging a draft annotation.
     pub(super) draft_last_point: Arc<Mutex<Option<LogicalPoint>>>,
-    /// Live GPU/CPU-composited Mosaic & Gaussian Blur preview texture.
+    /// Cached persistent layers for disjoint committed Mosaic / Blur clusters.
+    pub(super) blur_committed_layers: Signal<Vec<BlurPreviewLayer>>,
+    /// Live GPU/CPU-composited Mosaic & Gaussian Blur preview texture for the active draft cluster.
     pub(super) blur_preview: Signal<Option<BlurPreviewTexture>>,
     /// Coalescing state for background blur preview updates.
     pub(super) blur_state: Arc<Mutex<BlurPreviewState>>,
@@ -221,6 +223,7 @@ impl OverlayController {
             ocr_seq: Arc::new(AtomicU64::new(0)),
             shift_held: signal(false),
             draft_last_point: Arc::new(Mutex::new(None)),
+            blur_committed_layers: signal(Vec::new()),
             blur_preview: signal(None),
             blur_state: Arc::new(Mutex::new(BlurPreviewState::default())),
             recording_options: signal(settings.recording_options),

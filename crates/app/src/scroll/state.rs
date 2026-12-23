@@ -23,6 +23,7 @@ pub struct ScrollHudState {
     pub(crate) stitched_size: Signal<PhysicalSize>,
     pub(crate) frame_count: Signal<usize>,
     pub(crate) last_mismatch: Signal<bool>,
+    pub(crate) last_edge_top: Signal<bool>,
     pub(crate) preview_src: Signal<Option<ImageSrc>>,
     pub(crate) preview_size: Signal<PhysicalSize>,
     pub(crate) exporting: Signal<bool>,
@@ -44,6 +45,7 @@ impl ScrollHudState {
             stitched_size: signal(PhysicalSize::new(0, 0)),
             frame_count: signal(0),
             last_mismatch: signal(false),
+            last_edge_top: signal(false),
             preview_src: signal(None),
             preview_size: signal(PhysicalSize::new(0, 0)),
             exporting: signal(false),
@@ -71,6 +73,7 @@ impl ScrollHudState {
             self.stitched_size.set(progress.size);
             self.frame_count.set(progress.frames);
             self.last_mismatch.set(progress.mismatch);
+            self.last_edge_top.set(progress.edge_top);
             if let Some(preview) = progress.preview {
                 let preview_size = preview.size;
                 if let Some(src) = rgba_preview_src(preview) {

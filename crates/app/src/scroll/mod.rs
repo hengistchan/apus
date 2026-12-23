@@ -235,6 +235,7 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
     let size_sig = state.stitched_size;
     let frames_sig = state.frame_count;
     let mismatch_sig = state.last_mismatch;
+    let edge_top_sig = state.last_edge_top;
     let preview_src_sig = state.preview_src;
     let preview_size_sig = state.preview_size;
     let exporting_sig = state.exporting;
@@ -260,7 +261,11 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
         let _sz = preview_size_sig.get();
         let phase = phase_sig.get_untracked();
         if phase == ScrollPhase::Capturing && is_scrollable_sig.get_untracked() {
-            preview_scroll_ref.scroll_to_end(false);
+            if edge_top_sig.get_untracked() {
+                preview_scroll_ref.scroll_to_offset(px(0.0), false);
+            } else {
+                preview_scroll_ref.scroll_to_end(false);
+            }
         }
     });
 
@@ -953,6 +958,7 @@ mod tests {
                 size: seed.size,
                 frames: 3,
                 mismatch: false,
+                edge_top: false,
                 preview: Some(seed),
             });
             scroll_hud_content(bridge, state)
@@ -997,6 +1003,7 @@ mod tests {
                 size: PhysicalSize::new(1280, 24500),
                 frames: 42,
                 mismatch: true,
+                edge_top: false,
                 preview: Some(tall),
             });
             scroll_hud_content(bridge, state)
@@ -1045,6 +1052,7 @@ mod tests {
                     size: f1.size,
                     frames: 1,
                     mismatch: false,
+                    edge_top: false,
                     preview: Some(f1),
                 });
 
@@ -1079,6 +1087,7 @@ mod tests {
                                     size: frame.size,
                                     frames,
                                     mismatch: false,
+                                    edge_top: false,
                                     preview: Some(frame),
                                 });
                             })

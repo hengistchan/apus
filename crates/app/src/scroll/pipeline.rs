@@ -70,6 +70,9 @@ pub struct ScrollProgress {
     pub frames: usize,
     /// Whether the most recent frame could not be aligned (user scrolled too fast).
     pub mismatch: bool,
+    /// Whether the most recent stitched extension was at the top edge
+    /// (upward scroll).
+    pub edge_top: bool,
     /// Fresh downsampled preview image, or `None` when throttled / unchanged.
     pub preview: Option<RgbaImageData>,
 }
@@ -214,6 +217,7 @@ impl ScrollPipeline {
             size: st.size(),
             frames: st.frame_count(),
             mismatch: false,
+            edge_top: st.is_last_edge_top(),
             preview: Some(st.preview_for_viewport(max_w, max_h)),
         })
     }
@@ -324,6 +328,7 @@ fn run_scroll_worker(
                         size: st.size(),
                         frames: st.frame_count(),
                         mismatch: false,
+                        edge_top: st.is_last_edge_top(),
                         preview: Some(live_tail_preview(&st, max_preview_w)),
                     };
                     *guard = Some(st);
@@ -368,6 +373,7 @@ fn run_scroll_worker(
                             size: st.size(),
                             frames: st.frame_count(),
                             mismatch,
+                            edge_top: st.is_last_edge_top(),
                             preview,
                         })
                     }
@@ -381,6 +387,7 @@ fn run_scroll_worker(
                             size: st.size(),
                             frames: st.frame_count(),
                             mismatch: false,
+                            edge_top: st.is_last_edge_top(),
                             preview: Some(live_tail_preview(st, max_preview_w)),
                         })
                     } else {
@@ -402,6 +409,7 @@ fn run_scroll_worker(
                 size: update.size,
                 frames: update.frames,
                 mismatch: update.mismatch,
+                edge_top: update.edge_top,
                 preview: merged_preview,
             });
         }
@@ -431,6 +439,7 @@ fn seed_stitcher(
         size: st.size(),
         frames: st.frame_count(),
         mismatch: false,
+        edge_top: st.is_last_edge_top(),
         preview: Some(live_tail_preview(&st, max_w)),
     };
     if let Ok(mut guard) = stitcher.lock() {

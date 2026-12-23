@@ -25,8 +25,8 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutput,
-    SCStreamOutputType,
+    SCCaptureResolutionType, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamDelegate,
+    SCStreamOutput, SCStreamOutputType,
 };
 
 use crate::error::PlatformError;
@@ -75,6 +75,23 @@ define_class!(
                 {
                     let _ = tx.try_send(frame);
                 }
+            });
+        }
+    }
+
+    // SAFETY: `SCStreamDelegate::stream:didStopWithError:` may fire on an
+    // arbitrary ScreenCaptureKit queue; only touches `AtomicBool` and logs.
+    unsafe impl SCStreamDelegate for StreamOutputDelegate {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stream_did_stop_with_error(&self, _stream: &SCStream, error: &NSError) {
+            objc2::rc::autoreleasepool(|_| {
+                let msg = error.localizedDescription().to_string();
+                tracing::error!(
+                    target: "apus::scroll",
+                    error = %msg,
+                    "scroll SCStream stopped unexpectedly with error"
+                );
+                self.ivars().stopped.store(true, Ordering::SeqCst);
             });
         }
     }
@@ -181,11 +198,13 @@ impl MacRegionStream {
             config.setShowsCursor(shows_cursor);
             config.setColorSpaceName(kCGColorSpaceSRGB);
 
+            let delegate_proto: &ProtocolObject<dyn SCStreamDelegate> =
+                ProtocolObject::from_ref(&*output);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 filter,
                 &config,
-                None,
+                Some(delegate_proto),
             );
             let queue = DispatchQueue::new("com.apus.scroll-stream", DispatchQueueAttr::SERIAL);
             let proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);

@@ -30,9 +30,9 @@ use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::keymap::When;
 use nsh_core::prelude::{
     AnyElement, ContextMenuEvent, Interactive, IntoElement, KeyCapture, KeyEvent, KeyOptions,
-    KeyScope, MouseEvent, ParentElement, PointerEvents, PressEvent, ResizeMode, ResponderEvent,
-    Styled, TouchClaim, canvas as nsh_canvas, dynamic, each, image, on_key, on_key_with, point, px,
-    size, view, when,
+    KeyScope, MouseEvent, Owner, ParentElement, PointerEvents, PressEvent, ResizeMode,
+    ResponderEvent, Signal, Styled, TouchClaim, canvas as nsh_canvas, each, effect, image, on_key,
+    on_key_with, point, px, signal, size, view, when,
 };
 
 use self::barcode_pill::overlay_barcode_pill;
@@ -260,6 +260,7 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
     let ctrl_ctx = ctrl.clone();
     let ctrl_key = ctrl.clone();
     let ctrl_key_up = ctrl.clone();
+    let blur_committed_sig = ctrl.blur_committed_layers;
     let blur_preview_sig = ctrl.blur_preview;
     let win_ref_down = win_ref;
 
@@ -343,23 +344,97 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
                 .object_fit(ResizeMode::Stretch)
                 .pointer_events(PointerEvents::None),
         )
-        // 1.5. GPU/CPU-composited Gaussian Blur & Mosaic live preview layer
-        .child(dynamic(move || {
-            if let Some(preview) = blur_preview_sig.get() {
-                image(preview.image)
-                    .test_id("overlay-blur-preview")
-                    .absolute()
-                    .left(px(preview.rect.x as f32))
-                    .top(px(preview.rect.y as f32))
-                    .w(px(preview.rect.width as f32))
-                    .h(px(preview.rect.height as f32))
-                    .object_fit(ResizeMode::Stretch)
-                    .pointer_events(PointerEvents::None)
-                    .into_element()
-            } else {
-                view().into_element()
-            }
-        }))
+        // 1.5. Double-buffered GPU/CPU-composited Gaussian Blur & Mosaic live
+        // preview layers. Keeping both `image` views persistently mounted
+        // avoids NSH's `set_image(None, 0.0)` blank flash while dragging
+        // (matching `recording::preview::player::build_video_stage`).
+        .child({
+            let settled_preview: Signal<Option<blur_preview::BlurPreviewTexture>> = signal(None);
+            let owner_blur = Owner::current();
+            effect(move || {
+                if blur_preview_sig.get().is_none() {
+                    settled_preview.set(None);
+                }
+            });
+            let empty_px = move || ImageSrc::rgba(1, 1, vec![0, 0, 0, 0]);
+            let settled_src = move || {
+                if blur_preview_sig.get().is_none() {
+                    return empty_px();
+                }
+                settled_preview.get().map_or_else(empty_px, |t| t.image)
+            };
+            let settled_rect = move || {
+                if blur_preview_sig.get().is_none() {
+                    return apus_core::coords::LogicalRect::new(0.0, 0.0, 0.0, 0.0);
+                }
+                settled_preview.get().map_or(
+                    apus_core::coords::LogicalRect::new(0.0, 0.0, 0.0, 0.0),
+                    |t| t.rect,
+                )
+            };
+            let active_src = move || blur_preview_sig.get().map_or_else(empty_px, |t| t.image);
+            let active_rect = move || {
+                blur_preview_sig.get().map_or(
+                    apus_core::coords::LogicalRect::new(0.0, 0.0, 0.0, 0.0),
+                    |t| t.rect,
+                )
+            };
+
+            view()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(logical_w))
+                .h(px(logical_h))
+                .pointer_events(PointerEvents::None)
+                .child(each(
+                    move || blur_committed_sig.get(),
+                    |layer| layer.id,
+                    move |layer_sig, _idx| {
+                        image(move || layer_sig.get().image)
+                            .test_id("overlay-blur-committed-layer")
+                            .absolute()
+                            .left(move || px(layer_sig.get().rect.x as f32))
+                            .top(move || px(layer_sig.get().rect.y as f32))
+                            .w(move || px(layer_sig.get().rect.width as f32))
+                            .h(move || px(layer_sig.get().rect.height as f32))
+                            .object_fit(ResizeMode::Stretch)
+                            .pointer_events(PointerEvents::None)
+                    },
+                ))
+                .child(
+                    image(settled_src)
+                        .test_id("overlay-blur-preview-settled")
+                        .absolute()
+                        .left(move || px(settled_rect().x as f32))
+                        .top(move || px(settled_rect().y as f32))
+                        .w(move || px(settled_rect().width as f32))
+                        .h(move || px(settled_rect().height as f32))
+                        .object_fit(ResizeMode::Stretch)
+                        .pointer_events(PointerEvents::None),
+                )
+                .child(
+                    image(active_src)
+                        .test_id("overlay-blur-preview")
+                        .absolute()
+                        .left(move || px(active_rect().x as f32))
+                        .top(move || px(active_rect().y as f32))
+                        .w(move || px(active_rect().width as f32))
+                        .h(move || px(active_rect().height as f32))
+                        .object_fit(ResizeMode::Stretch)
+                        .pointer_events(PointerEvents::None)
+                        .on_load(
+                            move |_: &nsh_core::geometry::Size<
+                                nsh_core::geometry::DevicePixels,
+                            >| {
+                                if !owner_blur.is_live() {
+                                    return;
+                                }
+                                settled_preview.set(blur_preview_sig.get_untracked());
+                            },
+                        ),
+                )
+        })
         // 2. Interactive 120fps Painter canvas (dim, Smart Snap, selection, annotations, OCR, loupe)
         .child(interactive_canvas)
         // 3. Inline native text editor for Text annotations
@@ -384,7 +459,7 @@ mod tests {
     use apus_core::settings::{AppSettings, LanguagePreference};
     use apus_core::window::{WindowInfo, WindowSnapshot};
     use apus_platform::CapturedFrame;
-    use nsh_core::prelude::Component;
+    use nsh_core::prelude::{Component, dynamic};
     use nsh_engine::EngineConfig;
     use nsh_testing::Headless;
 

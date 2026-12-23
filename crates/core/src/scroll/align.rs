@@ -28,9 +28,14 @@ const TIE_BREAK_MARGIN: f64 = 1e-4;
 /// matched at arbitrary offsets.
 const MIN_TEXTURE_ENERGY: f64 = 1.5;
 /// Coarse search step in physical pixel rows.
-const COARSE_STEP: u32 = 4;
+/// Using `2` (together with 1D vertical signature smoothing) guarantees every
+/// integer scroll shift lands within ±1px of a coarse probe so thin text lines
+/// in terminals, code editors, and documents never drop out of top candidates.
+const COARSE_STEP: u32 = 2;
 /// Number of top coarse candidates refined in the 2D fine stage.
-const TOP_COARSE_CANDIDATES: usize = 5;
+/// Higher count prevents periodic text line heights (terminals, code editors)
+/// from crowding out the true upward/downward scroll shift.
+const TOP_COARSE_CANDIDATES: usize = 12;
 /// Fine refinement radius around each coarse candidate.
 const FINE_RADIUS: u32 = 5;
 /// Maximum number of horizontal columns sampled for dynamic masking & MAD.
@@ -55,6 +60,8 @@ pub(super) struct DynamicRegion {
     pub(super) y_start: u32,
     /// Bottom interior row (exclusive) for alignment (skips static footer).
     pub(super) y_end: u32,
+    /// Detected textured sticky top bar height in physical pixels (`0` if none).
+    pub(super) sticky_header_h: u32,
     /// Detected textured sticky bottom bar height in physical pixels (`0` if none).
     pub(super) sticky_footer_h: u32,
 }
@@ -175,6 +182,16 @@ pub(super) fn detect_dynamic_region(
         }
     }
 
+    // Only treat a static top band as a sticky header if it contains visual
+    // texture (not a uniform blank/white top margin).
+    let sticky_header_h = if static_top >= 8
+        && band_horizontal_texture(next, row_bytes, 0, static_top, &active_xs) >= 4.0
+    {
+        static_top
+    } else {
+        0
+    };
+
     // Only treat a static bottom band as a sticky footer if it contains visual
     // texture (not a uniform blank/white bottom margin).
     let sticky_footer_h = if static_bottom >= 8
@@ -191,8 +208,12 @@ pub(super) fn detect_dynamic_region(
         0
     };
 
-    let y_start = static_top.max(margin_y);
-    let y_end = frame_h.saturating_sub(static_bottom.max(margin_y));
+    // Use a thin 2px edge guard when no sticky bar is detected so fast upward
+    // or downward scrolls retain up to ~98% usable overlap instead of dropping
+    // 25% of the viewport to `margin_y`.
+    let edge_guard = 2_u32;
+    let y_start = static_top.max(edge_guard);
+    let y_end = frame_h.saturating_sub(static_bottom.max(edge_guard));
     let (y_start, y_end) = if y_end > y_start + 16 {
         (y_start, y_end)
     } else {
@@ -204,6 +225,7 @@ pub(super) fn detect_dynamic_region(
         changed_row_ratio,
         y_start,
         y_end,
+        sticky_header_h,
         sticky_footer_h,
     }
 }
@@ -376,23 +398,44 @@ fn best_alignment_with_sigs(
         return None;
     }
 
-    // Gate 2: Reject nearly flat solid-color bands.
+    // Gate 2: Reject nearly flat solid-color bands (with exact fallback if the
+    // strided sample happens to alias into periodic blank line gaps).
     let overlap_end = ctx.region.y_end.saturating_sub(best_dy);
     let row_bytes = ctx.row_bytes();
-    let tex_next = vertical_texture_energy(
+    let mut tex_next = vertical_texture_energy(
         ctx.next,
         row_bytes,
         ctx.region.y_start,
         overlap_end,
         &ctx.region.active_xs,
+        false,
     );
-    let tex_prev = vertical_texture_energy(
+    let mut tex_prev = vertical_texture_energy(
         ctx.prev,
         row_bytes,
         ctx.region.y_start + best_dy,
         overlap_end + best_dy,
         &ctx.region.active_xs,
+        false,
     );
+    if tex_next < MIN_TEXTURE_ENERGY && tex_prev < MIN_TEXTURE_ENERGY {
+        tex_next = vertical_texture_energy(
+            ctx.next,
+            row_bytes,
+            ctx.region.y_start,
+            overlap_end,
+            &ctx.region.active_xs,
+            true,
+        );
+        tex_prev = vertical_texture_energy(
+            ctx.prev,
+            row_bytes,
+            ctx.region.y_start + best_dy,
+            overlap_end + best_dy,
+            &ctx.region.active_xs,
+            true,
+        );
+    }
     if tex_next < MIN_TEXTURE_ENERGY && tex_prev < MIN_TEXTURE_ENERGY {
         return None;
     }
@@ -414,6 +457,21 @@ fn region_luma_zncc(ctx: &AlignCtx<'_>, dy: u32) -> f64 {
         return 0.0;
     }
     let row_step = ((overlap_end - ctx.region.y_start) / 64).max(1);
+    if let Some(zncc) = region_luma_zncc_with_step(ctx, dy, overlap_end, row_step) {
+        return zncc;
+    }
+    if row_step > 1 {
+        return region_luma_zncc_with_step(ctx, dy, overlap_end, 1).unwrap_or(0.0);
+    }
+    0.0
+}
+
+fn region_luma_zncc_with_step(
+    ctx: &AlignCtx<'_>,
+    dy: u32,
+    overlap_end: u32,
+    row_step: u32,
+) -> Option<f64> {
     let row_bytes = ctx.row_bytes();
 
     let mut n = 0_f64;
@@ -441,16 +499,16 @@ fn region_luma_zncc(ctx: &AlignCtx<'_>, dy: u32) -> f64 {
     }
 
     if n < 16.0 {
-        return 0.0;
+        return None;
     }
     let var_a = (sum_aa - (sum_a * sum_a) / n).max(0.0);
     let var_b = (sum_bb - (sum_b * sum_b) / n).max(0.0);
     let denom = (var_a * var_b).sqrt();
     if denom < 1e-6 {
-        return 0.0;
+        return None;
     }
     let cov = sum_ab - (sum_a * sum_b) / n;
-    (cov / denom).clamp(-1.0, 1.0)
+    Some((cov / denom).clamp(-1.0, 1.0))
 }
 
 fn coarse_sig_score(
@@ -600,7 +658,27 @@ fn compute_row_signatures(
             sig.grad = (grad_sum / (n as u32 - 1)) as u16;
         }
     }
-    sigs
+    // Light `[1, 2, 1] / 4` vertical smoothing widens the basin of attraction
+    // for thin horizontal strokes (text lines) so coarse probing never misses
+    // the true shift due to 1px offset or row-stride aliasing.
+    if sigs.len() < 3 {
+        return sigs;
+    }
+    let mut smoothed = sigs.clone();
+    for y in 1..(sigs.len() - 1) {
+        let a = sigs[y - 1];
+        let b = sigs[y];
+        let c = sigs[y + 1];
+        let mut bands = [0_u16; 4];
+        for i in 0..4 {
+            bands[i] = (u32::from(a.bands[i]) + u32::from(b.bands[i]) * 2 + u32::from(c.bands[i]))
+                .wrapping_shr(2) as u16;
+        }
+        let grad =
+            (u32::from(a.grad) + u32::from(b.grad) * 2 + u32::from(c.grad)).wrapping_shr(2) as u16;
+        smoothed[y] = RowSignature { bands, grad };
+    }
+    smoothed
 }
 
 fn row_diff_at_y(prev: &[u8], next: &[u8], row_bytes: usize, y: u32, xs: &[usize]) -> f64 {
@@ -656,11 +734,16 @@ fn vertical_texture_energy(
     y_start: u32,
     y_end: u32,
     xs: &[usize],
+    exact: bool,
 ) -> f64 {
     if xs.is_empty() || y_end <= y_start + 2 {
         return 0.0;
     }
-    let step = ((y_end - y_start) / 32).max(1);
+    let step = if exact {
+        1
+    } else {
+        ((y_end - y_start) / 32).max(1)
+    };
     let mut sum = 0_u64;
     let mut count = 0_u64;
     let mut y = y_start;

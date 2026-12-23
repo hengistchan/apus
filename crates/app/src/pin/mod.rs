@@ -139,7 +139,19 @@ pub fn pin_host(bridge: AppBridge) -> AnyElement {
 pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     let window_ref = current_window();
     window_ref.focus();
-    bridge.register_pin_window(entry.id, window_ref.clone());
+    // Defer signal mutation outside the component body to avoid reactive rerun warnings.
+    let owner_reg = nsh_core::prelude::Owner::current();
+    let bridge_reg = bridge.clone();
+    let win_reg = window_ref.clone();
+    let pin_id_reg = entry.id;
+    drop(nsh_core::prelude::set_timeout(
+        std::time::Duration::ZERO,
+        move || {
+            if owner_reg.is_live() {
+                bridge_reg.register_pin_window(pin_id_reg, win_reg);
+            }
+        },
+    ));
 
     let bridge_cleanup = bridge.clone();
     let pin_id_cleanup = entry.id;

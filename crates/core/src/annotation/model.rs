@@ -380,7 +380,7 @@ impl AnnotationShape {
             | Self::Ellipse { rect, .. }
             | Self::Mosaic { rect, .. }
             | Self::BlurRect { rect, .. }
-            | Self::Spotlight { rect, .. } => Some(*rect),
+            | Self::Spotlight { rect, .. } => Some(normalize_logical_rect(*rect)),
             Self::Freehand {
                 points,
                 stroke_width,
@@ -1012,6 +1012,23 @@ pub fn constrain_shape_end(
         | AnnotationTool::Numbered
         | AnnotationTool::Text => end,
     }
+}
+
+/// Returns a rectangle with non-negative `width` and `height` so live draft
+/// shapes dragged leftward or upward still produce valid bounding boxes.
+#[must_use]
+const fn normalize_logical_rect(rect: LogicalRect) -> LogicalRect {
+    let x = if rect.width < 0.0 {
+        rect.x + rect.width
+    } else {
+        rect.x
+    };
+    let y = if rect.height < 0.0 {
+        rect.y + rect.height
+    } else {
+        rect.y
+    };
+    LogicalRect::new(x, y, rect.width.abs(), rect.height.abs())
 }
 
 /// Nudges a committed annotation by `(dx, dy)` logical points (ignoring
