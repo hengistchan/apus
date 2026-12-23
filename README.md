@@ -64,7 +64,7 @@ Press `⌘⇧R` (or choose **Record Screen** from the menu bar) to select any wi
 - **Crash-Resilient Fragments & Error Telemetry**: Writes periodic 10s `moof` + `mdat` movie fragments so completed segments stay playable even after unexpected interruption. `SCStreamDelegate` captures unexpected stream errors, logs frame/audio drop counts, and surfaces non-fatal warnings directly in the preview modal alongside salvaged footage.
 - **Crisp, Compact GIFs (10 / 15 FPS)**: GPU-side downscaling with cursor capture, frame-delta dirty-rectangle compression, Lanczos-3 scaling, and Wu + Oklab palette optimization.
 - **System Audio, Microphone & Presentation Overlays**: Self-audio exclusion prevents feedback loops; optional click highlight ripples and an adaptive-width Keystroke HUD pill record cleanly into MP4/GIF (honoring macOS Reduce Motion).
-- **Floating HUD, Inline Trim & Instant Preview**: Minimal pill with elapsed timer and Stop (`■`) outside the capture region. Stopping opens a native preview modal with streaming Frame 0 playback, **In/Out timeline Trim handles** (lossless MP4 passthrough + GIF frame trimming), **Open in Player**, **Save (`⌘S`)**, **Copy (`⌘C`)**, or **Discard (`Esc`)**.
+- **Floating HUD, Inline Trim & Instant Preview**: Minimal pill with elapsed timer and Stop (`■`) outside the capture region. Stopping opens a native preview modal with streaming Frame 0 playback, **In/Out timeline Trim handles** (lossless MP4 passthrough + GIF frame trimming), **Open in Player**, **Save (`⌘S`)**, **Copy (`⌘C`)**, or **Discard** (asks to confirm before deleting the unsaved recording).
 
 <div align="center">
   <img src="./docs/assets/recording-preview.png" alt="Apus v0.1.4 Recording Preview & Timeline Trim" width="760" />
@@ -150,7 +150,7 @@ Apus uses a 4-layer memory reclamation strategy so heavy captures never leave pe
 | **Recording Preview** | Step ±100ms / ±1s | `←` / `→` (`Shift` for ±1s) |
 | **Recording Preview** | Set In / Out trim bound | `[` / `]` |
 | **Recording Preview** | Save / Copy recording | `⌘S` / `⌘C` |
-| **Recording Preview** | Discard & close | `Esc` |
+| **Recording Preview** | Discard (asks to confirm) | `Esc` / close |
 | **Smart Pin** | Cursor-anchored zoom | Pinch / `Scroll` / drag edge |
 | **Smart Pin** | Adjust opacity | `⌘ + Scroll` or `[` / `]` |
 | **Smart Pin** | Reset 100% scale & opacity | `0` |

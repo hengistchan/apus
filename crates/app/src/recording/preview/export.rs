@@ -55,6 +55,59 @@ pub(super) fn build_gif_export_options(
     }
 }
 
+/// Engine-thread snapshot of preview share state for background Open/Reveal.
+#[derive(Clone)]
+struct PreviewShareSnapshot {
+    temp_path: PathBuf,
+    scale_factor: f64,
+    target: PreviewShareTarget,
+    trim: TrimRange,
+    fps: u32,
+    max_width: u32,
+    gif_seq: u64,
+}
+
+/// File chosen for Open / Reveal in Finder from the Preview modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviewShareTarget {
+    Saved(PathBuf),
+    ReadyGif(PathBuf),
+    OriginalMp4,
+    ExportTrimmedMp4,
+    ExportGif,
+}
+
+/// Decides which file Open / Reveal should present for the current preview.
+#[must_use]
+fn plan_preview_share_target(
+    format: RecordingFormat,
+    trim: TrimRange,
+    total_ms: u64,
+    ready_gif: Option<(PathBuf, TrimRange, u32, u32)>,
+    fps: u32,
+    max_width: u32,
+    saved: Option<PathBuf>,
+) -> PreviewShareTarget {
+    if let Some(saved) = saved {
+        return PreviewShareTarget::Saved(saved);
+    }
+    if format == RecordingFormat::Gif {
+        if let Some((path, range, ready_fps, ready_width)) = ready_gif
+            && range == trim
+            && ready_fps == fps
+            && ready_width == max_width
+        {
+            return PreviewShareTarget::ReadyGif(path);
+        }
+        return PreviewShareTarget::ExportGif;
+    }
+    if trim.is_trimmed(total_ms) {
+        PreviewShareTarget::ExportTrimmedMp4
+    } else {
+        PreviewShareTarget::OriginalMp4
+    }
+}
+
 /// Resolves the optional [`GifExportOptions`] forwarded to
 /// [`trim_recording_with_gif_options`].
 #[must_use]
@@ -66,6 +119,19 @@ fn resolve_forwarded_gif_options(
 }
 
 static TRIM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static SHARE_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Unique Open/Reveal temp-file sequence that does not cancel GIF exports.
+#[must_use]
+fn next_preview_share_seq() -> u64 {
+    SHARE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Cancelled GIF exports must clear Save/Copy wait state while Preview is open.
+#[must_use]
+fn cancelled_gif_export_should_reset_ui(alive: bool) -> bool {
+    alive
+}
 
 #[must_use]
 fn trimmed_temp_path(ts: u64) -> PathBuf {
@@ -316,6 +382,16 @@ impl PreviewController {
                 || ctrl.gif_export_seq.load(Ordering::SeqCst) != seq
             {
                 let _ = std::fs::remove_file(&dst_bg);
+                if cancelled_gif_export_should_reset_ui(ctrl.alive.load(Ordering::Acquire)) {
+                    ctrl.exporting.set(false);
+                    ctrl.pending_gif_action.set(None);
+                    if matches!(
+                        ctrl.gif_export_state.get_untracked(),
+                        GifExportState::Running { seq: cur, .. } if cur == seq
+                    ) {
+                        ctrl.gif_export_state.set(GifExportState::Idle);
+                    }
+                }
                 return;
             }
 
@@ -719,83 +795,152 @@ impl PreviewController {
         });
     }
 
-    pub(super) fn current_preview_file(&self) -> PathBuf {
-        if let Some(saved) = self.saved_output_path.get_untracked() {
-            return saved;
+    fn snapshot_preview_share(&self) -> PreviewShareSnapshot {
+        let trim = self.trim.get_untracked();
+        let fps = self.gif_fps.get_untracked();
+        let max_width = self.gif_quality.get_untracked().max_width();
+        let ready_gif = match self.gif_export_state.get_untracked() {
+            GifExportState::Ready {
+                path,
+                range,
+                fps: ready_fps,
+                max_width: ready_width,
+                ..
+            } => Some((path, range, ready_fps, ready_width)),
+            _ => None,
+        };
+        PreviewShareSnapshot {
+            temp_path: self.temp_path.clone(),
+            scale_factor: self.scale_factor,
+            target: plan_preview_share_target(
+                self.format.get_untracked(),
+                trim,
+                self.total_ms.get_untracked(),
+                ready_gif,
+                fps,
+                max_width,
+                self.saved_output_path.get_untracked(),
+            ),
+            trim,
+            fps,
+            max_width,
+            gif_seq: next_preview_share_seq(),
         }
-        let current_trim = self.trim.get_untracked();
-        if self.format.get_untracked() == RecordingFormat::Gif
-            && let GifExportState::Ready { path, range, .. } = self.gif_export_state.get_untracked()
-            && range == current_trim
-        {
-            return path;
-        }
-        self.temp_path.clone()
     }
 
-    fn export_trimmed_preview_file(&self) -> Result<PathBuf, String> {
-        if let Some(saved) = self.saved_output_path.get_untracked() {
-            return Ok(saved);
+    fn export_trimmed_preview_file(
+        snapshot: &PreviewShareSnapshot,
+    ) -> Result<(PathBuf, Option<(u64, PathBuf)>), String> {
+        match &snapshot.target {
+            PreviewShareTarget::Saved(path) | PreviewShareTarget::ReadyGif(path) => {
+                Ok((path.clone(), None))
+            }
+            PreviewShareTarget::OriginalMp4 => Ok((snapshot.temp_path.clone(), None)),
+            PreviewShareTarget::ExportTrimmedMp4 => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let trimmed_path = trimmed_temp_path(ts);
+                let gif_opts = build_gif_export_options(
+                    snapshot.trim,
+                    snapshot.fps,
+                    snapshot.max_width,
+                    snapshot.scale_factor,
+                );
+                trim_recording_with_options(
+                    &snapshot.temp_path,
+                    &trimmed_path,
+                    RecordingFormat::Mp4,
+                    snapshot.trim,
+                    gif_opts,
+                )
+                .map_err(|err| err.to_string())?;
+                Ok((trimmed_path, None))
+            }
+            PreviewShareTarget::ExportGif => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let pid = std::process::id();
+                let dst = std::env::temp_dir().join(format!(
+                    "apus-gif-export-{pid}-{ts}-{}.gif",
+                    snapshot.gif_seq
+                ));
+                let opts = build_gif_export_options(
+                    snapshot.trim,
+                    snapshot.fps,
+                    snapshot.max_width,
+                    snapshot.scale_factor,
+                );
+                let cancel = AtomicBool::new(false);
+                export_mp4_to_gif(&snapshot.temp_path, &dst, opts, &cancel, |_| {})
+                    .map_err(|err| err.to_string())?;
+                let size = std::fs::metadata(&dst).map_or(0, |m| m.len());
+                Ok((dst.clone(), Some((size, dst))))
+            }
         }
-        let trim = self.trim.get_untracked();
-        let total_ms = self.total_ms.get_untracked();
-        if self.format.get_untracked() == RecordingFormat::Gif {
-            return Ok(self.current_preview_file());
-        }
-        if !trim.is_trimmed(total_ms) {
-            return Ok(self.temp_path.clone());
-        }
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let trimmed_path = trimmed_temp_path(ts);
-        let gif_opts = build_gif_export_options(
-            trim,
-            self.gif_fps.get_untracked(),
-            self.gif_quality.get_untracked().max_width(),
-            self.scale_factor,
-        );
-        trim_recording_with_options(
-            &self.temp_path,
-            &trimmed_path,
-            RecordingFormat::Mp4,
-            trim,
-            gif_opts,
-        )
-        .map_err(|err| err.to_string())?;
-        self.temp_files.track(trimmed_path.clone());
-        Ok(trimmed_path)
+    }
+
+    fn share_preview_file(&self, reveal: bool) {
+        let snapshot = self.snapshot_preview_share();
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            let exported = blocking({
+                let snapshot = snapshot.clone();
+                move || Self::export_trimmed_preview_file(&snapshot)
+            })
+            .await;
+            if !ctrl.alive.load(Ordering::Acquire) {
+                if let Ok(Ok((target, gif_ready))) = exported {
+                    if matches!(
+                        snapshot.target,
+                        PreviewShareTarget::ExportTrimmedMp4 | PreviewShareTarget::ExportGif
+                    ) {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    if let Some((_, path)) = gif_ready {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                return;
+            }
+            match exported {
+                Ok(Ok((target, gif_ready))) => {
+                    if let PreviewShareTarget::ExportTrimmedMp4 = snapshot.target {
+                        ctrl.temp_files.track(target.clone());
+                    }
+                    if let Some((file_size_bytes, path)) = gif_ready {
+                        ctrl.temp_files.track(path.clone());
+                        ctrl.gif_export_state.set(GifExportState::Ready {
+                            range: snapshot.trim,
+                            fps: snapshot.fps,
+                            max_width: snapshot.max_width,
+                            path,
+                            file_size_bytes,
+                        });
+                    }
+                    if reveal {
+                        let _ = reveal_path(target).await;
+                    } else if open_path(target.clone()).await.is_err() {
+                        let _ = open_file_in_default_app(&target);
+                    }
+                }
+                Ok(Err(err)) => {
+                    ctrl.status_note.set(Some(err));
+                }
+                Err(err) => {
+                    ctrl.status_note.set(Some(err.to_string()));
+                }
+            }
+        });
     }
 
     pub(super) fn open_in_player(&self) {
-        let ctrl = self.clone();
-        self.spawn_in_window(async move {
-            let exported = blocking({
-                let ctrl = ctrl.clone();
-                move || ctrl.export_trimmed_preview_file()
-            })
-            .await;
-            let Ok(Ok(target)) = exported else {
-                return;
-            };
-            if open_path(target.clone()).await.is_err() {
-                let _ = open_file_in_default_app(&target);
-            }
-        });
+        self.share_preview_file(false);
     }
 
     pub(super) fn reveal_in_finder(&self) {
-        let ctrl = self.clone();
-        self.spawn_in_window(async move {
-            let exported = blocking({
-                let ctrl = ctrl.clone();
-                move || ctrl.export_trimmed_preview_file()
-            })
-            .await;
-            if let Ok(Ok(target)) = exported {
-                let _ = reveal_path(target).await;
-            }
-        });
+        self.share_preview_file(true);
     }
 
     pub(super) fn request_discard_confirm(&self) {
@@ -804,6 +949,21 @@ impl PreviewController {
             return;
         }
         self.discard_confirm.set(true);
+    }
+
+    /// Handles the preview window close button / close shortcut.
+    ///
+    /// Unsaved recordings stay open and ask for confirmation. A recording
+    /// that was already saved closes immediately.
+    pub(super) fn request_preview_close(&self) {
+        if self.saved_output_path.get_untracked().is_some() {
+            self.audio.close();
+            self.cancel_and_cleanup_gif_export();
+            self.alive.store(false, Ordering::SeqCst);
+            self.bridge.close_recording();
+            return;
+        }
+        self.request_discard_confirm();
     }
 
     pub(super) fn cancel_discard_confirm(&self) {
@@ -914,5 +1074,68 @@ mod tests {
         let name2 = p2.file_name().and_then(|n| n.to_str()).expect("file name");
         assert!(name1.starts_with(&pid_prefix) && name1.ends_with(".mp4"));
         assert!(name2.starts_with(&pid_prefix) && name2.ends_with(".mp4"));
+    }
+
+    #[test]
+    fn gif_open_reveal_exports_when_trimmed_gif_is_not_ready() {
+        let trim = TrimRange {
+            start_ms: 400,
+            end_ms: 1_800,
+        };
+        let plan =
+            plan_preview_share_target(RecordingFormat::Gif, trim, 3_000, None, 15, 1_920, None);
+        assert_eq!(plan, PreviewShareTarget::ExportGif);
+    }
+
+    #[test]
+    fn gif_open_reveal_exports_gif_even_when_untrimmed() {
+        let plan = plan_preview_share_target(
+            RecordingFormat::Gif,
+            TrimRange::full(3_000),
+            3_000,
+            None,
+            15,
+            1_920,
+            None,
+        );
+        assert_eq!(plan, PreviewShareTarget::ExportGif);
+    }
+
+    #[test]
+    fn open_reveal_share_seq_does_not_advance_gif_export_generation() {
+        let gif_export_seq = AtomicU64::new(4);
+        let before = gif_export_seq.load(Ordering::SeqCst);
+        let share_seq = next_preview_share_seq();
+        assert_ne!(share_seq, 0);
+        assert_eq!(
+            gif_export_seq.load(Ordering::SeqCst),
+            before,
+            "Open/Reveal must not bump the GIF export cancellation generation"
+        );
+    }
+
+    #[test]
+    fn cancelled_gif_export_resets_pending_save_when_preview_is_alive() {
+        assert!(cancelled_gif_export_should_reset_ui(true));
+        assert!(!cancelled_gif_export_should_reset_ui(false));
+    }
+
+    #[test]
+    fn gif_open_reveal_reuses_ready_gif_for_matching_trim() {
+        let trim = TrimRange {
+            start_ms: 400,
+            end_ms: 1_800,
+        };
+        let ready = PathBuf::from("/tmp/ready.gif");
+        let plan = plan_preview_share_target(
+            RecordingFormat::Gif,
+            trim,
+            3_000,
+            Some((ready.clone(), trim, 15, 1_920)),
+            15,
+            1_920,
+            None,
+        );
+        assert_eq!(plan, PreviewShareTarget::ReadyGif(ready));
     }
 }

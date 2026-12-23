@@ -27,8 +27,8 @@ use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::keymap::OverFocused;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, Owner, ParentElement,
-    ReadSignal, Signal, Styled, on_key, on_key_with, px, relative, rgba, signal, size, spawn, text,
-    view, when,
+    ReadSignal, Signal, Styled, effect, on_key, on_key_with, px, relative, rgba, signal, size,
+    spawn, text, view, when,
 };
 
 use self::export::{GifExportState, PendingGifAction, TempFileRegistry, format_file_size};
@@ -125,10 +125,12 @@ pub fn recording_preview_window(
     let settings_sig = bridge.settings_signal();
     let bridge_close = bridge.clone();
     let bridge_content = bridge.clone();
+    let close_seq = signal(0u64);
 
     let mut attrs = WindowAttributes::default();
     attrs.min_size = Some(Some(size(px(PREVIEW_MIN_W), px(PREVIEW_MIN_H))));
     attrs.resizable = Some(true);
+    attrs.close_on_press = Some(false);
 
     desktop_window()
         .id(format!("apus-recording-preview-{session_id}"))
@@ -140,6 +142,9 @@ pub fn recording_preview_window(
         .default_position(WindowPosition::Center)
         .default_size(size(px(PREVIEW_W), px(PREVIEW_H)))
         .attributes(attrs)
+        .on_close_press(move |_| {
+            close_seq.update(|seq| *seq = seq.wrapping_add(1));
+        })
         .on_open_change(move |e| {
             if !e.open {
                 bridge_close.close_recording();
@@ -159,7 +164,7 @@ pub fn recording_preview_window(
                         let Some(rec) = completed.get_untracked() else {
                             return view().into_element();
                         };
-                        recording_preview_content(rec, bridge_inner.clone())
+                        recording_preview_content_with_close(rec, bridge_inner.clone(), close_seq)
                     },
                 ))
                 .child(when(
@@ -362,6 +367,14 @@ impl PreviewController {
 /// Inner content of the post-recording Preview modal (directly mountable in headless tests).
 #[must_use]
 pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElement {
+    recording_preview_content_with_close(rec, bridge, signal(0))
+}
+
+fn recording_preview_content_with_close(
+    rec: CompletedRecording,
+    bridge: AppBridge,
+    close_seq: Signal<u64>,
+) -> AnyElement {
     let mp4_size_bytes = std::fs::metadata(&rec.temp_path).map_or(0, |m| m.len());
     let fallback_ms = (rec.duration_secs.max(1) * 1_000).max(200);
 
@@ -434,6 +447,19 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
     {
         let c = ctrl.clone();
         on_key("escape", move |_| c.request_discard_confirm());
+    }
+    {
+        let c = ctrl.clone();
+        let handled = signal(0u64);
+        effect(move || {
+            let seq = close_seq.get();
+            if seq != handled.get_untracked() {
+                handled.set(seq);
+                if seq > 0 {
+                    c.request_preview_close();
+                }
+            }
+        });
     }
     {
         let c = ctrl.clone();
