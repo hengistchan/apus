@@ -125,12 +125,9 @@ impl AppBridge {
         });
     }
 
-    /// Temporary workaround for `nsh-platform-macos` 0.10.0: `tray::set` creates the
-    /// `NSStatusItem` with `NSVariableStatusItemLength`, attaches `NSMenu`, and then
-    /// loads the SVG icon asynchronously. Registering the icon first without a menu
-    /// lets AppKit finish launching and size the status item before `sync_tray()`
-    /// attaches the `NSMenu` for the first time, preventing a fixed rightward offset
-    /// on the initial menu-bar click.
+    /// Conservative tray bootstrap retained for NSH 0.11: register the status
+    /// item icon first, then attach the menu after AppKit finishes launching so
+    /// the first menu-bar click is not offset.
     pub(super) fn bootstrap_tray(&self) {
         const TRAY_MENU_ATTACH_DELAY_MS: u64 = 250;
 
