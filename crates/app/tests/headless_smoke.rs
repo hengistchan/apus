@@ -188,8 +188,8 @@ fn headless_preferences_updates_save_location_and_custom_folder()
     assert_eq!(shared.get().save_location, SaveLocation::Pictures);
     assert_eq!(shared.get().custom_save_dir, None);
 
-    // Pick a custom folder via mocked NSH pick_paths dialog
-    app.on_pick_paths(vec![PathBuf::from("/tmp/apus-custom-shots")])?;
+    // Pick a custom folder via mocked NSH FileDialog open-folder request
+    app.on_open_dialog(vec![PathBuf::from("/tmp/apus-custom-shots")])?;
     app.press("id:choose-save-dir-btn")?;
     app.wait_for("/tmp/apus-custom-shots")?;
     assert_eq!(

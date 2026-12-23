@@ -11,7 +11,7 @@ Crafted for **macOS 15+** today, architected cleanly for Windows, Linux, and fut
 
 [![Version](https://img.shields.io/badge/version-v0.1.4-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181b.svg?style=flat-square&logo=apple&logoColor=white)](#quick-start)
-[![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.10-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#architecture)
+[![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.11-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#architecture)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6.svg?style=flat-square)](./LICENSE-MIT)
 
 **[English](./README.md)** · [简体中文](./README.zh-CN.md)
@@ -195,11 +195,11 @@ cargo run -p apus-app
 Apus enforces a strict DAG so core logic stays 100% pure Rust and platform backends remain isolated:
 
 ```text
-nsh.json        # NSH v0.10.0 manifest (overlay/screenSaver levels, accessory mode, TSX hook)
+nsh.json        # NSH v0.11.0 manifest (overlay/screenSaver levels, accessory mode, TSX hook)
 crates/
 ├── core/       # Pure Rust domain logic (coords, Smart Snap, annotations, scroll stitching, GIF quantizer, fMP4 box utils)
 ├── platform/   # OS traits + macOS 15+ backend (ScreenCaptureKit, AVAssetWriter fMP4, AVPlayer preview, Vision worker, objc2)
-└── app/        # NSH v0.10.0 Pure Rust views (overlay, pin, scroll, recording/preview, settings), AppBridge & nsh-testing suites
+└── app/        # NSH v0.11.0 Pure Rust views (overlay, pin, scroll, recording/preview, settings), AppBridge & nsh-testing suites
 scripts/        # macOS bundling, signing, icon generation & E2E verification
 ```
 

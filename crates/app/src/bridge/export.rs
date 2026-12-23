@@ -12,10 +12,10 @@ use apus_core::coords::PhysicalSize;
 use apus_core::settings::{
     CaptureColorProfile, DEFAULT_FILENAME_TEMPLATE, ImageExportFormat, format_filename,
 };
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::file_dialog::FileFilter;
 use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::{
-    blocking, notification_permission, pick_paths, pick_save_path, request_notification_permission,
+    blocking, file_dialog, notification_permission, request_notification_permission,
     set_clipboard_text, show_notification, try_os,
 };
 
@@ -349,19 +349,18 @@ impl AppBridge {
         extensions: &[&str],
     ) -> Result<Option<PathBuf>, String> {
         let dir = self.shared_settings.save_directory();
-        let dialog = SaveDialog::new()
+        file_dialog()
             .directory(dir)
             .file_name(default_name)
-            .filter(FileFilter::new(filter_name, extensions.iter().copied()));
-        pick_save_path(dialog).await
+            .filter(FileFilter::new(filter_name, extensions.iter().copied()))
+            .save_file()
+            .await
     }
 
     /// Prompts the user to pick a directory using NSH's native Open Dialog.
     pub async fn prompt_pick_folder(&self) -> Result<Option<PathBuf>, String> {
         let dir = self.shared_settings.save_directory();
-        let dialog = OpenDialog::folders().directory(dir);
-        let picked = pick_paths(dialog).await?;
-        Ok(picked.and_then(|mut list| list.pop()))
+        file_dialog().directory(dir).open_folder().await
     }
 
     /// Resolves a unique PNG path inside [`SharedSettings::save_directory`],

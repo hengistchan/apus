@@ -1,4 +1,4 @@
-//! Post-recording Preview modal window on NSH v0.10.0.
+//! Post-recording Preview modal window on NSH v0.11.0.
 //!
 //! Decodes preview frames off-thread via `apus_platform::load_recording_preview_stream`
 //! into NSH `ImageSrc::rgba` and synchronizes audio playback with

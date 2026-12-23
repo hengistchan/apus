@@ -10,7 +10,7 @@ All contributors (human and AI agents) must follow these rules before proposing 
 
 - **Project Name & Namespace**: `Apus` (Cargo crates: `apus-core`, `apus-platform`, `apus-app`).
 - **License**: Dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT` + `LICENSE-APACHE`).
-- **UI Stack**: **Native Shell (`nsh` v0.10.0)** in Pure Rust mode, powered by `nsh-platform-macos` (AppKit + Core Animation + CoreText) on macOS 15+ (`nsh-core`, `nsh-base`, `nsh-engine`, `nsh-macros`, `nsh-platform-macos`, and `nsh-testing` v0.10.0).
+- **UI Stack**: **Native Shell (`nsh` v0.11.0)** in Pure Rust mode, powered by `nsh-platform-macos` (AppKit + Core Animation + CoreText) on macOS 15+ (`nsh-core`, `nsh-base`, `nsh-engine`, `nsh-macros`, `nsh-platform-macos`, and `nsh-testing` v0.11.0).
   - Core capture experience (dimmed overlay, Smart Snap highlight, pixel loupe & color picker, dimension ruler, inline frosted-glass toolbar, vector annotations, in-selection OCR text layer, borderless Smart Pin, scroll capture guide, and active recording HUD/effects) is built with `nsh-core` elements, reactive `Signal`s, and `canvas` inside `WindowKind::Overlay` and `WindowKind::Panel` windows.
   - Outer chrome (Preferences, Hotkeys, Permissions, Appearance/Language, Diagnostics/Updater, modular Recording Preview under `crates/app/src/recording/preview/`) uses `nsh-base` controls with semantic monochrome surface tokens (`crates/app/src/theme.rs`), shared Lucide SVG helpers (`crates/app/src/icons.rs`), and bilingual localization (`crates/app/src/i18n.rs`).
   - **TSX Extension Points Reserved**: Root `nsh.json` and `crates/app/src/bridge.rs` (`AppBridge`) centralize all domain commands and reactive state so future TSX views or community plugins can bind directly via `#[native_module("apus/native")]` without rewriting core or platform logic.
@@ -43,7 +43,7 @@ Apus/
     │   └── src/
     │       ├── lib.rs          # Trait definitions & platform-agnostic DTOs
     │       └── macos/          # macOS 15+ implementation (ScreenCaptureKit, objc2, Vision, AVPlayer)
-    └── app/                    # apus-app: NSH v0.10.0 binary, AppBridge, shared icons.rs, overlay/pin/scroll/recording/preview/settings views, benches/ & nsh-testing tests
+    └── app/                    # apus-app: NSH v0.11.0 binary, AppBridge, shared icons.rs, overlay/pin/scroll/recording/preview/settings views, benches/ & nsh-testing tests
 ```
 
 ### Dependency Direction (Strict DAG)
@@ -141,7 +141,7 @@ macOS overlay and screenshot apps fail in subtle ways if these invariants are ig
    - Smart Pin windows and floating recording/scroll capsules use NSH `WindowKind::Panel` (`WindowLevel::Floating`, `WindowFrameStyle::None`, `.window_drag(true)`) so they stay above regular app windows across Spaces with clean rounded clipping.
 
 9. **NSH Desktop Integrations, Permissions & Thread Safety**:
-   - Menu-bar Tray (`set_tray` / `tray`), Global Shortcuts (`register_global_shortcut`), Text Clipboard (`set_clipboard_text`), File Dialogs (`pick_paths` / `pick_save_path`), and Launch at Login (`nsh_core::desktop::launch_at_login`) are powered natively by `nsh-core`. Screen capture/recording (`ScreenCaptureKit` / `AVFoundation`), Vision OCR, image clipboard, and permission checks live behind `apus-platform` traits.
+   - Menu-bar Tray (`set_tray` / `tray`), Global Shortcuts (`register_global_shortcut`), Text Clipboard (`set_clipboard_text`), File Dialogs (`file_dialog()` / `FileDialog`), and Launch at Login (`nsh_core::desktop::launch_at_login`) are powered natively by `nsh-core`. Screen capture/recording (`ScreenCaptureKit` / `AVFoundation`), Vision OCR, image clipboard, and permission checks live behind `apus-platform` traits.
    - Check Screen Recording via `CGPreflightScreenCaptureAccess()`. If denied, guide the user cleanly to System Settings instead of silently capturing a blank wallpaper.
    - Check Accessibility via `AXIsProcessTrustedWithOptions` with `kAXTrustedCheckOptionPrompt = false` on startup/capture. Only prompt when the user explicitly enables UI-element Smart Snap in Settings.
    - **Main Thread Rule**: All `NSWindow` / AppKit calls must run on the macOS main thread (`MainThreadMarker` in `objc2`). Run `ScreenCaptureKit` capture, `AVAssetReader` preview decoding, and Apple Vision `VNRecognizeTextRequest` off the main thread (`nsh_core::prelude::blocking` / `spawn`), then publish results back into NSH reactive `Signal`s on `AppBridge`.

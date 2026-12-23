@@ -11,7 +11,7 @@
 
 [![Version](https://img.shields.io/badge/version-v0.1.4-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181b.svg?style=flat-square&logo=apple&logoColor=white)](#快速上手)
-[![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.10-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#架构概览)
+[![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.11-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#架构概览)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6.svg?style=flat-square)](./LICENSE-MIT)
 
 [English](./README.md) · **[简体中文](./README.zh-CN.md)**
@@ -195,11 +195,11 @@ cargo run -p apus-app
 Apus 保持严格的单向 Crate 依赖边界，确保核心领域逻辑零 OS/UI 依赖：
 
 ```text
-nsh.json        # NSH v0.10.0 应用清单（overlay/screenSaver 窗口层级、菜单栏 Accessory 策略与 TSX 扩展入口）
+nsh.json        # NSH v0.11.0 应用清单（overlay/screenSaver 窗口层级、菜单栏 Accessory 策略与 TSX 扩展入口）
 crates/
 ├── core/       # 纯 Rust 领域逻辑（坐标换算、智能吸附、标注与模糊、滚动拼接、GIF 量化、fMP4 box 工具）
 ├── platform/   # 跨平台 Trait 与 macOS 15+ 后端（ScreenCaptureKit、AVAssetWriter fMP4、AVPlayer 预览、Vision 子进程、objc2）
-└── app/        # NSH v0.10.0 纯 Rust 视图（overlay / pin / scroll / recording/preview / settings）、AppBridge 与 nsh-testing 测试
+└── app/        # NSH v0.11.0 纯 Rust 视图（overlay / pin / scroll / recording/preview / settings）、AppBridge 与 nsh-testing 测试
 scripts/        # macOS 打包、签名、图标生成与 E2E 验证脚本
 ```
 

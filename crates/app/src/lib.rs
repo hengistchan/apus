@@ -1,4 +1,4 @@
-//! Apus desktop application library powered by NSH v0.10.0 (Pure Rust mode).
+//! Apus desktop application library powered by NSH v0.11.0 (Pure Rust mode).
 //!
 //! ## Architecture
 //! - [`bridge::AppBridge`]: centralized command, state, and reactive signal

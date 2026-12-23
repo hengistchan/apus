@@ -401,7 +401,7 @@ impl PrefsState {
         self.status_note.set(Some(fmt_save_updated(lang, &display)));
     }
 
-    /// Opens the native folder picker via `AppBridge::prompt_pick_folder` (`pick_paths`).
+    /// Opens the native folder picker via `AppBridge::prompt_pick_folder` (`FileDialog::open_folder`).
     pub(crate) fn choose_custom_save_dir(&self) {
         let state = self.clone();
         self.spawn_in_window(async move {

@@ -1,4 +1,4 @@
-//! Apus desktop application entry point (NSH v0.10.0 Pure Rust mode).
+//! Apus desktop application entry point (NSH v0.11.0 Pure Rust mode).
 //!
 //! Launches Apus as a macOS menu-bar Accessory app (`ActivationPolicy::Accessory`)
 //! using `nsh-platform-macos` (AppKit + Core Animation + CoreText), initializes
