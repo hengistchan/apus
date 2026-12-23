@@ -817,14 +817,27 @@ impl PinController {
                     color_profile,
                     &target_path,
                 ),
-                ImageExportFormat::Webp => apus_platform::save_rgba_as_webp_with_profile(
-                    &rgba,
-                    phys_size,
-                    jpeg_quality,
-                    scale,
-                    color_profile,
-                    &target_path,
-                ),
+                ImageExportFormat::Webp => {
+                    if apus_platform::webp_dimensions_supported(phys_size, jpeg_quality) {
+                        apus_platform::save_rgba_as_webp_with_profile(
+                            &rgba,
+                            phys_size,
+                            jpeg_quality,
+                            scale,
+                            color_profile,
+                            &target_path,
+                        )
+                    } else {
+                        let png_path = target_path.with_extension("png");
+                        apus_platform::save_rgba_as_png_with_profile(
+                            &rgba,
+                            phys_size,
+                            scale,
+                            color_profile,
+                            &png_path,
+                        )
+                    }
+                }
             })
             .await;
 
@@ -832,7 +845,15 @@ impl PinController {
                 return;
             }
             match write_res {
-                Ok(Ok(())) => ctrl.show_toast(display_name),
+                Ok(Ok(())) => {
+                    if export_format == ImageExportFormat::Webp
+                        && !apus_platform::webp_dimensions_supported(phys_size, jpeg_quality)
+                    {
+                        ctrl.show_toast(strings(ctrl.lang()).notify_webp_saved_as_png);
+                    } else {
+                        ctrl.show_toast(display_name);
+                    }
+                }
                 Ok(Err(err)) => {
                     tracing::error!(error = %err, format = export_format.id(), "failed to save Smart Pin image");
                     ctrl.show_toast(strings(ctrl.lang()).scroll_export_failed);

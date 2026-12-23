@@ -57,6 +57,7 @@ pub use export::{
     encode_rgba_to_webp_with_profile, png_scale_factor_from_bytes, save_rgba_as_jpeg,
     save_rgba_as_jpeg_with_profile, save_rgba_as_png, save_rgba_as_png_with_profile,
     save_rgba_as_png_with_scale, save_rgba_as_webp, save_rgba_as_webp_with_profile,
+    webp_dimensions_supported,
 };
 pub use media::{
     GifExportOptions, PreviewAudioPlayer, composite_blur_mosaic_gpu, export_mp4_to_gif,

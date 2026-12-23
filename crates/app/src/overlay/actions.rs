@@ -16,7 +16,7 @@ use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 use apus_core::settings::{AppSettings, CaptureColorProfile, ImageExportFormat, format_filename};
 use apus_platform::{
     PermissionStatus, PlatformError, open_url_in_browser, save_rgba_as_jpeg_with_profile,
-    save_rgba_as_png_with_profile, save_rgba_as_webp_with_profile,
+    save_rgba_as_png_with_profile, save_rgba_as_webp_with_profile, webp_dimensions_supported,
 };
 use nsh_core::prelude::blocking;
 
@@ -129,14 +129,21 @@ fn save_rgba_with_format(
             color_profile,
             path,
         ),
-        ImageExportFormat::Webp => save_rgba_as_webp_with_profile(
-            rgba,
-            size,
-            jpeg_quality,
-            scale_factor,
-            color_profile,
-            path,
-        ),
+        ImageExportFormat::Webp => {
+            if webp_dimensions_supported(size, jpeg_quality) {
+                save_rgba_as_webp_with_profile(
+                    rgba,
+                    size,
+                    jpeg_quality,
+                    scale_factor,
+                    color_profile,
+                    path,
+                )
+            } else {
+                let png_path = path.with_extension("png");
+                save_rgba_as_png_with_profile(rgba, size, scale_factor, color_profile, &png_path)
+            }
+        }
     }
 }
 
@@ -297,8 +304,20 @@ impl OverlayController {
                 }
                 match res {
                     Ok(Ok(())) => {
+                        let saved_path = if effective_format == ImageExportFormat::Webp
+                            && !webp_dimensions_supported(size, jpeg_quality)
+                        {
+                            path.with_extension("png")
+                        } else {
+                            path.clone()
+                        };
+                        let saved_name = saved_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&display_name)
+                            .to_string();
                         bridge_task.record_recent_capture(RecentCapture {
-                            path: path.to_string_lossy().into_owned(),
+                            path: saved_path.to_string_lossy().into_owned(),
                             kind: RecentCaptureKind::Screenshot,
                             timestamp_unix_secs: current_unix_secs(),
                             width: size.width,
@@ -306,10 +325,15 @@ impl OverlayController {
                         });
                         if settings.save_notifications {
                             let lang = bridge_task.current_language();
+                            let body = if saved_path != path {
+                                strings(lang).notify_webp_saved_as_png.to_string()
+                            } else {
+                                fmt_notify_saved(lang, &saved_name)
+                            };
                             bridge_task.notify(
                                 "apus.save.ok",
                                 strings(lang).notify_title,
-                                &fmt_notify_saved(lang, &display_name),
+                                &body,
                             );
                         }
                     }

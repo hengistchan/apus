@@ -196,6 +196,15 @@ fn write_image_no_overwrite(
     jpeg_quality: u8,
     dest: &Path,
 ) -> Result<(), String> {
+    let fallback_png = format == ImageExportFormat::Webp
+        && !apus_platform::webp_dimensions_supported(size, jpeg_quality);
+    let dest_buf;
+    let dest = if fallback_png {
+        dest_buf = dest.with_extension("png");
+        dest_buf.as_path()
+    } else {
+        dest
+    };
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -222,14 +231,26 @@ fn write_image_no_overwrite(
             color_profile,
             &tmp_path,
         ),
-        ImageExportFormat::Webp => apus_platform::save_rgba_as_webp_with_profile(
-            rgba,
-            size,
-            jpeg_quality,
-            scale_factor,
-            color_profile,
-            &tmp_path,
-        ),
+        ImageExportFormat::Webp => {
+            if apus_platform::webp_dimensions_supported(size, jpeg_quality) {
+                apus_platform::save_rgba_as_webp_with_profile(
+                    rgba,
+                    size,
+                    jpeg_quality,
+                    scale_factor,
+                    color_profile,
+                    &tmp_path,
+                )
+            } else {
+                apus_platform::save_rgba_as_png_with_profile(
+                    rgba,
+                    size,
+                    scale_factor,
+                    color_profile,
+                    &tmp_path,
+                )
+            }
+        }
     };
     encode_res.map_err(|err| err.to_string())?;
 

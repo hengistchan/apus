@@ -243,6 +243,8 @@ pub struct Strings {
     pub notify_clipboard_empty: &'static str,
     pub notify_recent_missing: &'static str,
     pub notify_capture_failed: &'static str,
+    pub notify_settings_persist_failed: &'static str,
+    pub notify_webp_saved_as_png: &'static str,
 
     // Tray menu
     pub tray_capture_area: &'static str,
@@ -487,6 +489,8 @@ const EN: Strings = Strings {
     notify_clipboard_empty: "Clipboard is empty.",
     notify_recent_missing: "File no longer exists and was removed from Recent Captures.",
     notify_capture_failed: "Could not capture the screen. Try again.",
+    notify_settings_persist_failed: "Could not save preferences to disk.",
+    notify_webp_saved_as_png: "This image is too tall for WebP, so it was saved as PNG.",
 
     tray_capture_area: "Capture Area",
     tray_record_screen: "Record Screen",
@@ -728,6 +732,8 @@ const ZH_CN: Strings = Strings {
     notify_clipboard_empty: "剪贴板为空。",
     notify_recent_missing: "文件已不存在，已从最近截图中移除。",
     notify_capture_failed: "无法截取屏幕，请重试。",
+    notify_settings_persist_failed: "无法将偏好设置写入磁盘。",
+    notify_webp_saved_as_png: "图片高度超出 WebP 上限，已改存为 PNG。",
 
     tray_capture_area: "截取区域",
     tray_record_screen: "录制屏幕",
@@ -1202,6 +1208,11 @@ mod tests {
                 ("notify_clipboard_empty", catalog.notify_clipboard_empty),
                 ("notify_recent_missing", catalog.notify_recent_missing),
                 ("notify_capture_failed", catalog.notify_capture_failed),
+                (
+                    "notify_settings_persist_failed",
+                    catalog.notify_settings_persist_failed,
+                ),
+                ("notify_webp_saved_as_png", catalog.notify_webp_saved_as_png),
                 ("tray_capture_area", catalog.tray_capture_area),
                 ("tray_record_screen", catalog.tray_record_screen),
                 ("tray_recent_captures", catalog.tray_recent_captures),

@@ -399,6 +399,17 @@ fn encode_rgba_to_jpeg_macos(
 
 /// Maximum width or height accepted by the lossless WebP (VP8L) bitstream format.
 const MAX_WEBP_DIMENSION: u32 = 16_384;
+
+/// Returns whether `size` can be encoded as WebP at `quality`.
+#[must_use]
+pub fn webp_dimensions_supported(size: PhysicalSize, quality: u8) -> bool {
+    let max_dim = if quality >= 100 {
+        MAX_WEBP_DIMENSION
+    } else {
+        MAX_LOSSY_WEBP_DIMENSION
+    };
+    size.width > 0 && size.height > 0 && size.width <= max_dim && size.height <= max_dim
+}
 /// Maximum width or height accepted by `image-webp` 0.2.5 lossy VP8 encoding
 /// (its 14-bit frame header masks dimensions with `& 0x3FFF`, turning `16_384` into `0`).
 const MAX_LOSSY_WEBP_DIMENSION: u32 = 16_383;
@@ -831,6 +842,22 @@ mod tests {
         {
             assert!(matches!(res, Err(PlatformError::Unimplemented(_))));
         }
+    }
+
+    #[test]
+    fn webp_export_falls_back_when_scroll_height_exceeds_vp8_limit() {
+        assert!(!webp_dimensions_supported(
+            PhysicalSize::new(1280, 20_000),
+            85
+        ));
+        assert!(webp_dimensions_supported(
+            PhysicalSize::new(1280, 16_000),
+            85
+        ));
+        assert!(webp_dimensions_supported(
+            PhysicalSize::new(1280, 16_384),
+            100
+        ));
     }
 
     #[test]
