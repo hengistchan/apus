@@ -108,7 +108,7 @@ export const TRANSLATIONS = {
       pinBadge: '纯原生浮窗贴图',
       pinTitle: '按 P 钉在桌面，0.10 ms 丝滑缩放',
       pinDesc:
-        '采用纯原生 NSPanel + CALayer 无边框置顶浮窗，单张仅占 ~4–6 MB 内存。支持双指捏合与滚轮锚定光标 120fps 缩放、⌘+滚轮调透明度，以及贴图内直接按 O 识字。',
+        '采用纯原生 NSPanel + CALayer 无边框置顶浮窗，单张仅占 ~4–6 MB 内存。支持双指捏合与滚轮锚定光标 120fps 缩放、⌘+滚轮调透明度，以及贴图内直接按 O 识字。菜单栏「贴图剪贴板」和 apus://pin-clipboard 会贴上当前剪贴板图片或文本卡片。',
 
       prefsBadge: 'macOS 原生偏好设置',
       prefsTitle: '双语自适应、登录自启与渐进式权限',
@@ -318,7 +318,7 @@ export const TRANSLATIONS = {
       pinBadge: 'Native Smart Pin',
       pinTitle: 'Press P to float borderless reference pins',
       pinDesc:
-        'Pure native NSPanel + CALayer windows (~4–6 MB each) with 0.10 ms cursor-anchored 120fps pinch/scroll zoom, ⌘+Scroll opacity control, and direct in-pin OCR with O.',
+        'Pure native NSPanel + CALayer windows (~4–6 MB each) with 0.10 ms cursor-anchored 120fps pinch/scroll zoom, ⌘+Scroll opacity control, and direct in-pin OCR with O. Pin Clipboard and apus://pin-clipboard pin the current clipboard image or text card.',
 
       prefsBadge: 'Native macOS Preferences',
       prefsTitle: 'Bilingual, Launch at Login & progressive privacy',
