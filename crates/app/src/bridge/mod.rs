@@ -2,8 +2,8 @@
 //!
 //! Centralizes all command dispatch, reactive state (`Signal`), settings
 //! persistence (`SharedSettings`), NSH desktop integrations (Tray, Global
-//! Shortcuts, Clipboard, Save/Open Dialogs, Launch-at-Login), and
-//! `apus-platform` background orchestration.
+//! Shortcuts, Clipboard, Save/Open Dialogs, Notifications, Launch-at-Login),
+//! URL-scheme command routing, and `apus-platform` background orchestration.
 //!
 //! ## Future TSX Extension Point
 //!
@@ -13,45 +13,81 @@
 //! directly to [`AppBridge`]'s methods and signals without rewriting any
 //! capture, annotation, OCR, pin, scroll, recording, or settings logic.
 
+mod capture;
+mod export;
+mod pin;
+mod recording;
 mod sessions;
 mod settings_store;
 mod shortcuts;
+mod tray;
 
+pub use export::{local_utc_offset_secs, timestamp_filename};
 pub use sessions::{CaptureSession, OverlayMode, PinEntry, RecordingSession, ScrollSession};
 pub use settings_store::SharedSettings;
 pub use shortcuts::{ShortcutSuspensionGuard, hotkey_to_nsh_keystroke};
 
-use shortcuts::tray_labels;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
-use apus_core::image::RgbaImageData;
-use apus_core::pin::{
-    PinState, StuckOverlayTracker, clamp_pin_origin_to_displays, classify_pin_display_placement,
-};
-use apus_core::recording::RecordingOptions;
-use apus_core::settings::{AppSettings, Hotkey, ThemePreference};
-use apus_platform::{PermissionStatus, PlatformError, PlatformServices, default_services};
-use nsh_core::element::Answer;
-use nsh_core::element::desktop::{
-    MenuItem, WindowRef, displays as desktop_displays, quit, register_global_shortcut, set_tray,
-    tray, unregister_all_global_shortcuts,
-};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
-use nsh_core::prelude::{
-    Owner, ReadSignal, Signal, SignalEquals, blocking, pick_paths, pick_save_path,
-    set_clipboard_text, set_interval, set_timeout, signal, signal_with, spawn, try_os, untracked,
-};
+use apus_core::capture::{RecentCapture, RecentCaptureList};
+use apus_core::coords::LogicalRect;
+use apus_core::settings::{AppSettings, ResolvedLanguage, ThemePreference};
+use apus_platform::{PermissionStatus, PlatformServices, default_services};
+use nsh_core::element::desktop::WindowRef;
+use nsh_core::prelude::{Owner, ReadSignal, Signal, SignalEquals, signal, signal_with, spawn};
 
-use crate::diagnostics::{self, PinStuckOverlayReport};
-use crate::i18n::{resolve_language, strings};
+use crate::diagnostics;
+use crate::i18n::resolve_language;
 use crate::theme::{SurfaceTheme, apply_theme_preference};
-use apus_core::settings::ResolvedLanguage;
 
-/// Localized menu bar tray item labels matching the active UI language.
+/// Parsed command routed by [`AppBridge::handle_url_command`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlCommand {
+    Capture,
+    Record,
+    PinClipboard,
+    Preferences,
+}
+
+/// Strictly parses an `apus://<host>` command URL.
+///
+/// Requires exact `apus` scheme (case-insensitive), rejects whitespace, control
+/// characters, backslashes, userinfo (`@`), and unexpected subpaths (only empty
+/// path or `"/"` is accepted).
+fn parse_url_command(raw: &str) -> Option<UrlCommand> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("apus") {
+        return None;
+    }
+    if rest
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let after_query = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (host, path) = match after_query.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (after_query, ""),
+    };
+    if host.is_empty() || host.contains('@') || host.contains(':') {
+        return None;
+    }
+    if !path.is_empty() {
+        return None;
+    }
+    match host {
+        "capture" => Some(UrlCommand::Capture),
+        "record" => Some(UrlCommand::Record),
+        "pin-clipboard" => Some(UrlCommand::PinClipboard),
+        "preferences" => Some(UrlCommand::Preferences),
+        _ => None,
+    }
+}
+
 /// Shared reactive application controller & native bridge.
 ///
 /// Cheap to clone (`Copy` signals + `Arc` handles) and safe to pass into
@@ -76,6 +112,12 @@ pub struct AppBridge {
     scroll_session: Signal<Option<ScrollSession>>,
     /// Active Screen Recording or Preview session, if any.
     recording_session: Signal<Option<RecordingSession>>,
+    /// Bounded recent-captures list mirrored into [`Self::recent_captures`].
+    recent_captures_list: Arc<Mutex<RecentCaptureList>>,
+    /// Reactive snapshot of recent saved captures (most recent first, max 10).
+    recent_captures: Signal<Vec<RecentCapture>>,
+    /// Last confirmed `(display_id, region)` for Repeat Last Region.
+    last_selection: Signal<Option<(u32, LogicalRect)>>,
     /// Whether the Preferences window is open.
     preferences_open: Signal<bool>,
     /// Set to `true` when Preferences was opened via "Check for Updates".
@@ -86,6 +128,8 @@ pub struct AppBridge {
     next_id: Arc<AtomicU64>,
     /// Re-entrancy guard preventing overlapping `ScreenCaptureKit` snapshots.
     capture_in_flight: Arc<AtomicBool>,
+    /// Monotonic generation counter cancelling superseded delayed captures.
+    capture_delay_generation: Arc<AtomicU64>,
     /// Ensures the 5s Smart Pin stuck-overlay watchdog timer is started once.
     watchdog_started: Arc<AtomicBool>,
     /// Active RAII global-shortcut suspension count (e.g. while recording a hotkey).
@@ -98,15 +142,6 @@ pub struct AppBridge {
     pin_windows: Signal<Vec<(u64, WindowRef)>>,
     /// Root reactive [`Owner`] that owns all [`AppBridge`] signals.
     owner: Owner,
-}
-
-/// RAII guard releasing [`AppBridge::capture_in_flight`] even if the capture task is cancelled.
-struct CaptureInFlightGuard(Arc<AtomicBool>);
-
-impl Drop for CaptureInFlightGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
 }
 
 impl AppBridge {
@@ -260,11 +295,15 @@ impl AppBridge {
             pins: signal(Vec::new()),
             scroll_session: signal(None),
             recording_session: signal(None),
+            recent_captures_list: Arc::new(Mutex::new(RecentCaptureList::new())),
+            recent_captures: signal(Vec::new()),
+            last_selection: signal(None),
             preferences_open: signal(false),
             preferences_check_updates: signal(false),
             startup_hotkey_failed: signal(false),
             next_id: Arc::new(AtomicU64::new(1)),
             capture_in_flight: Arc::new(AtomicBool::new(false)),
+            capture_delay_generation: Arc::new(AtomicU64::new(0)),
             watchdog_started: Arc::new(AtomicBool::new(false)),
             shortcut_suspensions: Arc::new(AtomicUsize::new(0)),
             shortcut_generation: Arc::new(AtomicU64::new(0)),
@@ -387,689 +426,23 @@ impl AppBridge {
         }
     }
 
-    /// Registers `capture_hotkey` and `record_hotkey` under a detached NSH
-    /// [`Owner`] (so closing Preferences never unregisters them) and returns
-    /// `(generation, capture_ok, record_ok)` so callers can ignore superseded
-    /// registration answers.
-    pub fn register_shortcuts_for(
-        &self,
-        capture_hotkey: Hotkey,
-        record_hotkey: Hotkey,
-    ) -> (u64, Answer<bool>, Answer<bool>) {
-        let generation = self.shortcut_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let capture_keystroke = hotkey_to_nsh_keystroke(capture_hotkey);
-        let record_keystroke = hotkey_to_nsh_keystroke(record_hotkey);
-        let bridge_cap = self.clone();
-        let bridge_rec = self.clone();
-
-        let (capture_answer, record_answer) = Owner::detached().run(|| {
-            unregister_all_global_shortcuts();
-            let cap = register_global_shortcut(&capture_keystroke, move || {
-                bridge_cap.start_capture(OverlayMode::Screenshot);
-            });
-            let rec = register_global_shortcut(&record_keystroke, move || {
-                bridge_rec.trigger_record_shortcut();
-            });
-            (cap, rec)
-        });
-
-        tracing::info!(
-            generation,
-            capture = %capture_keystroke,
-            record = %record_keystroke,
-            "registered NSH global shortcuts"
-        );
-        (generation, capture_answer, record_answer)
-    }
-
-    /// Returns `true` when `generation` is still the latest global-shortcut registration.
-    #[must_use]
-    pub fn is_latest_shortcut_generation(&self, generation: u64) -> bool {
-        self.shortcut_generation.load(Ordering::Acquire) == generation
-    }
-
-    /// Temporarily suspends all global shortcuts until the returned
-    /// [`ShortcutSuspensionGuard`] is dropped (or disarmed).
-    #[must_use]
-    pub fn suspend_global_shortcuts(&self) -> ShortcutSuspensionGuard {
-        let prev = self.shortcut_suspensions.fetch_add(1, Ordering::AcqRel);
-        if prev == 0 {
-            self.shortcut_generation.fetch_add(1, Ordering::AcqRel);
-            unregister_all_global_shortcuts();
-        }
-        ShortcutSuspensionGuard {
-            bridge: self.clone(),
-            disarmed: false,
-        }
-    }
-
-    /// Registers `capture_hotkey` and `record_hotkey` via NSH's built-in
-    /// desktop global shortcut API and tracks registration failures on
-    /// [`Self::startup_hotkey_failed`].
-    pub fn sync_global_shortcuts(&self) {
-        let current = self.settings.get_untracked();
-        let cap_label = hotkey_to_nsh_keystroke(current.capture_hotkey);
-        let rec_label = hotkey_to_nsh_keystroke(current.record_hotkey);
-        let (generation, capture_answer, record_answer) =
-            self.register_shortcuts_for(current.capture_hotkey, current.record_hotkey);
-
-        let bridge = self.clone();
-        let failed_sig = self.startup_hotkey_failed;
-        self.spawn_detached(async move {
-            let cap_ok = capture_answer.await;
-            let rec_ok = record_answer.await;
-            if !bridge.is_latest_shortcut_generation(generation) {
-                return;
-            }
-            let any_failed = !cap_ok || !rec_ok;
-            failed_sig.set(any_failed);
-            if !cap_ok {
-                tracing::warn!(
-                    shortcut = %cap_label,
-                    "failed to register global capture shortcut"
-                );
-            }
-            if !rec_ok {
-                tracing::warn!(
-                    shortcut = %rec_label,
-                    "failed to register global record shortcut"
-                );
-            }
-        });
-    }
-
-    /// Temporary workaround for `nsh-platform-macos` 0.10.0: `tray::set` creates the
-    /// `NSStatusItem` with `NSVariableStatusItemLength`, attaches `NSMenu`, and then
-    /// loads the SVG icon asynchronously. Registering the icon first without a menu
-    /// lets AppKit finish launching and size the status item before `sync_tray()`
-    /// attaches the `NSMenu` for the first time, preventing a fixed rightward offset
-    /// on the initial menu-bar click.
-    fn bootstrap_tray(&self) {
-        const TRAY_MENU_ATTACH_DELAY_MS: u64 = 250;
-
-        Owner::detached().run(|| {
-            set_tray(
-                tray()
-                    .icon(nsh_core::element::ImageSrc::svg_markup(
-                        crate::icons::TRAY_APUS_SVG,
-                    ))
-                    .tooltip("Apus"),
-            );
-        });
-
-        if !self.owner.is_live() {
-            return;
-        }
-        let bridge = self.clone();
-        self.owner.run(|| {
-            drop(set_timeout(
-                Duration::from_millis(TRAY_MENU_ATTACH_DELAY_MS),
-                move || {
-                    if bridge.owner.is_live() {
-                        bridge.sync_tray();
-                    }
-                },
-            ));
-        });
-    }
-
-    /// Configures or refreshes the NSH system tray / macOS menu-bar icon and menu.
-    pub fn sync_tray(&self) {
-        let current = self.settings.get_untracked();
-        let lang = resolve_language(current.language);
-        let t = strings(lang);
-        let has_pins = !self.pins.get_untracked().is_empty();
-        let (capture_text, record_text, prefs_text, updates_text, quit_text) =
-            tray_labels(lang, current.capture_hotkey, current.record_hotkey);
-
-        let b_capture = self.clone();
-        let b_record = self.clone();
-        let b_recover = self.clone();
-        let b_prefs = self.clone();
-        let b_updates = self.clone();
-
-        let mut menu = vec![
-            MenuItem::new(capture_text)
-                .on_select(move || b_capture.start_capture(OverlayMode::Screenshot)),
-            MenuItem::new(record_text).on_select(move || b_record.trigger_record_shortcut()),
-            MenuItem::separator(),
-        ];
-        if has_pins {
-            menu.push(
-                MenuItem::new(t.tray_fix_pins)
-                    .on_select(move || b_recover.recover_unresponsive_pins()),
-            );
-        }
-        menu.push(MenuItem::new(prefs_text).on_select(move || b_prefs.open_preferences()));
-        menu.push(
-            MenuItem::new(updates_text)
-                .on_select(move || b_updates.open_preferences_check_updates()),
-        );
-        menu.push(MenuItem::separator());
-        menu.push(MenuItem::new(quit_text).on_select(quit));
-
-        // Bind the tray menu to a detached Owner so calling `sync_tray()` from
-        // inside a `dynamic` or `effect` (e.g., switching language in Preferences)
-        // never disposes the tray handlers when that reactive scope reruns.
-        Owner::detached().run(|| {
-            set_tray(
-                tray()
-                    .icon(nsh_core::element::ImageSrc::svg_markup(
-                        crate::icons::TRAY_APUS_SVG,
-                    ))
-                    .tooltip("Apus")
-                    .menu(menu),
-            );
-        });
-    }
-
-    /// Triggers a fresh per-display capture session:
-    /// 1. Acquires the re-entrancy guard and closes any open overlay.
-    /// 2. Verifies Screen Recording permission (opens Preferences if denied).
-    /// 3. Captures all display frames + window snapshot in parallel off-thread
-    ///    BEFORE showing any overlay window (`AGENTS.md` section 4.2).
-    /// 4. Publishes the [`CaptureSession`] to `self.overlay_session`.
-    pub fn start_capture(&self, mode: OverlayMode) {
-        if self
-            .capture_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            tracing::debug!("capture snapshot already in flight; ignoring duplicate trigger");
-            return;
-        }
-
-        let _in_flight_guard = CaptureInFlightGuard(Arc::clone(&self.capture_in_flight));
-
-        // Hide any existing overlay BEFORE taking a fresh snapshot.
-        self.locked_display.set(None);
-        self.overlay_session.set(None);
-
-        let Some(services) = self.services.clone() else {
-            tracing::warn!("start_capture called without platform services");
-            return;
-        };
-
-        if services.permissions.screen_recording_status() != PermissionStatus::Granted {
-            tracing::warn!("Screen Recording permission not granted; requesting access");
-            let _ = services.permissions.request_screen_recording();
-            self.open_preferences();
-            return;
-        }
-
-        let bridge = self.clone();
-        self.spawn_detached(async move {
-            let _guard = _in_flight_guard;
-            let started = Instant::now();
-            let result = blocking(move || {
-                std::thread::scope(|scope| {
-                    let win_handle = scope.spawn(|| services.windows.snapshot_windows());
-                    let frames_res = services.capturer.capture_all_displays();
-                    let win_res = win_handle.join().map_err(|_| {
-                        PlatformError::Backend("window snapshot thread panicked".to_string())
-                    })?;
-                    Ok::<_, PlatformError>((frames_res?, win_res?))
-                })
-            })
-            .await;
-
-            drop(_guard);
-
-            match result {
-                Ok(Ok((frames, windows))) => {
-                    let frame_bytes: usize = frames.iter().map(|f| f.pixels.len()).sum();
-                    let session = CaptureSession {
-                        id: bridge.alloc_id(),
-                        mode,
-                        frames: Arc::new(frames),
-                        windows: Arc::new(windows),
-                    };
-                    let mem = apus_platform::process_memory_snapshot();
-                    tracing::info!(
-                        displays = session.frames.len(),
-                        capture_ms = started.elapsed().as_millis(),
-                        "capture snapshot ready for NSH overlay"
-                    );
-                    tracing::info!(
-                        target: "apus::mem",
-                        displays = session.frames.len(),
-                        frame_buffers_mb = format_args!("{:.1}", frame_bytes as f64 / (1024.0 * 1024.0)),
-                        phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
-                        resident_mb = format_args!("{:.1}", mem.resident_mb),
-                        "capture_overlay_ready"
-                    );
-                    bridge.overlay_session.set(Some(session));
-                }
-                Ok(Err(PlatformError::PermissionDenied(_))) => {
-                    tracing::warn!("ScreenCaptureKit permission denied; opening Preferences");
-                    bridge.open_preferences();
-                }
-                Ok(Err(err)) => {
-                    tracing::error!(error = %err, "failed to snapshot displays before overlay");
-                }
-                Err(join_err) => {
-                    tracing::error!(error = %join_err, "capture background task failed");
-                }
-            }
-        });
-    }
-
-    /// Dismisses all active capture overlay windows.
-    pub fn close_overlay(&self) {
-        self.locked_display.set(None);
-        self.overlay_session.set(None);
-        nsh_core::image::budget().clear();
-        let mem = apus_platform::process_memory_snapshot();
-        tracing::info!(
-            target: "apus::mem",
-            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
-            resident_mb = format_args!("{:.1}", mem.resident_mb),
-            "overlay_closed"
-        );
-        apus_platform::schedule_memory_relief();
-    }
-
-    /// Registers a live Smart Pin [`WindowRef`] for watchdog bounds probing.
-    pub fn register_pin_window(&self, pin_id: u64, window: WindowRef) {
-        self.pin_windows.update(|list| {
-            list.retain(|(id, _)| *id != pin_id);
-            list.push((pin_id, window));
-        });
-    }
-
-    /// Unregisters a Smart Pin [`WindowRef`] when its panel unmounts.
-    pub fn unregister_pin_window(&self, pin_id: u64) {
-        self.pin_windows.update(|list| {
-            list.retain(|(id, _)| *id != pin_id);
-        });
-    }
-
-    /// Returns a snapshot of live Smart Pin `(id, global_bounds)` pairs.
-    #[must_use]
-    pub fn pin_frames_snapshot(&self) -> Vec<(u64, LogicalRect)> {
-        let windows = self.pin_windows.get_untracked();
-        let mut frames = Vec::with_capacity(windows.len());
-        for (id, win) in windows {
-            if let Some(win_state) = win.state() {
-                let b = win_state.bounds;
-                frames.push((
-                    id,
-                    LogicalRect::new(
-                        f64::from(b.origin.x.0),
-                        f64::from(b.origin.y.0),
-                        f64::from(b.size.width.0),
-                        f64::from(b.size.height.0),
-                    ),
-                ));
-            }
-        }
-        if frames.is_empty() {
-            for pin in self.pins.get_untracked() {
-                let sz = pin.state.current_size();
-                frames.push((
-                    pin.id,
-                    LogicalRect::new(pin.origin.x, pin.origin.y, sz.width, sz.height),
-                ));
-            }
-        }
-        frames
-    }
-
-    fn active_display_bounds(&self) -> Vec<LogicalRect> {
-        let mut rects: Vec<LogicalRect> = if try_os().is_some() {
-            untracked(|| {
-                desktop_displays()
-                    .into_iter()
-                    .map(|d| {
-                        LogicalRect::new(
-                            f64::from(d.bounds.origin.x.0),
-                            f64::from(d.bounds.origin.y.0),
-                            f64::from(d.bounds.size.width.0),
-                            f64::from(d.bounds.size.height.0),
-                        )
-                    })
-                    .collect()
-            })
-        } else {
-            Vec::new()
-        };
-        if rects.is_empty()
-            && let Some(services) = &self.services
-            && let Ok(list) = services.capturer.list_displays()
-        {
-            rects = list.into_iter().map(|d| d.bounds).collect();
-        }
-        rects
-    }
-
-    /// Starts the periodic 5s watchdog detecting stuck macOS `WindowManager`
-    /// `"Gesture Blocking Overlay"` windows covering active Smart Pins.
+    /// Routes an `apus://` URL command (`capture`, `record`, `pin-clipboard`,
+    /// or `preferences`).
     ///
-    /// Runs zero OS queries when no pins are open; never auto-kills processes —
-    /// only logs + reports a single Sentry warning per episode while exposing
-    /// the tray's manual `"Fix Unresponsive Pins"` action.
-    fn start_pin_watchdog(&self) {
-        if try_os().is_none()
-            || self
-                .watchdog_started
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
-            return;
-        }
-        if !self.owner.is_live() {
-            return;
-        }
-        let bridge = self.clone();
-        let tracker = Arc::new(Mutex::new(StuckOverlayTracker::default()));
-        self.owner.run(|| {
-            drop(set_interval(Duration::from_secs(5), move || {
-                if !bridge.owner.is_live() {
-                    return;
-                }
-                if bridge.pins.get_untracked().is_empty() {
-                    if let Ok(mut t) = tracker.lock() {
-                        t.reset();
-                    }
-                    return;
-                }
-                let pin_frames = bridge.pin_frames_snapshot();
-                let probe = probe_stuck_pin_overlay_hook(&pin_frames);
-                let is_blocking = probe
-                    .as_ref()
-                    .is_some_and(|p| !p.affected_pin_ids.is_empty());
-                let transition = tracker
-                    .lock()
-                    .ok()
-                    .map(|mut t| t.observe(is_blocking));
-                if let (Some(probe), Some(transition)) = (probe, transition)
-                    && transition.should_report
-                {
-                    tracing::warn!(
-                        target: "apus::pin",
-                        os_version = %probe.os_version,
-                        window_manager_present = probe.window_manager_present,
-                        consecutive_hits = transition.consecutive_hits,
-                        display_count = probe.displays.len(),
-                        affected_pin_ids = ?probe.affected_pin_ids,
-                        blocking_overlays = ?probe.blocking_overlay_frames,
-                        pin_frames = ?probe.pin_frames,
-                        "pin_stuck_overlay detected; user can recover via tray 'Fix Unresponsive Pins'"
-                    );
-                    diagnostics::report_pin_stuck_overlay(&probe, transition.consecutive_hits);
-                }
-            }));
-        });
-    }
-
-    /// Invokes user-triggered Smart Pin recovery (tray `"Fix Unresponsive Pins"`).
-    pub fn recover_unresponsive_pins(&self) {
-        tracing::info!(
-            target: "apus::pin",
-            "user triggered Fix Unresponsive Pins"
-        );
-        std::thread::spawn(move || {
-            if let Err(err) = recover_unresponsive_pins_hook() {
-                tracing::warn!(
-                    target: "apus::pin",
-                    error = %err,
-                    "failed to recover unresponsive Smart Pins"
-                );
-            }
-        });
-        for (_, win) in self.pin_windows.get_untracked() {
-            win.focus();
-        }
-    }
-
-    /// Opens a new floating Smart Pin window (`WindowKind::Panel`), clamping its
-    /// initial origin to active display bounds so it stays reachable.
-    pub fn open_pin(
-        &self,
-        rgba: Arc<[u8]>,
-        pixel_size: PhysicalSize,
-        origin: LogicalPoint,
-        state: PinState,
-    ) -> u64 {
-        let inferred_scale = {
-            let base_w = state.base_size().width;
-            if base_w > 0.0 && pixel_size.width > 0 {
-                (f64::from(pixel_size.width) / base_w).max(1.0)
-            } else {
-                1.0
-            }
+    /// Returns `true` when the URL matched a supported command and was
+    /// dispatched, or `false` if rejected.
+    pub fn handle_url_command(&self, url: &str) -> bool {
+        let Some(cmd) = parse_url_command(url) else {
+            tracing::debug!(url = %url, "ignoring unrecognized or invalid apus:// command");
+            return false;
         };
-        self.open_pin_with_scale(rgba, pixel_size, origin, state, inferred_scale)
-    }
-
-    /// Creates a new floating Smart Pin window with an explicit backing display
-    /// `scale_factor` (avoiding DPI distortion when `state.base_size()` is
-    /// shrunk to fit tall scroll captures).
-    pub fn open_pin_with_scale(
-        &self,
-        rgba: Arc<[u8]>,
-        pixel_size: PhysicalSize,
-        origin: LogicalPoint,
-        state: PinState,
-        scale_factor: f64,
-    ) -> u64 {
-        let id = self.alloc_id();
-        let pin_size = state.current_size();
-        let display_rects = self.active_display_bounds();
-        let clamped_origin = clamp_pin_origin_to_displays(origin, pin_size, &display_rects, 48.0);
-        let placement = classify_pin_display_placement(
-            LogicalRect::new(
-                clamped_origin.x,
-                clamped_origin.y,
-                pin_size.width,
-                pin_size.height,
-            ),
-            &display_rects,
-        );
-        let was_empty = self.pins.get_untracked().is_empty();
-        let entry = PinEntry {
-            id,
-            rgba,
-            pixel_size,
-            origin: clamped_origin,
-            scale_factor: if scale_factor.is_finite() && scale_factor > 0.0 {
-                scale_factor.max(1.0)
-            } else {
-                1.0
-            },
-            state,
-        };
-        let pin_rgba_mb = entry.rgba.len() as f64 / (1024.0 * 1024.0);
-        self.pins.update(|list| list.push(entry));
-        let mem = apus_platform::process_memory_snapshot();
-        tracing::info!(
-            target: "apus::pin",
-            pin_id = id,
-            x = clamped_origin.x,
-            y = clamped_origin.y,
-            w = pin_size.width,
-            h = pin_size.height,
-            cross_display = placement.cross_display,
-            edge_snapped = placement.edge_snapped,
-            display_count = placement.display_count,
-            "pin_created"
-        );
-        tracing::info!(
-            target: "apus::mem",
-            pin_id = id,
-            pin_rgba_mb = format_args!("{pin_rgba_mb:.1}"),
-            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
-            resident_mb = format_args!("{:.1}", mem.resident_mb),
-            "pin_created"
-        );
-        if was_empty && try_os().is_some() {
-            self.sync_tray();
+        match cmd {
+            UrlCommand::Capture => self.start_capture(OverlayMode::Screenshot),
+            UrlCommand::Record => self.trigger_record_shortcut(),
+            UrlCommand::PinClipboard => self.pin_from_clipboard(),
+            UrlCommand::Preferences => self.open_preferences(),
         }
-        id
-    }
-
-    /// Closes a floating Smart Pin window by id.
-    pub fn close_pin(&self, pin_id: u64) {
-        self.close_pin_with_reason(pin_id, "closed");
-    }
-
-    /// Closes a floating Smart Pin window by id and logs the lifecycle `reason`.
-    pub fn close_pin_with_reason(&self, pin_id: u64, reason: &'static str) {
-        let mut removed = false;
-        let mut now_empty = false;
-        self.pins.update(|list| {
-            let before = list.len();
-            list.retain(|p| p.id != pin_id);
-            removed = list.len() != before;
-            now_empty = list.is_empty();
-        });
-        self.unregister_pin_window(pin_id);
-        if removed {
-            let mem = apus_platform::process_memory_snapshot();
-            tracing::info!(
-                target: "apus::pin",
-                pin_id,
-                reason,
-                "pin_closed"
-            );
-            tracing::info!(
-                target: "apus::mem",
-                pin_id,
-                reason,
-                remaining_pins = self.pins.get_untracked().len(),
-                phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
-                resident_mb = format_args!("{:.1}", mem.resident_mb),
-                "pin_closed"
-            );
-            if now_empty && try_os().is_some() {
-                self.sync_tray();
-            }
-            nsh_core::image::budget().clear();
-            apus_platform::schedule_memory_relief();
-        }
-    }
-
-    /// Starts a Scroll Capture session for `region` on `display`.
-    pub fn start_scroll(&self, display: DisplayInfo, region: LogicalRect) -> u64 {
-        self.start_scroll_with_seed(display, region, None)
-    }
-
-    /// Starts a Scroll Capture session for `region` on `display`, optionally
-    /// seeding the stitcher immediately at t=0 from `seed`.
-    pub fn start_scroll_with_seed(
-        &self,
-        display: DisplayInfo,
-        region: LogicalRect,
-        seed: Option<RgbaImageData>,
-    ) -> u64 {
-        let id = self.alloc_id();
-        self.locked_display.set(None);
-        self.overlay_session.set(None);
-        self.scroll_session.set(Some(ScrollSession {
-            id,
-            display,
-            region,
-            seed_frame: seed,
-        }));
-        let mem = apus_platform::process_memory_snapshot();
-        tracing::info!(
-            target: "apus::mem",
-            scroll_id = id,
-            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
-            resident_mb = format_args!("{:.1}", mem.resident_mb),
-            "scroll_started"
-        );
-        id
-    }
-
-    /// Dismisses the active Scroll Capture session.
-    pub fn close_scroll(&self) {
-        self.scroll_session.set(None);
-        nsh_core::image::budget().clear();
-        let mem = apus_platform::process_memory_snapshot();
-        tracing::info!(
-            target: "apus::mem",
-            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
-            resident_mb = format_args!("{:.1}", mem.resident_mb),
-            "scroll_closed"
-        );
-        apus_platform::schedule_memory_relief();
-    }
-
-    /// Handles the global Record Screen shortcut: stops an active recording
-    /// if one is running, otherwise enters recording region selection.
-    pub fn trigger_record_shortcut(&self) {
-        if let Some(active) = self.recording_session.get_untracked()
-            && active.is_recording
-        {
-            self.stop_recording();
-            return;
-        }
-        self.start_capture(OverlayMode::Record);
-    }
-
-    /// Starts a Screen Recording session for `region` on `display` using default
-    /// [`RecordingOptions`].
-    pub fn start_recording(&self, display: DisplayInfo, region: LogicalRect) -> u64 {
-        self.start_recording_with_options(display, region, RecordingOptions::default())
-    }
-
-    /// Starts a Screen Recording session for `region` on `display` with explicit
-    /// user-configured [`RecordingOptions`].
-    pub fn start_recording_with_options(
-        &self,
-        display: DisplayInfo,
-        region: LogicalRect,
-        options: RecordingOptions,
-    ) -> u64 {
-        let id = self.alloc_id();
-        self.overlay_session.set(None);
-        self.recording_session.set(Some(RecordingSession {
-            id,
-            display,
-            region,
-            options,
-            is_recording: true,
-        }));
-        let mem = apus_platform::process_memory_snapshot();
-        tracing::info!(
-            target: "apus::mem",
-            recording_id = id,
-            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
-            resident_mb = format_args!("{:.1}", mem.resident_mb),
-            "recording_started"
-        );
-        id
-    }
-
-    /// Transitions an active recording into preview mode.
-    pub fn stop_recording(&self) {
-        self.recording_session.update(|slot| {
-            if let Some(session) = slot {
-                session.is_recording = false;
-            }
-        });
-        let mem = apus_platform::process_memory_snapshot();
-        tracing::info!(
-            target: "apus::mem",
-            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
-            resident_mb = format_args!("{:.1}", mem.resident_mb),
-            "recording_stopped_preview"
-        );
-    }
-
-    /// Closes the active recording HUD or preview window.
-    pub fn close_recording(&self) {
-        self.recording_session.set(None);
-        nsh_core::image::budget().clear();
-        let mem = apus_platform::process_memory_snapshot();
-        tracing::info!(
-            target: "apus::mem",
-            phys_footprint_mb = format_args!("{:.1}", mem.phys_footprint_mb),
-            resident_mb = format_args!("{:.1}", mem.resident_mb),
-            "recording_closed"
-        );
-        apus_platform::schedule_memory_relief();
+        true
     }
 
     /// Registers or clears the active Preferences [`WindowRef`] so re-opening
@@ -1110,173 +483,6 @@ impl AppBridge {
         self.preferences_check_updates.set(false);
         apus_platform::schedule_memory_relief();
     }
-
-    /// Copies plain UTF-8 text to the system clipboard via NSH's built-in clipboard API.
-    pub fn copy_text(&self, text: impl Into<String>) {
-        drop(set_clipboard_text(text));
-    }
-
-    /// Copies a raw straight RGBA8 image directly to the system clipboard via
-    /// `apus-platform` (`NSPasteboard`, avoiding temp-file PNG round-trips).
-    pub fn copy_rgba_image(&self, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-        self.copy_rgba_image_with_scale(width, height, rgba, 1.0)
-    }
-
-    /// Copies a raw straight RGBA8 image directly to the system clipboard with
-    /// `pHYs` DPI metadata matching `scale_factor` (e.g. `144 DPI` at `2.0`).
-    pub fn copy_rgba_image_with_scale(
-        &self,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-        scale_factor: f64,
-    ) -> Result<(), String> {
-        let Some(services) = &self.services else {
-            return Err("platform services unavailable".to_string());
-        };
-        let color_profile = self.shared_settings.snapshot().color_profile;
-        services
-            .clipboard
-            .write_image_rgba_with_profile(
-                rgba,
-                PhysicalSize::new(width, height),
-                scale_factor,
-                color_profile,
-            )
-            .map_err(|e| e.to_string())
-    }
-
-    /// Prompts the user for a destination path using NSH's native Save Dialog.
-    pub async fn prompt_save_file(
-        &self,
-        default_name: &str,
-        filter_name: &str,
-        extensions: &[&str],
-    ) -> Result<Option<PathBuf>, String> {
-        let dir = self.shared_settings.save_directory();
-        let dialog = SaveDialog::new()
-            .directory(dir)
-            .file_name(default_name)
-            .filter(FileFilter::new(filter_name, extensions.iter().copied()));
-        pick_save_path(dialog).await
-    }
-
-    /// Prompts the user to pick a directory using NSH's native Open Dialog.
-    pub async fn prompt_pick_folder(&self) -> Result<Option<PathBuf>, String> {
-        let dir = self.shared_settings.save_directory();
-        let dialog = OpenDialog::folders().directory(dir);
-        let picked = pick_paths(dialog).await?;
-        Ok(picked.and_then(|mut list| list.pop()))
-    }
-
-    /// Resolves a unique PNG path inside [`SharedSettings::save_directory`],
-    /// spawns off-thread PNG encoding, and returns the destination path immediately.
-    #[must_use]
-    pub fn save_rgba_auto_png(&self, prefix: &str, size: PhysicalSize, rgba: Arc<[u8]>) -> PathBuf {
-        self.save_rgba_auto_png_with_scale(prefix, size, 1.0, rgba)
-    }
-
-    /// Resolves a unique PNG path inside [`SharedSettings::save_directory`],
-    /// spawns off-thread PNG encoding with `pHYs` DPI metadata matching
-    /// `scale_factor`, and returns the destination path immediately.
-    #[must_use]
-    pub fn save_rgba_auto_png_with_scale(
-        &self,
-        prefix: &str,
-        size: PhysicalSize,
-        scale_factor: f64,
-        rgba: Arc<[u8]>,
-    ) -> PathBuf {
-        let dir = self.shared_settings.save_directory();
-        let color_profile = self.shared_settings.snapshot().color_profile;
-        let path = unique_timestamped_path(&dir, prefix, "png");
-        let path_bg = path.clone();
-        std::thread::spawn(move || {
-            if let Err(err) = apus_platform::save_rgba_as_png_with_profile(
-                &rgba,
-                size,
-                scale_factor,
-                color_profile,
-                &path_bg,
-            ) {
-                tracing::error!(
-                    error = %err,
-                    path = %path_bg.display(),
-                    "failed to save PNG"
-                );
-            } else {
-                tracing::info!(
-                    path = %path_bg.display(),
-                    width = size.width,
-                    height = size.height,
-                    "saved PNG"
-                );
-            }
-        });
-        path
-    }
-}
-
-/// Builds a timestamped filename (`"<prefix>-<unix_secs>.<ext>"`).
-#[must_use]
-pub fn timestamp_filename(prefix: &str, ext: &str) -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let ext = ext.trim_start_matches('.');
-    format!("{prefix}-{ts}.{ext}")
-}
-
-fn unique_timestamped_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
-    let ext = ext.trim_start_matches('.');
-    let filename = timestamp_filename(prefix, ext);
-    let first = dir.join(&filename);
-    if !first.exists() {
-        return first;
-    }
-    let stem = filename
-        .strip_suffix(&format!(".{ext}"))
-        .unwrap_or(&filename);
-    for n in 2_u32..=999 {
-        let candidate = dir.join(format!("{stem}-{n}.{ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    first
-}
-
-/// Hook for probing stuck macOS `WindowManager` overlays covering active pins.
-fn probe_stuck_pin_overlay_hook(
-    pin_frames: &[(u64, LogicalRect)],
-) -> Option<PinStuckOverlayReport> {
-    let all_rects: Vec<LogicalRect> = pin_frames.iter().map(|&(_, rect)| rect).collect();
-    if !apus_platform::probe_stuck_pin_overlay(&all_rects) {
-        return None;
-    }
-
-    let mut affected_pin_ids: Vec<u64> = pin_frames
-        .iter()
-        .filter(|&&(_, rect)| apus_platform::probe_stuck_pin_overlay(&[rect]))
-        .map(|&(id, _)| id)
-        .collect();
-    if affected_pin_ids.is_empty() {
-        affected_pin_ids = pin_frames.iter().map(|&(id, _)| id).collect();
-    }
-
-    Some(PinStuckOverlayReport {
-        os_version: std::env::consts::OS.to_string(),
-        window_manager_present: true,
-        displays: Vec::new(),
-        blocking_overlay_frames: Vec::new(),
-        pin_frames: pin_frames.to_vec(),
-        affected_pin_ids,
-    })
-}
-
-/// Hook for user-triggered recovery of unresponsive Smart Pins.
-fn recover_unresponsive_pins_hook() -> Result<(), String> {
-    apus_platform::recover_unresponsive_pins().map_err(|err| err.to_string())
 }
 
 impl Default for AppBridge {
@@ -1287,10 +493,15 @@ impl Default for AppBridge {
 
 #[cfg(test)]
 mod tests {
-    use apus_core::settings::{HotkeyKey, ResolvedLanguage};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
+    use apus_core::capture::{CaptureDelay, MAX_RECENT_CAPTURES, RecentCapture, RecentCaptureKind};
+    use apus_core::coords::{DisplayInfo, PhysicalSize};
+    use apus_core::image::RgbaImageData;
+    use apus_core::settings::{Hotkey, HotkeyKey, HotkeyModifiers, ImageExportFormat};
+
+    use super::shortcuts::tray_labels;
     use super::*;
-    use apus_core::settings::HotkeyModifiers;
 
     #[test]
     fn hotkey_conversion_matches_nsh_shortcut_syntax() {
@@ -1336,9 +547,41 @@ mod tests {
     }
 
     #[test]
+    fn parse_url_command_validates_scheme_and_host_strictly() {
+        assert_eq!(
+            parse_url_command("apus://capture"),
+            Some(UrlCommand::Capture)
+        );
+        assert_eq!(
+            parse_url_command("APUS://record/"),
+            Some(UrlCommand::Record)
+        );
+        assert_eq!(
+            parse_url_command("  apus://pin-clipboard  "),
+            Some(UrlCommand::PinClipboard)
+        );
+        assert_eq!(
+            parse_url_command("apus://preferences?tab=general"),
+            Some(UrlCommand::Preferences)
+        );
+
+        assert_eq!(parse_url_command("http://capture"), None);
+        assert_eq!(parse_url_command("myapus://capture"), None);
+        assert_eq!(parse_url_command("apus:capture"), None);
+        assert_eq!(parse_url_command("apus://"), None);
+        assert_eq!(parse_url_command("apus://unknown"), None);
+        assert_eq!(parse_url_command("apus://capture/extra"), None);
+        assert_eq!(parse_url_command("apus://capture@evil.com"), None);
+        assert_eq!(parse_url_command("apus://capture:8080"), None);
+        assert_eq!(parse_url_command("apus://capture\\evil"), None);
+        assert_eq!(parse_url_command("apus://capture evil"), None);
+        assert_eq!(parse_url_command("apus://CAPTURE"), None);
+    }
+
+    #[test]
     fn start_recording_with_options_preserves_recording_options()
     -> Result<(), Box<dyn std::error::Error>> {
-        use apus_core::recording::{RecordingFormat, VideoCodec};
+        use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
         use nsh_core::prelude::{
             Component, Interactive, IntoElement, NoEvent, Scope, Styled, view,
         };
@@ -1401,6 +644,15 @@ mod tests {
         let name = timestamp_filename("Apus-Pin", "png");
         assert!(name.starts_with("Apus-Pin-"));
         assert!(name.ends_with(".png"));
+        // Readable YYYY-MM-DD-HH-MM-SS stem segment after prefix.
+        let date_time = name
+            .strip_prefix("Apus-Pin-")
+            .and_then(|s| s.strip_suffix(".png"))
+            .expect("expected prefix and suffix");
+        let parts: Vec<&str> = date_time.split('-').collect();
+        assert_eq!(parts.len(), 6, "expected YYYY-MM-DD-HH-MM-SS, got {name}");
+        assert_eq!(parts[0].len(), 4);
+        assert!(parts[1..].iter().all(|p| p.len() == 2));
 
         struct AutoSaveFixture;
         impl Component for AutoSaveFixture {
@@ -1417,12 +669,22 @@ mod tests {
                 std::fs::create_dir_all(&tmp).expect("create temp dir");
                 let settings = AppSettings {
                     custom_save_dir: Some(tmp.to_string_lossy().into_owned()),
+                    filename_template: "Shot-{date}".to_string(),
                     ..AppSettings::default()
                 };
                 let bridge = AppBridge::headless(settings);
+                let custom_name = bridge.format_capture_filename("Apus", "png");
+                assert!(custom_name.starts_with("Shot-"));
+                assert!(custom_name.ends_with(".png"));
+
                 let rgba: Arc<[u8]> = vec![255_u8; 2 * 2 * 4].into();
                 let path = bridge.save_rgba_auto_png("Apus-Pin", PhysicalSize::new(2, 2), rgba);
                 assert!(path.starts_with(&tmp));
+                assert_eq!(bridge.recent_captures_signal().get_untracked().len(), 1);
+                assert_eq!(
+                    bridge.recent_captures_signal().get_untracked()[0].path,
+                    path.to_string_lossy()
+                );
 
                 // Wait briefly for the background writer thread to flush the PNG.
                 for _ in 0..40 {
@@ -1436,6 +698,33 @@ mod tests {
                     "expected auto-saved PNG at {}",
                     path.display()
                 );
+
+                // Multi-format auto-save (WebP works cross-platform in pure Rust).
+                bridge.update_settings(|s| {
+                    s.save_format = ImageExportFormat::Webp;
+                    s.jpeg_quality = 90;
+                });
+                let webp_rgba: Arc<[u8]> = vec![180_u8; 4 * 4 * 4].into();
+                let webp_path = bridge.save_rgba_auto_image(
+                    "Apus-Shot",
+                    PhysicalSize::new(4, 4),
+                    2.0,
+                    webp_rgba,
+                );
+                assert_eq!(webp_path.extension().and_then(|e| e.to_str()), Some("webp"));
+                for _ in 0..40 {
+                    if webp_path.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(
+                    webp_path.exists(),
+                    "expected auto-saved WebP at {}",
+                    webp_path.display()
+                );
+                assert_eq!(bridge.recent_captures_signal().get_untracked().len(), 2);
+
                 let _ = std::fs::remove_dir_all(&tmp);
                 view().size_full().test_id("autosave-verified")
             }
@@ -1497,6 +786,73 @@ mod tests {
             >()))
             .expect("headless start");
         app.wait_for("id:bridge-parity-verified").expect("verified");
+    }
+
+    #[test]
+    fn recent_captures_last_selection_delay_and_url_dispatch() {
+        use nsh_core::prelude::{
+            Component, Interactive, IntoElement, NoEvent, Scope, Styled, view,
+        };
+        use nsh_engine::EngineConfig;
+
+        struct BridgeFeaturesFixture;
+        impl Component for BridgeFeaturesFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+
+                // Recent captures are capped at MAX_RECENT_CAPTURES (10).
+                for i in 0..12_u64 {
+                    bridge.record_recent_capture(RecentCapture {
+                        path: format!("/tmp/shot-{i}.png"),
+                        kind: RecentCaptureKind::Screenshot,
+                        timestamp_unix_secs: 1_700_000_000 + i,
+                        width: 100,
+                        height: 100,
+                    });
+                }
+                let recent = bridge.recent_captures_signal().get_untracked();
+                assert_eq!(recent.len(), MAX_RECENT_CAPTURES);
+                assert_eq!(recent[0].path, "/tmp/shot-11.png");
+
+                // Repeat last region clamps to display bounds and isolates display id.
+                let bounds = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
+                bridge.set_last_selection(3, LogicalRect::new(1300.0, -10.0, 300.0, 200.0));
+                assert_eq!(bridge.last_selection_for_display(1, bounds), None);
+                assert_eq!(
+                    bridge.last_selection_for_display(3, bounds),
+                    Some(LogicalRect::new(1300.0, 0.0, 140.0, 190.0))
+                );
+
+                // Delayed capture & pin-from-clipboard run safely in headless mode.
+                bridge.start_capture_delayed(OverlayMode::Screenshot, CaptureDelay::None);
+                bridge.start_capture_delayed(OverlayMode::Screenshot, CaptureDelay::Secs3);
+                bridge.pin_from_clipboard();
+                bridge.notify("apus.test", "Apus", "No-op in headless");
+
+                // URL command routing.
+                assert!(bridge.handle_url_command("apus://preferences"));
+                assert!(bridge.preferences_open_signal().get_untracked());
+                bridge.close_preferences();
+                assert!(bridge.handle_url_command("apus://capture"));
+                assert!(bridge.handle_url_command("apus://record"));
+                assert!(bridge.handle_url_command("apus://pin-clipboard"));
+                assert!(!bridge.handle_url_command("apus://capture/bad"));
+                assert!(!bridge.handle_url_command("https://example.com"));
+
+                view().size_full().test_id("bridge-features-verified")
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                BridgeFeaturesFixture,
+            >()))
+            .expect("headless start");
+        app.wait_for("id:bridge-features-verified")
+            .expect("verified");
     }
 
     #[test]
