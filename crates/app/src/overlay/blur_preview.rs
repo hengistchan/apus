@@ -896,6 +896,7 @@ impl OverlayController {
             };
 
             if seq_current == my_seq
+                && ctrl.owner.is_live()
                 && let Ok((_, draft_tex)) = result
             {
                 let elapsed_ms = started.elapsed().as_millis();
@@ -910,7 +911,9 @@ impl OverlayController {
                 });
             }
 
-            if let Some(next_force) = rerun_force {
+            if ctrl.owner.is_live()
+                && let Some(next_force) = rerun_force
+            {
                 ctrl.refresh_blur_preview(next_force);
             }
         });

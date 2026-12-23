@@ -531,7 +531,8 @@ impl OverlayController {
             })
             .await;
 
-            if ctrl.ocr_seq.load(Ordering::Acquire) != my_seq
+            if !ctrl.owner.is_live()
+                || ctrl.ocr_seq.load(Ordering::Acquire) != my_seq
                 || !matches!(ocr_sig.get_untracked(), OcrUiState::Loading)
             {
                 return;
