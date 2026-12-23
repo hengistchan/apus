@@ -10,6 +10,7 @@ use apus_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use apus_core::image::{RgbaColor, RgbaImageData};
 use apus_core::pin::{
     PinState, StuckOverlayTracker, clamp_pin_origin_to_displays, classify_pin_display_placement,
+    clipboard_pin_geometry,
 };
 use nsh_core::element::desktop::{WindowRef, displays as desktop_displays};
 use nsh_core::prelude::{blocking, set_interval, try_os, untracked};
@@ -186,21 +187,20 @@ impl AppBridge {
         let bridge = self.clone();
         self.spawn_detached(async move {
             let clipboard = services.clipboard.clone();
-            let image = blocking(move || clipboard.read_image_rgba()).await;
+            let image = blocking(move || clipboard.read_clipboard_image()).await;
             match image {
-                Ok(Ok(Some((size, rgba)))) if size.width > 0 && size.height > 0 => {
+                Ok(Ok(Some(image))) if image.size.width > 0 && image.size.height > 0 => {
                     if !bridge.owner.is_live() {
                         return;
                     }
-                    let scale = 2.0;
-                    let logical = LogicalSize::new(
-                        f64::from(size.width) / scale,
-                        f64::from(size.height) / scale,
-                    );
+                    let origin = LogicalPoint::new(96.0, 96.0);
+                    let display_scale = clipboard_pin_display_scale(&bridge, origin);
+                    let (logical, scale) =
+                        clipboard_pin_geometry(image.size, image.scale_factor, display_scale);
                     bridge.open_pin_with_scale(
-                        Arc::<[u8]>::from(rgba),
-                        size,
-                        LogicalPoint::new(96.0, 96.0),
+                        Arc::<[u8]>::from(image.rgba),
+                        image.size,
+                        origin,
                         PinState::new(logical),
                         scale,
                     );
@@ -219,17 +219,20 @@ impl AppBridge {
                 if !trimmed.is_empty() {
                     let rasterizer = services.text_rasterizer.clone();
                     let card_text = trimmed.to_string();
-                    let card =
-                        blocking(move || rasterize_clipboard_text_card(&*rasterizer, &card_text))
-                            .await;
+                    let origin = LogicalPoint::new(96.0, 96.0);
+                    let display_scale = clipboard_pin_display_scale(&bridge, origin);
+                    let card = blocking(move || {
+                        rasterize_clipboard_text_card(&*rasterizer, &card_text, display_scale)
+                    })
+                    .await;
                     match card {
                         Ok(Ok((size, rgba, logical))) if bridge.owner.is_live() => {
                             bridge.open_pin_with_scale(
                                 Arc::<[u8]>::from(rgba),
                                 size,
-                                LogicalPoint::new(96.0, 96.0),
+                                origin,
                                 PinState::new(logical),
-                                2.0,
+                                display_scale,
                             );
                             return;
                         }
@@ -387,11 +390,59 @@ impl AppBridge {
     }
 }
 
+fn clipboard_pin_display_scale(bridge: &AppBridge, origin: LogicalPoint) -> f64 {
+    if try_os().is_some() {
+        let displays = untracked(desktop_displays);
+        let hit = displays.iter().find(|display| {
+            let bounds = display.bounds;
+            let x = f64::from(bounds.origin.x.0);
+            let y = f64::from(bounds.origin.y.0);
+            origin.x >= x
+                && origin.y >= y
+                && origin.x < x + f64::from(bounds.size.width.0)
+                && origin.y < y + f64::from(bounds.size.height.0)
+        });
+        if let Some(display) = hit
+            .or_else(|| displays.iter().find(|d| d.primary))
+            .or(displays.first())
+        {
+            let scale = f64::from(display.scale_factor);
+            if scale.is_finite() && scale > 0.0 {
+                return scale.max(1.0);
+            }
+        }
+    }
+    if let Some(services) = &bridge.services
+        && let Ok(list) = services.capturer.list_displays()
+    {
+        let hit = list.iter().find(|display| {
+            origin.x >= display.bounds.x
+                && origin.y >= display.bounds.y
+                && origin.x < display.bounds.max_x()
+                && origin.y < display.bounds.max_y()
+        });
+        if let Some(display) = hit
+            .or_else(|| list.iter().find(|d| d.is_primary))
+            .or(list.first())
+            && display.scale_factor.is_finite()
+            && display.scale_factor > 0.0
+        {
+            return display.scale_factor.max(1.0);
+        }
+    }
+    1.0
+}
+
 fn rasterize_clipboard_text_card(
     rasterizer: &dyn apus_platform::TextRasterizer,
     text: &str,
+    scale: f64,
 ) -> Result<(PhysicalSize, Vec<u8>, LogicalSize), apus_platform::PlatformError> {
-    let scale = 2.0_f64;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.max(1.0)
+    } else {
+        1.0
+    };
     let logical_w = 360.0_f64;
     let font_size = 16.0_f64;
     let line_count = text.lines().count().max(1) as f64;

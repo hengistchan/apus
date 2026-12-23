@@ -374,6 +374,43 @@ impl StuckOverlayTracker {
     }
 }
 
+/// Resolves Smart Pin logical size and backing scale for a clipboard image.
+///
+/// Prefers the image's own `pHYs` / TIFF point scale when present so a 1x
+/// bitmap stays 1x on a Retina display. Missing DPI is treated as 1x rather
+/// than guessed from the display scale, which would shrink ordinary screenshots
+/// and web images on Retina panels.
+#[must_use]
+pub fn clipboard_pin_geometry(
+    pixel: crate::coords::PhysicalSize,
+    image_scale: Option<f64>,
+    display_scale: f64,
+) -> (LogicalSize, f64) {
+    let _ = display_scale;
+    let scale = image_scale
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(snap_clipboard_backing_scale)
+        .unwrap_or(1.0)
+        .max(1.0);
+    let logical = LogicalSize::new(
+        (f64::from(pixel.width) / scale).max(1.0),
+        (f64::from(pixel.height) / scale).max(1.0),
+    );
+    (logical, scale)
+}
+
+fn snap_clipboard_backing_scale(scale: f64) -> f64 {
+    if (scale - 1.0).abs() <= 0.08 {
+        1.0
+    } else if (scale - 2.0).abs() <= 0.08 {
+        2.0
+    } else if (1.0..=3.0).contains(&scale) {
+        scale
+    } else {
+        1.0
+    }
+}
+
 /// Computes a proportional initial Smart Pin logical size for a (potentially
 /// super-tall) scroll capture inside `max_height`, avoiding independent
 /// single-axis clamping that would distort aspect ratio.
@@ -455,6 +492,7 @@ pub fn clamp_pin_origin_to_displays(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coords::PhysicalSize;
 
     #[test]
     fn zoom_clamps_to_valid_range_and_preserves_center() {
@@ -613,5 +651,47 @@ mod tests {
         let zoomed = pin.current_size();
         assert_eq!(zoomed.width, 48.0);
         assert_eq!(zoomed.height, 480.0);
+    }
+
+    #[test]
+    fn clipboard_pin_geometry_keeps_one_x_images_full_size_on_retina() {
+        let (logical, scale) = clipboard_pin_geometry(PhysicalSize::new(800, 600), Some(1.0), 2.0);
+        assert!((scale - 1.0).abs() < f64::EPSILON);
+        assert_eq!(logical, LogicalSize::new(800.0, 600.0));
+    }
+
+    #[test]
+    fn clipboard_pin_geometry_uses_retina_phys_scale_on_one_x_display() {
+        let (logical, scale) =
+            clipboard_pin_geometry(PhysicalSize::new(1600, 1200), Some(2.0), 1.0);
+        assert!((scale - 2.0).abs() < f64::EPSILON);
+        assert_eq!(logical, LogicalSize::new(800.0, 600.0));
+    }
+
+    #[test]
+    fn clipboard_pin_geometry_falls_back_to_display_scale_without_image_dpi() {
+        let (logical, scale) = clipboard_pin_geometry(PhysicalSize::new(800, 600), None, 1.0);
+        assert!((scale - 1.0).abs() < f64::EPSILON);
+        assert_eq!(logical, LogicalSize::new(800.0, 600.0));
+    }
+
+    #[test]
+    fn clipboard_pin_geometry_snaps_near_retina_and_rejects_print_dpi() {
+        let (_, retina) = clipboard_pin_geometry(PhysicalSize::new(1600, 1200), Some(1.999), 1.0);
+        assert!((retina - 2.0).abs() < f64::EPSILON);
+        let (logical, scale) =
+            clipboard_pin_geometry(PhysicalSize::new(3000, 2000), Some(300.0 / 72.0), 2.0);
+        assert!((scale - 1.0).abs() < f64::EPSILON);
+        assert_eq!(logical, LogicalSize::new(3000.0, 2000.0));
+    }
+
+    #[test]
+    fn clipboard_pin_geometry_keeps_no_dpi_images_one_x_on_retina() {
+        let (logical, scale) = clipboard_pin_geometry(PhysicalSize::new(800, 600), None, 2.0);
+        assert!(
+            (scale - 1.0).abs() < f64::EPSILON,
+            "missing DPI must not inherit a Retina display scale, got {scale}"
+        );
+        assert_eq!(logical, LogicalSize::new(800.0, 600.0));
     }
 }

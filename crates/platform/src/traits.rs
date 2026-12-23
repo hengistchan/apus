@@ -292,6 +292,18 @@ pub trait TextRasterizer: Send + Sync {
     ) -> Result<(), PlatformError>;
 }
 
+/// RGBA clipboard image plus optional backing scale from DPI metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipboardImage {
+    /// Native pixel dimensions of [`Self::rgba`].
+    pub size: PhysicalSize,
+    /// Tightly packed RGBA8 pixels.
+    pub rgba: Vec<u8>,
+    /// Backing scale from PNG `pHYs` or TIFF point size, if the payload
+    /// carries DPI metadata (`2.0` for a Retina screenshot).
+    pub scale_factor: Option<f64>,
+}
+
 /// Writes captured images and recognized text to the OS clipboard.
 pub trait ClipboardProvider: Send + Sync {
     /// Copies an RGBA8 image to the system clipboard.
@@ -332,6 +344,16 @@ pub trait ClipboardProvider: Send + Sync {
     /// Reads an RGBA8 image from the system clipboard, if one is present.
     fn read_image_rgba(&self) -> Result<Option<(PhysicalSize, Vec<u8>)>, PlatformError> {
         Err(PlatformError::Unimplemented("clipboard image read"))
+    }
+
+    /// Reads a clipboard image together with optional DPI / backing-scale
+    /// metadata. Default implementation wraps [`Self::read_image_rgba`].
+    fn read_clipboard_image(&self) -> Result<Option<ClipboardImage>, PlatformError> {
+        Ok(self.read_image_rgba()?.map(|(size, rgba)| ClipboardImage {
+            size,
+            rgba,
+            scale_factor: None,
+        }))
     }
 
     /// Reads UTF-8 plain text from the system clipboard, if present.

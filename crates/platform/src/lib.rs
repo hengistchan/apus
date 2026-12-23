@@ -54,9 +54,9 @@ pub use error::PlatformError;
 pub use export::{
     decode_png_to_rgba, encode_rgba_to_jpeg, encode_rgba_to_jpeg_with_profile, encode_rgba_to_png,
     encode_rgba_to_png_with_profile, encode_rgba_to_png_with_scale, encode_rgba_to_webp,
-    encode_rgba_to_webp_with_profile, save_rgba_as_jpeg, save_rgba_as_jpeg_with_profile,
-    save_rgba_as_png, save_rgba_as_png_with_profile, save_rgba_as_png_with_scale,
-    save_rgba_as_webp, save_rgba_as_webp_with_profile,
+    encode_rgba_to_webp_with_profile, png_scale_factor_from_bytes, save_rgba_as_jpeg,
+    save_rgba_as_jpeg_with_profile, save_rgba_as_png, save_rgba_as_png_with_profile,
+    save_rgba_as_png_with_scale, save_rgba_as_webp, save_rgba_as_webp_with_profile,
 };
 pub use media::{
     GifExportOptions, PreviewAudioPlayer, composite_blur_mosaic_gpu, export_mp4_to_gif,
@@ -76,10 +76,10 @@ pub use system::{
     shutdown_vision_worker,
 };
 pub use traits::{
-    ActiveRecording, BarcodeDetection, CapturedFrame, ClipboardProvider, ImageFilterBackend,
-    InputActivityEvent, InputActivityMonitor, InputMonitorGuard, LaunchAtLoginProvider, OcrBlock,
-    OcrEngine, PermissionChecker, PermissionStatus, PreviewFrame, RecordingRequest,
-    RegionFrameStream, ScreenCapturer, ScreenRecorder, TextRasterizer, UiElementDetector,
-    WindowDetector,
+    ActiveRecording, BarcodeDetection, CapturedFrame, ClipboardImage, ClipboardProvider,
+    ImageFilterBackend, InputActivityEvent, InputActivityMonitor, InputMonitorGuard,
+    LaunchAtLoginProvider, OcrBlock, OcrEngine, PermissionChecker, PermissionStatus, PreviewFrame,
+    RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder, TextRasterizer,
+    UiElementDetector, WindowDetector,
 };
 pub use update::{StagedUpdate, UpdateProgress};

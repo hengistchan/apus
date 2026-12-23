@@ -502,9 +502,27 @@ pub fn save_rgba_as_webp(
     )
 }
 
+/// Reads a PNG `pHYs` chunk as a backing scale factor (`72 DPI` → `1.0`).
+///
+/// Returns `None` when the chunk is missing, uses a non-meter unit, or
+/// encodes a non-finite / non-positive density.
+#[must_use]
+pub fn png_scale_factor_from_bytes(bytes: &[u8]) -> Option<f64> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let reader = decoder.read_info().ok()?;
+    let dims = reader.info().pixel_dims?;
+    if dims.unit != png::Unit::Meter || dims.xppu == 0 {
+        return None;
+    }
+    let dpi = f64::from(dims.xppu) * 0.0254;
+    let scale = dpi / 72.0;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
 /// Decodes PNG bytes into tightly packed RGBA8 pixels.
 pub fn decode_png_to_rgba(bytes: &[u8]) -> Result<(PhysicalSize, Vec<u8>), PlatformError> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder
         .read_info()
         .map_err(|err| PlatformError::Backend(format!("failed to read PNG: {err}")))?;
@@ -584,6 +602,73 @@ mod tests {
         let (decoded_size, decoded) = decode_png_to_rgba(&bytes).expect("decode");
         assert_eq!(decoded_size, size);
         assert_eq!(decoded, rgba);
+    }
+
+    #[test]
+    fn png_scale_factor_reads_retina_and_one_x_phys_chunks() {
+        let rgba = vec![255_u8; 2 * 2 * 4];
+        let retina = encode_rgba_to_png_with_scale(&rgba, PhysicalSize::new(2, 2), 2.0)
+            .expect("encode 2x png");
+        let one_x = encode_rgba_to_png_with_scale(&rgba, PhysicalSize::new(2, 2), 1.0)
+            .expect("encode 1x png");
+        let retina_scale = png_scale_factor_from_bytes(&retina).expect("2x pHYs");
+        let one_x_scale = png_scale_factor_from_bytes(&one_x).expect("1x pHYs");
+        assert!(
+            (retina_scale - 2.0).abs() < 0.01,
+            "144 DPI pHYs must decode as 2.0, got {retina_scale}"
+        );
+        assert!(
+            (one_x_scale - 1.0).abs() < 0.01,
+            "72 DPI pHYs must decode as 1.0, got {one_x_scale}"
+        );
+    }
+
+    #[test]
+    fn decode_png_to_rgba_expands_indexed_palette() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_palette(vec![255, 0, 0]);
+            let mut writer = encoder.write_header().expect("header");
+            writer.write_image_data(&[0]).expect("indexed pixel");
+        }
+        let (size, rgba) = decode_png_to_rgba(&bytes).expect("decode indexed png");
+        assert_eq!(size, PhysicalSize::new(1, 1));
+        assert_eq!(rgba, vec![255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn decode_png_to_rgba_strips_16bit_samples() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            let mut writer = encoder.write_header().expect("header");
+            writer
+                .write_image_data(&[0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF])
+                .expect("16-bit pixel");
+        }
+        let (size, rgba) = decode_png_to_rgba(&bytes).expect("decode 16-bit png");
+        assert_eq!(size, PhysicalSize::new(1, 1));
+        assert_eq!(rgba, vec![255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn png_scale_factor_is_none_without_phys_chunk() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("header");
+            writer
+                .write_image_data(&[255, 0, 0, 255])
+                .expect("image data");
+        }
+        assert_eq!(png_scale_factor_from_bytes(&bytes), None);
     }
 
     #[test]
