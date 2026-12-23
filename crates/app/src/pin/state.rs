@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apus_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
-use apus_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState};
 use apus_core::pin::PinState;
 use apus_core::settings::ResolvedLanguage;
-use nsh_core::desktop::WindowFrame;
+use apus_platform::BarcodeDetection;
+use nsh_core::desktop::{WindowAttributes, WindowFrame, WindowPointerEvents};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::WindowRef;
 use nsh_core::prelude::{
@@ -45,6 +46,13 @@ pub(crate) struct PinController {
     pub(crate) ocr_layer: Signal<Option<Arc<OcrLayerState>>>,
     pub(crate) ocr_loading: Signal<bool>,
     pub(crate) ocr_seq: Signal<u64>,
+    pub(crate) barcodes: Signal<Vec<DetectedBarcode>>,
+    /// Whether this pin passes pointer events through its image to windows
+    /// below using NSH's live `WindowPointerEvents::BoxNone` attribute.
+    ///
+    /// Only the compact unlock pill stays `PointerEvents::Auto` so users can
+    /// never trap themselves behind a click-through pin.
+    pub(crate) click_through: Signal<bool>,
     pub(crate) toast: Signal<Option<String>>,
     pub(crate) toast_seq: Signal<u64>,
     pub(crate) half_image_src: Signal<Option<ImageSrc>>,
@@ -77,6 +85,8 @@ impl PinController {
             ocr_layer: signal_with(None, SignalEquals::Never),
             ocr_loading: signal(false),
             ocr_seq: signal(0),
+            barcodes: signal(Vec::new()),
+            click_through: signal(false),
             toast: signal(None),
             toast_seq: signal(0),
             half_image_src: signal_with(None, SignalEquals::Never),
@@ -482,9 +492,15 @@ impl PinController {
 
         self.spawn_in_window(async move {
             let started = Instant::now();
-            let result = blocking(move || ocr_engine.recognize_rgba(&rgba, phys_size)).await;
+            let result = blocking(move || {
+                let text = ocr_engine.recognize_rgba(&rgba, phys_size);
+                let barcodes = ocr_engine.detect_barcodes_rgba(&rgba, phys_size);
+                (text, barcodes)
+            })
+            .await;
 
-            if ctrl.ocr_seq.get_untracked() != next_seq
+            if !ctrl.owner.is_live()
+                || ctrl.ocr_seq.get_untracked() != next_seq
                 || !ctrl.pin_state.get_untracked().is_ocr_active()
             {
                 return;
@@ -494,41 +510,70 @@ impl PinController {
             let t = strings(lang);
 
             match result {
-                Ok(Ok(blocks)) if blocks.is_empty() => {
-                    let mut s = ctrl.pin_state.get_untracked();
-                    s.set_ocr_active(false);
-                    ctrl.pin_state.set(s);
-                    ctrl.show_toast(t.pin_no_text);
-                }
-                Ok(Ok(blocks)) => {
-                    let normalized: Vec<NormalizedTextBlock> = blocks
-                        .into_iter()
-                        .map(|b| NormalizedTextBlock {
-                            text: b.text,
-                            normalized_bounds: b.normalized_bounds,
-                            confidence: b.confidence,
-                        })
-                        .collect();
-                    let cur = ctrl.live_size.get_untracked();
-                    let layer = OcrLayerState::from_blocks(
-                        &normalized,
-                        LogicalRect::new(0.0, 0.0, cur.width, cur.height),
-                    );
-                    let count = layer.len();
-                    ctrl.ocr_layer.set(Some(Arc::new(layer)));
-                    tracing::info!(
-                        blocks = count,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "Smart Pin Vision OCR complete"
-                    );
-                    ctrl.show_toast(fmt_pin_ocr_ready(lang, count));
-                }
-                Ok(Err(err)) => {
-                    tracing::error!(error = %err, "Smart Pin Vision OCR failed");
-                    let mut s = ctrl.pin_state.get_untracked();
-                    s.set_ocr_active(false);
-                    ctrl.pin_state.set(s);
-                    ctrl.show_toast(t.toast_ocr_failed);
+                Ok((text_res, barcode_res)) => {
+                    let detected_barcodes = match barcode_res {
+                        Ok(raw) => map_barcode_detections(raw),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Smart Pin Vision barcode detection failed");
+                            Vec::new()
+                        }
+                    };
+                    let has_barcodes = !detected_barcodes.is_empty();
+                    if has_barcodes {
+                        tracing::info!(
+                            count = detected_barcodes.len(),
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "Smart Pin Vision barcodes detected"
+                        );
+                        ctrl.barcodes.set(detected_barcodes);
+                    }
+
+                    match text_res {
+                        Ok(blocks) if blocks.is_empty() => {
+                            let mut s = ctrl.pin_state.get_untracked();
+                            s.set_ocr_active(false);
+                            ctrl.pin_state.set(s);
+                            if has_barcodes {
+                                ctrl.clear_toast();
+                            } else {
+                                ctrl.show_toast(t.pin_no_text);
+                            }
+                        }
+                        Ok(blocks) => {
+                            let normalized: Vec<NormalizedTextBlock> = blocks
+                                .into_iter()
+                                .map(|b| NormalizedTextBlock {
+                                    text: b.text,
+                                    normalized_bounds: b.normalized_bounds,
+                                    confidence: b.confidence,
+                                })
+                                .collect();
+                            let cur = ctrl.live_size.get_untracked();
+                            let layer = OcrLayerState::from_blocks(
+                                &normalized,
+                                LogicalRect::new(0.0, 0.0, cur.width, cur.height),
+                            );
+                            let count = layer.len();
+                            ctrl.ocr_layer.set(Some(Arc::new(layer)));
+                            tracing::info!(
+                                blocks = count,
+                                elapsed_ms = started.elapsed().as_millis(),
+                                "Smart Pin Vision OCR complete"
+                            );
+                            ctrl.show_toast(fmt_pin_ocr_ready(lang, count));
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "Smart Pin Vision OCR failed");
+                            let mut s = ctrl.pin_state.get_untracked();
+                            s.set_ocr_active(false);
+                            ctrl.pin_state.set(s);
+                            if has_barcodes {
+                                ctrl.clear_toast();
+                            } else {
+                                ctrl.show_toast(t.toast_ocr_failed);
+                            }
+                        }
+                    }
                 }
                 Err(join_err) => {
                     tracing::error!(error = %join_err, "Smart Pin OCR background task failed");
@@ -539,6 +584,72 @@ impl PinController {
                 }
             }
         });
+    }
+
+    /// Copies a detected barcode/QR payload to the clipboard and shows a toast.
+    pub(crate) fn copy_barcode(&self, payload: String) {
+        self.bridge.copy_text(payload);
+        self.show_toast(strings(self.lang()).pin_qr_copied);
+    }
+
+    /// Opens a detected barcode URL in the default browser off-thread.
+    ///
+    /// Callers must only invoke this for validated `http://`/`https://` payloads
+    /// (`DetectedBarcode::is_url()`).
+    pub(crate) fn open_barcode_url(&self, url: String) {
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            let res = blocking(move || apus_platform::open_url_in_browser(&url)).await;
+            if !ctrl.owner.is_live() {
+                return;
+            }
+            if !matches!(res, Ok(Ok(()))) {
+                ctrl.show_toast(strings(ctrl.lang()).pin_qr_open_failed);
+            }
+        });
+    }
+
+    /// Hides any active barcode/QR action pill on this pin.
+    pub(crate) fn dismiss_barcodes(&self) {
+        self.barcodes.set(Vec::new());
+    }
+
+    /// Toggles safe click-through mode using NSH's live
+    /// [`WindowPointerEvents::BoxNone`] attribute.
+    pub(crate) fn toggle_click_through(&self) {
+        let next = !self.click_through.get_untracked();
+        self.set_click_through(next);
+    }
+
+    /// Enables or disables click-through mode on this floating Smart Pin panel.
+    ///
+    /// Uses `WindowPointerEvents::BoxNone` rather than `WindowPointerEvents::None`
+    /// so pointer events pass through the pinned image to windows below while the
+    /// compact unlock pill (`PointerEvents::Auto`) stays clickable and prevents
+    /// trapping the user when keyboard focus moves to another app.
+    pub(crate) fn set_click_through(&self, enabled: bool) {
+        if !self.owner.is_live() {
+            return;
+        }
+        self.click_through.set(enabled);
+        let mut attrs = WindowAttributes::default();
+        if enabled {
+            self.set_menu_pinned(false);
+            let mut s = self.pin_state.get_untracked();
+            if s.is_ocr_active() {
+                s.set_ocr_active(false);
+                self.pin_state.set(s);
+            }
+            attrs.pointer_events = Some(WindowPointerEvents::BoxNone);
+            attrs.movable = Some(false);
+            self.window_ref.set(attrs);
+            self.show_toast(strings(self.lang()).pin_click_through_on);
+        } else {
+            attrs.pointer_events = Some(WindowPointerEvents::Auto);
+            attrs.movable = Some(true);
+            self.window_ref.set(attrs);
+            self.show_toast(strings(self.lang()).pin_click_through_off);
+        }
     }
 
     /// Copies selected OCR text if OCR is active and at least one box is selected;
@@ -675,14 +786,62 @@ impl PinController {
         self.bridge.close_pin_with_reason(self.pin_id, reason);
     }
 
-    /// Handles Escape key with layered dismissal: pinned menu -> OCR -> close pin.
+    /// Handles Escape key with layered dismissal: click-through -> pinned menu -> OCR -> close pin.
     pub(super) fn handle_escape(&self) {
-        if self.menu_pinned.get_untracked() {
+        if self.click_through.get_untracked() {
+            self.set_click_through(false);
+        } else if self.menu_pinned.get_untracked() {
             self.set_menu_pinned(false);
         } else if self.pin_state.get_untracked().is_ocr_active() {
             self.toggle_ocr();
         } else {
             self.close_with_reason("esc_key");
         }
+    }
+}
+
+/// Maps platform [`BarcodeDetection`] DTOs to pure-domain [`DetectedBarcode`] values,
+/// discarding blank payloads.
+pub(super) fn map_barcode_detections(detections: Vec<BarcodeDetection>) -> Vec<DetectedBarcode> {
+    detections
+        .into_iter()
+        .filter(|b| !b.payload.trim().is_empty())
+        .map(|b| DetectedBarcode {
+            payload: b.payload,
+            kind: b.kind,
+            normalized_bounds: b.normalized_bounds,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_barcode_detections_filters_blank_and_preserves_url_check() {
+        let raw = vec![
+            BarcodeDetection {
+                payload: "   ".to_string(),
+                kind: "QR".to_string(),
+                normalized_bounds: LogicalRect::new(0.0, 0.0, 0.1, 0.1),
+            },
+            BarcodeDetection {
+                payload: "https://example.com/apus".to_string(),
+                kind: "QR".to_string(),
+                normalized_bounds: LogicalRect::new(0.2, 0.3, 0.4, 0.4),
+            },
+            BarcodeDetection {
+                payload: "javascript:alert(1)".to_string(),
+                kind: "QR".to_string(),
+                normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
+            },
+        ];
+
+        let mapped = map_barcode_detections(raw);
+        assert_eq!(mapped.len(), 2);
+        assert!(mapped[0].is_url());
+        assert_eq!(mapped[0].kind, "QR");
+        assert!(!mapped[1].is_url());
     }
 }

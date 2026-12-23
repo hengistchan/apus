@@ -3,15 +3,16 @@
 //! Styled with Apus's neutral monochrome [`SurfaceTheme`] tokens and concentric
 //! nested radii (`metrics::PIN_BAR_OUTER_RADIUS = PIN_BAR_INNER_RADIUS + PIN_BAR_PAD`).
 
+use apus_core::ocr::DetectedBarcode;
 use nsh_core::prelude::{
-    AnyElement, Cursor, Interactive, IntoElement, ParentElement, PointerEvents, PressEvent, Styled,
-    px, rgba, text, view,
+    AnyElement, Cursor, FontWeight, Interactive, IntoElement, ParentElement, PointerEvents,
+    PressEvent, Styled, px, rgba, text, view,
 };
 
 use crate::i18n::{resolve_language, strings};
 use crate::icons::{
-    ICON_CLOSE, ICON_COPY, ICON_ELLIPSIS, ICON_OCR, ICON_ROTATE_CCW, ICON_SAVE, IconMask,
-    stroke_icon_sized,
+    ICON_ARROW_UP_RIGHT, ICON_CLOSE, ICON_COPY, ICON_ELLIPSIS, ICON_OCR, ICON_ROTATE_CCW,
+    ICON_SAVE, ICON_SQUARE_DASHED, IconMask, stroke_icon_sized,
 };
 use crate::pin::PinController;
 use crate::theme::{SurfaceTheme, floating_capsule_shadow_for, metrics};
@@ -31,7 +32,7 @@ const COMPACT_ICON_SIZE: f32 = 13.0;
 /// Gap between adjacent toolbar buttons (`2px`).
 const BTN_GAP: f32 = 2.0;
 /// Horizontal width required for a full transformed bar with `| Reset 100%`.
-const WIDE_TRANSFORMED_MIN_W: f64 = 216.0;
+const WIDE_TRANSFORMED_MIN_W: f64 = 226.0;
 
 /// Responsive layout mode for [`pin_micro_toolbar`] so Smart Pins stay clean,
 /// single-axis, and free of orphan dividers or cramped wrapping at any size.
@@ -105,18 +106,18 @@ pub(crate) fn select_pin_toolbar_layout(
     is_transformed: bool,
 ) -> PinToolbarLayout {
     let (_, avail_w, avail_h) = pin_inner_space(pin_w, pin_h);
-    let icon_count = if is_transformed { 5 } else { 4 };
+    let icon_count = if is_transformed { 6 } else { 5 };
 
     let full_min_w = if is_transformed {
         WIDE_TRANSFORMED_MIN_W
     } else {
-        axis_span(4, ToolbarMetrics::STANDARD)
+        axis_span(5, ToolbarMetrics::STANDARD)
     };
     if avail_w >= full_min_w {
         return PinToolbarLayout::HorizontalFull;
     }
 
-    if is_transformed && avail_w >= axis_span(5, ToolbarMetrics::STANDARD) {
+    if is_transformed && avail_w >= axis_span(6, ToolbarMetrics::STANDARD) {
         return PinToolbarLayout::HorizontalIconReset;
     }
 
@@ -216,6 +217,7 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
     };
     let ocr_active = state.is_ocr_active();
     let ocr_loading = ctrl.ocr_loading.get();
+    let click_through = ctrl.click_through.get();
     let opacity_pct = state.opacity_percent();
     let is_transformed = state.scale_percent() != 100 || opacity_pct != 100;
     let page = ctrl.toolbar_page.get();
@@ -264,6 +266,17 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
             false,
             false,
             move || c.save_png_action(),
+        )
+    };
+    let make_click_through = || {
+        let c = ctrl.clone();
+        ctx.button(
+            "pin-btn-click-through",
+            ICON_SQUARE_DASHED,
+            t.pin_click_through_tip,
+            click_through,
+            false,
+            move || c.toggle_click_through(),
         )
     };
     let make_reset_icon = || {
@@ -326,7 +339,11 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
 
     bar = match layout {
         PinToolbarLayout::HorizontalFull => {
-            let mut b = bar.child(make_ocr()).child(make_copy()).child(make_save());
+            let mut b = bar
+                .child(make_ocr())
+                .child(make_copy())
+                .child(make_save())
+                .child(make_click_through());
             if is_transformed {
                 let c_reset = ctrl.clone();
                 b = b
@@ -334,7 +351,7 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
                         view()
                             .w(px(1.0))
                             .h(px(14.0))
-                            .mx(px(2.0))
+                            .mx(px(1.0))
                             .bg(rgba(theme.divider)),
                     )
                     .child(reset_transform_badge(
@@ -349,7 +366,11 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
         PinToolbarLayout::HorizontalIconReset
         | PinToolbarLayout::HorizontalCompact
         | PinToolbarLayout::VerticalCompact => {
-            let mut b = bar.child(make_ocr()).child(make_copy()).child(make_save());
+            let mut b = bar
+                .child(make_ocr())
+                .child(make_copy())
+                .child(make_save())
+                .child(make_click_through());
             if is_transformed {
                 b = b.child(make_reset_icon());
             }
@@ -367,18 +388,19 @@ pub fn pin_micro_toolbar(ctrl: PinController) -> AnyElement {
                     .child(make_save())
                     .child(make_more(page_count)),
                 _ => bar
+                    .child(make_click_through())
                     .child(make_reset_icon())
-                    .child(make_more(page_count))
-                    .child(make_close()),
+                    .child(make_more(page_count)),
             }
         }
         PinToolbarLayout::HorizontalPaged { max_slots: 2 } => {
-            let page_count = if is_transformed { 5 } else { 4 };
+            let page_count = if is_transformed { 6 } else { 5 };
             match page % page_count {
                 0 => bar.child(make_more(page_count)).child(make_close()),
                 1 => bar.child(make_copy()).child(make_more(page_count)),
                 2 => bar.child(make_ocr()).child(make_more(page_count)),
                 3 => bar.child(make_save()).child(make_more(page_count)),
+                4 => bar.child(make_click_through()).child(make_more(page_count)),
                 _ => bar.child(make_reset_icon()).child(make_more(page_count)),
             }
         }
@@ -472,7 +494,7 @@ fn reset_transform_badge(
         .window_drag(false)
         .cursor(Cursor::Pointer)
         .h(px(metrics::PIN_BAR_BTN_SIZE))
-        .px(px(6.0))
+        .px(px(4.0))
         .flex()
         .items_center()
         .justify_center()
@@ -482,7 +504,185 @@ fn reset_transform_badge(
         .active(move |s| s.bg(rgba(theme.press_bg)))
         .tooltip(tooltip_pill(tooltip_text, theme))
         .on_press(on_reset)
-        .child(text(label).text_xs().text_color(rgba(theme.ink_strong)))
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(theme.ink_strong)),
+        )
+        .into_element()
+}
+
+/// Renders the compact unlock pill kept interactive while click-through mode is
+/// active (`WindowPointerEvents::BoxNone`), so users can always restore normal
+/// interaction with a single click.
+#[must_use]
+pub fn pin_click_through_unlock_pill(ctrl: PinController) -> AnyElement {
+    let theme = ctrl.bridge.surface_theme();
+    let lang = resolve_language(ctrl.bridge.settings_signal().get().language);
+    let t = strings(lang);
+    let live = ctrl.live_size.get();
+    let current = ctrl.pin_state.get().current_size();
+    let pin_w = live.width.max(current.width);
+    let pin_h = live.height.max(current.height);
+    let (edge_inset, _, _) = pin_inner_space(pin_w, pin_h);
+
+    let pill = view()
+        .test_id("pin-click-through-unlock")
+        .pointer_events(PointerEvents::Auto)
+        .window_drag(false)
+        .cursor(Cursor::Pointer)
+        .h(px(24.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .rounded_full()
+        .bg(rgba(theme.bg))
+        .hover(move |s| s.bg(rgba(theme.hover_bg)))
+        .active(move |s| s.bg(rgba(theme.press_bg)))
+        .border_1()
+        .border_color(rgba(theme.hairline_active))
+        .shadow(floating_capsule_shadow_for(theme.is_dark))
+        .tooltip(tooltip_pill(t.pin_click_through_tip, theme))
+        .on_press(move || {
+            ctrl.set_click_through(false);
+        })
+        .child(stroke_icon_sized(
+            ICON_SQUARE_DASHED,
+            12.0,
+            theme.ink_strong,
+        ))
+        .child(
+            text(t.pin_click_through_unlock)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(theme.ink_strong)),
+        );
+
+    view()
+        .absolute()
+        .top(px(edge_inset))
+        .right(px(edge_inset))
+        .pointer_events(PointerEvents::BoxNone)
+        .window_drag(false)
+        .child(pill)
+        .into_element()
+}
+
+/// Renders a compact floating action pill for a detected QR code or barcode
+/// on the Smart Pin panel (copy payload, open validated URL, or dismiss).
+#[must_use]
+pub fn pin_barcode_action_pill(
+    ctrl: PinController,
+    barcode: DetectedBarcode,
+    extra_count: usize,
+) -> AnyElement {
+    let theme = ctrl.bridge.surface_theme();
+    let lang = resolve_language(ctrl.bridge.settings_signal().get().language);
+    let t = strings(lang);
+    let is_url = barcode.is_url();
+    let payload_for_copy = barcode.payload.clone();
+    let payload_for_open = barcode.payload.clone();
+    let summary = if extra_count > 0 {
+        format!("{} (+{extra_count})", t.pin_qr_copy)
+    } else {
+        t.pin_qr_copy.to_string()
+    };
+
+    let ctrl_copy = ctrl.clone();
+    let ctrl_open = ctrl.clone();
+    let ctrl_close = ctrl;
+
+    let mut pill = view()
+        .test_id("pin-qr-pill")
+        .window_drag(false)
+        .on_press(|_: &PressEvent| {})
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .p(px(3.0))
+        .rounded(px(8.0))
+        .bg(rgba(theme.bg))
+        .border_1()
+        .border_color(rgba(theme.hairline))
+        .shadow(floating_capsule_shadow_for(theme.is_dark))
+        .child(
+            view()
+                .test_id("pin-qr-copy")
+                .window_drag(false)
+                .cursor(Cursor::Pointer)
+                .h(px(22.0))
+                .px(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .rounded(px(5.0))
+                .hover(move |s| s.bg(rgba(theme.hover_bg)))
+                .active(move |s| s.bg(rgba(theme.press_bg)))
+                .on_press(move || ctrl_copy.copy_barcode(payload_for_copy.clone()))
+                .child(stroke_icon_sized(ICON_COPY, 12.0, theme.ink_primary))
+                .child(
+                    text(summary)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(theme.ink_primary)),
+                ),
+        );
+
+    if is_url {
+        pill = pill.child(
+            view()
+                .test_id("pin-qr-open")
+                .window_drag(false)
+                .cursor(Cursor::Pointer)
+                .h(px(22.0))
+                .px(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .rounded(px(5.0))
+                .bg(rgba(theme.active_bg))
+                .hover(move |s| s.bg(rgba(theme.hover_bg)))
+                .active(move |s| s.bg(rgba(theme.press_bg)))
+                .on_press(move || ctrl_open.open_barcode_url(payload_for_open.clone()))
+                .child(stroke_icon_sized(
+                    ICON_ARROW_UP_RIGHT,
+                    12.0,
+                    theme.ink_strong,
+                ))
+                .child(
+                    text(t.pin_qr_open)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(theme.ink_strong)),
+                ),
+        );
+    }
+
+    pill = pill.child(
+        view()
+            .test_id("pin-qr-dismiss")
+            .window_drag(false)
+            .cursor(Cursor::Pointer)
+            .w(px(20.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .hover(move |s| s.bg(rgba(theme.hover_bg)))
+            .active(move |s| s.bg(rgba(theme.press_bg)))
+            .on_press(move || ctrl_close.dismiss_barcodes())
+            .child(stroke_icon_sized(ICON_CLOSE, 11.0, theme.ink_muted)),
+    );
+
+    view()
+        .absolute()
+        .bottom(px(8.0))
+        .right(px(8.0))
+        .window_drag(false)
+        .child(pill)
         .into_element()
 }
 
@@ -516,18 +716,14 @@ mod tests {
             PinToolbarLayout::HorizontalFull
         );
         // Medium-narrow transformed pin (like ~180px screenshot) switches to
-        // single-row icon reset instead of wrapping "Reset 100%" with an orphan '|'.
+        // compact single-row icon reset instead of wrapping "Reset 100%".
         assert_eq!(
             select_pin_toolbar_layout(180.0, 100.0, true),
-            PinToolbarLayout::HorizontalIconReset
-        );
-        // Slightly narrower pin uses 24px compact single row.
-        assert_eq!(
-            select_pin_toolbar_layout(150.0, 90.0, true),
             PinToolbarLayout::HorizontalCompact
         );
+        // Slightly narrower non-transformed pin uses 24px compact single row.
         assert_eq!(
-            select_pin_toolbar_layout(124.0, 90.0, false),
+            select_pin_toolbar_layout(150.0, 90.0, false),
             PinToolbarLayout::HorizontalCompact
         );
         // Tall narrow scroll pin (72x720) switches to slim 32px vertical column.

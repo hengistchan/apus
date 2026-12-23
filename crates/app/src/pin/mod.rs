@@ -34,7 +34,10 @@ use nsh_core::prelude::{
     px, rgba, size, view, when,
 };
 
-use self::toolbar::{pin_hover_trigger, pin_micro_toolbar, pin_toast_badge};
+use self::toolbar::{
+    pin_barcode_action_pill, pin_click_through_unlock_pill, pin_hover_trigger, pin_micro_toolbar,
+    pin_toast_badge,
+};
 use crate::bridge::{AppBridge, PinEntry};
 use crate::theme::metrics;
 
@@ -169,6 +172,8 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     let half_image_sig = ctrl.half_image_src;
     let hovered_sig = ctrl.hovered;
     let menu_pinned_sig = ctrl.menu_pinned;
+    let click_through_sig = ctrl.click_through;
+    let barcodes_sig = ctrl.barcodes;
     let double_click_armed_sig = ctrl.double_click_armed;
     let ocr_layer_sig = ctrl.ocr_layer;
     let toast_sig = ctrl.toast;
@@ -183,6 +188,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     let ctrl_context = ctrl.clone();
     let ctrl_layout = ctrl.clone();
     let ctrl_toolbar = ctrl.clone();
+    let ctrl_qr = ctrl.clone();
     let ctrl_ocr_down = ctrl.clone();
     let ctrl_ocr_move = ctrl.clone();
     let ctrl_ocr_up = ctrl;
@@ -194,6 +200,13 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         .size_full()
         .rounded(px(metrics::PIN_WINDOW_RADIUS))
         .overflow_hidden()
+        .pointer_events(move || {
+            if click_through_sig.get() {
+                PointerEvents::None
+            } else {
+                PointerEvents::Auto
+            }
+        })
         .opacity(move || pin_state_sig.get().opacity() as f32);
 
     if let Some(src) = image_src {
@@ -230,7 +243,11 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
 
     // Interactive OCR text-box overlay (rendered and pointer-active only when OCR is enabled).
     let ocr_overlay = when(
-        move || pin_state_sig.get().is_ocr_active() && ocr_layer_sig.get().is_some(),
+        move || {
+            !click_through_sig.get()
+                && pin_state_sig.get().is_ocr_active()
+                && ocr_layer_sig.get().is_some()
+        },
         move || {
             let down = ctrl_ocr_down.clone();
             let hover = ctrl_ocr_move.clone();
@@ -309,15 +326,31 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
     );
 
     // Unobtrusive 26×26px `⋯` hover trigger pill; expands into the full
-    // 5-button micro-toolbar on click or right-click so the image stays clear.
+    // micro-toolbar on click or right-click so the image stays clear.
+    // While click-through is enabled, replace with the compact unlock pill.
     let hover_toolbar = dynamic(move || {
-        if menu_pinned_sig.get() {
+        if click_through_sig.get() {
+            pin_click_through_unlock_pill(ctrl_toolbar.clone())
+        } else if menu_pinned_sig.get() {
             pin_micro_toolbar(ctrl_toolbar.clone())
         } else if hovered_sig.get() {
             pin_hover_trigger(ctrl_toolbar.clone())
         } else {
             view().into_element()
         }
+    });
+
+    // Detected QR code / barcode action pill (bottom-right).
+    let qr_overlay = dynamic(move || {
+        if click_through_sig.get() {
+            return view().into_element();
+        }
+        let detected = barcodes_sig.get();
+        let Some(primary) = detected.first().cloned() else {
+            return view().into_element();
+        };
+        let extra = detected.len().saturating_sub(1);
+        pin_barcode_action_pill(ctrl_qr.clone(), primary, extra)
     });
 
     // Subtle transient status toast badge (bottom-left).
@@ -336,8 +369,19 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         .size_full()
         .rounded(px(metrics::PIN_WINDOW_RADIUS))
         .overflow_hidden()
+        .pointer_events(move || {
+            if click_through_sig.get() {
+                PointerEvents::BoxNone
+            } else {
+                PointerEvents::Auto
+            }
+        })
         .focusable(true)
-        .window_drag(move || !pin_state_sig.get().is_ocr_active() && !double_click_armed_sig.get())
+        .window_drag(move || {
+            !click_through_sig.get()
+                && !pin_state_sig.get().is_ocr_active()
+                && !double_click_armed_sig.get()
+        })
         .cursor(move || {
             if pin_state_sig.get().is_ocr_active() {
                 Cursor::Text
@@ -399,6 +443,7 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         .child(image_layer)
         .child(ocr_overlay)
         .child(hover_toolbar)
+        .child(qr_overlay)
         .child(toast_overlay)
         .into_element()
 }
@@ -877,12 +922,105 @@ mod tests {
             "id:pin-btn-ocr",
             "id:pin-btn-copy",
             "id:pin-btn-save",
+            "id:pin-btn-click-through",
             "id:pin-opacity-indicator",
             "id:pin-btn-close",
         ] {
             app.wait_for(id)?;
             assert!(app.screen().matches(id)?, "expected {id} to be visible");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn headless_pin_click_through_toggles_unlock_pill_safely()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<HeadlessPinFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        cfg.viewport = size(px(240.0), px(160.0));
+        cfg.environment.window = size(px(240.0), px(160.0));
+        let mut app = nsh_testing::Headless::start(cfg)?;
+        app.wait_for("id:apus-smart-pin-42")?;
+
+        app.right_click("id:apus-smart-pin-42")?;
+        app.wait_for("id:pin-btn-click-through")?;
+        app.press("id:pin-btn-click-through")?;
+        app.wait_for("id:pin-click-through-unlock")?;
+        assert!(app.screen().matches("Interactive")?);
+        assert!(!app.screen().matches("id:pin-micro-toolbar")?);
+
+        // Clicking the unlock pill restores normal interactive mode cleanly.
+        app.press("id:pin-click-through-unlock")?;
+        app.wait_for("Click-through off")?;
+        assert!(!app.screen().matches("id:pin-click-through-unlock")?);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_pin_qr_pill_shows_open_url_only_for_http_urls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::ocr::DetectedBarcode;
+
+        struct QrUrlFixture;
+        impl Component for QrUrlFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let entry = sample_pin_entry(51);
+                let ctrl = PinController::new(&entry, bridge, current_window());
+                let barcode = DetectedBarcode {
+                    payload: "https://example.com/docs".to_string(),
+                    kind: "QR".to_string(),
+                    normalized_bounds: LogicalRect::new(0.1, 0.1, 0.4, 0.4),
+                };
+                view()
+                    .size_full()
+                    .child(pin_barcode_action_pill(ctrl, barcode, 0))
+            }
+        }
+
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<QrUrlFixture>());
+        cfg.viewport = size(px(280.0), px(120.0));
+        let mut app_url = nsh_testing::Headless::start(cfg)?;
+        app_url.wait_for("id:pin-qr-pill")?;
+        assert!(app_url.screen().matches("id:pin-qr-copy")?);
+        assert!(app_url.screen().matches("id:pin-qr-open")?);
+
+        struct QrTextFixture;
+        impl Component for QrTextFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let entry = sample_pin_entry(52);
+                let ctrl = PinController::new(&entry, bridge, current_window());
+                let barcode = DetectedBarcode {
+                    payload: "plain text payload".to_string(),
+                    kind: "Code 128".to_string(),
+                    normalized_bounds: LogicalRect::new(0.1, 0.1, 0.5, 0.2),
+                };
+                view()
+                    .size_full()
+                    .child(pin_barcode_action_pill(ctrl, barcode, 0))
+            }
+        }
+
+        let mut cfg_text = EngineConfig::new(nsh_testing::windowed_root::<QrTextFixture>());
+        cfg_text.viewport = size(px(280.0), px(120.0));
+        let mut app_text = nsh_testing::Headless::start(cfg_text)?;
+        app_text.wait_for("id:pin-qr-pill")?;
+        assert!(app_text.screen().matches("id:pin-qr-copy")?);
+        assert!(!app_text.screen().matches("id:pin-qr-open")?);
         Ok(())
     }
 
