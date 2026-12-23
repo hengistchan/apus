@@ -112,7 +112,18 @@ pub fn composite_annotations(
                 let rx = rect.width * 0.5 * scale_factor;
                 let ry = rect.height * 0.5 * scale_factor;
                 let thickness = (*stroke_width * scale_factor).max(1.0);
-                draw_ellipse(image, cx, cy, rx, ry, thickness, *color, *fill_mode);
+                draw_ellipse(
+                    image,
+                    EllipseParams {
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        thickness,
+                        color: *color,
+                        fill_mode: *fill_mode,
+                    },
+                );
             }
             AnnotationShape::Line {
                 start,
@@ -895,9 +906,9 @@ fn draw_arrow_phys(
     fill_triangle(image, (ex, ey), (w1x, w1y), (w2x, w2y), color);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_ellipse(
-    image: &mut RgbaImageData,
+/// Geometry and style parameters for rasterizing an ellipse.
+#[derive(Debug, Clone, Copy)]
+struct EllipseParams {
     cx: f64,
     cy: f64,
     rx: f64,
@@ -905,7 +916,18 @@ fn draw_ellipse(
     thickness: f64,
     color: RgbaColor,
     fill_mode: ShapeFillMode,
-) {
+}
+
+fn draw_ellipse(image: &mut RgbaImageData, params: EllipseParams) {
+    let EllipseParams {
+        cx,
+        cy,
+        rx,
+        ry,
+        thickness,
+        color,
+        fill_mode,
+    } = params;
     if rx < 0.5 || ry < 0.5 {
         return;
     }

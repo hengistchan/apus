@@ -218,12 +218,14 @@ pub(super) fn zero_shift_mad(prev: &[u8], next: &[u8], width: u32, region: &Dyna
     mad_with_step(
         prev,
         next,
-        width as usize * 4,
-        0,
-        &region.active_xs,
-        region.y_start,
-        overlap_end,
-        row_step,
+        MadParams {
+            row_bytes: width as usize * 4,
+            dy: 0,
+            active_xs: &region.active_xs,
+            y_start: region.y_start,
+            overlap_end,
+            row_step,
+        },
     )
 }
 
@@ -493,12 +495,14 @@ fn region_mad(ctx: &AlignCtx<'_>, dy: u32) -> f64 {
     mad_with_step(
         ctx.prev,
         ctx.next,
-        ctx.row_bytes(),
-        dy,
-        &ctx.region.active_xs,
-        ctx.region.y_start,
-        overlap_end,
-        row_step,
+        MadParams {
+            row_bytes: ctx.row_bytes(),
+            dy,
+            active_xs: &ctx.region.active_xs,
+            y_start: ctx.region.y_start,
+            overlap_end,
+            row_step,
+        },
     )
 }
 
@@ -510,34 +514,37 @@ fn region_mad_exact(ctx: &AlignCtx<'_>, dy: u32) -> f64 {
     mad_with_step(
         ctx.prev,
         ctx.next,
-        ctx.row_bytes(),
-        dy,
-        &ctx.region.active_xs,
-        ctx.region.y_start,
-        overlap_end,
-        1,
+        MadParams {
+            row_bytes: ctx.row_bytes(),
+            dy,
+            active_xs: &ctx.region.active_xs,
+            y_start: ctx.region.y_start,
+            overlap_end,
+            row_step: 1,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mad_with_step(
-    prev: &[u8],
-    next: &[u8],
+/// Sampling band and stride parameters for [`mad_with_step`].
+#[derive(Debug, Clone, Copy)]
+struct MadParams<'a> {
     row_bytes: usize,
     dy: u32,
-    active_xs: &[usize],
+    active_xs: &'a [usize],
     y_start: u32,
     overlap_end: u32,
     row_step: u32,
-) -> f64 {
+}
+
+fn mad_with_step(prev: &[u8], next: &[u8], params: MadParams<'_>) -> f64 {
     let mut sum = 0_u64;
     let mut count = 0_u64;
 
-    let mut y = y_start;
-    while y < overlap_end {
-        let prev_row = (y + dy) as usize * row_bytes;
-        let next_row = y as usize * row_bytes;
-        for &x in active_xs {
+    let mut y = params.y_start;
+    while y < params.overlap_end {
+        let prev_row = (y + params.dy) as usize * params.row_bytes;
+        let next_row = y as usize * params.row_bytes;
+        for &x in params.active_xs {
             let p_idx = prev_row + x * 4;
             let n_idx = next_row + x * 4;
             sum += u64::from(prev[p_idx].abs_diff(next[n_idx]));
@@ -545,7 +552,7 @@ fn mad_with_step(
             sum += u64::from(prev[p_idx + 2].abs_diff(next[n_idx + 2]));
             count += 3;
         }
-        y += row_step;
+        y += params.row_step;
     }
 
     if count == 0 {
