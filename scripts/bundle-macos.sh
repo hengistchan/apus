@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds a release macOS .app bundle for Apus (menu-bar-only LSUIElement app,
-# powered by NSH v0.10.0) at target/bundle/Apus.app. Keeps bundle metadata
+# powered by NSH v0.11.0) at target/bundle/Apus.app. Keeps bundle metadata
 # aligned with `nsh.json` (`com.apus.app`, macOS 15.0+, accessory activation
 # policy) while adding macOS TCC usage descriptions and cross-arch CI support.
 # (Local developers can also explore `nsh package --target macos`; this script

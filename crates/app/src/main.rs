@@ -6,34 +6,23 @@
 //! and hands control to [`apus_app::apus_root`].
 
 use std::process::ExitCode;
-use std::time::Duration;
 
 use apus_app::bridge::SharedSettings;
-use apus_app::diagnostics;
 #[cfg(target_os = "macos")]
 use apus_app::theme::to_nsh_appearance;
 
 fn main() -> ExitCode {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == apus_platform::VISION_WORKER_FLAG)
-    {
+    if apus_app::is_vision_worker_invocation(std::env::args()) {
         return apus_platform::run_vision_worker();
     }
 
-    apus_platform::enable_vision_worker_subprocess();
-
-    let initial_settings = SharedSettings::load_default().get();
-    let _diagnostics_guard = diagnostics::init(initial_settings.diagnostics_enabled);
-
-    // Reap stale recording temp files older than 24h off the main thread so
-    // `/tmp` never accumulates unbounded `.mp4`/`.gif` archives.
-    std::thread::spawn(cleanup_stale_recording_temp_files);
+    apus_app::prepare_process_runtime();
 
     #[cfg(target_os = "macos")]
     {
         use nsh_platform_macos::{ActivationPolicy, AppOptions, AppSource, Limits, run_app};
 
+        let initial_settings = SharedSettings::load_default().get();
         let options = AppOptions {
             app_id: "com.apus.app".to_string(),
             title: "Apus".to_string(),
@@ -55,37 +44,5 @@ fn main() -> ExitCode {
     {
         tracing::error!("Apus NSH desktop runner currently supports macOS only");
         ExitCode::FAILURE
-    }
-}
-
-/// Removes stale `apus-recording-*`, `apus-trimmed-*`, `apus-gif-export-*`,
-/// and legacy `apus-prebaked-*` temp files older than 24 hours from the OS
-/// temp directory.
-fn cleanup_stale_recording_temp_files() {
-    let max_age = Duration::from_secs(24 * 60 * 60);
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return;
-    };
-    let now = std::time::SystemTime::now();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with("apus-recording-")
-            && !name_str.starts_with("apus-trimmed-")
-            && !name_str.starts_with("apus-gif-export-")
-            && !name_str.starts_with("apus-prebaked-")
-        {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if let Ok(modified) = meta.modified()
-            && now.duration_since(modified).unwrap_or_default() >= max_age
-        {
-            let _ = std::fs::remove_file(entry.path());
-        }
     }
 }

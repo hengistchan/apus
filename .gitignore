@@ -6,3 +6,5 @@ dist/
 *.app
 *.dmg
 _site/
+
+.nsh/

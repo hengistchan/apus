@@ -441,9 +441,7 @@ impl AppBridge {
     /// or `preferences`).
     ///
     /// Returns `true` when the URL matched a supported command and was
-    /// dispatched, or `false` if rejected, inactive, or not yet supported
-    /// (currently `apus://pin-clipboard` notifies users that clipboard pinning
-    /// is unavailable and returns `false`).
+    /// dispatched, or `false` if rejected or inactive.
     pub fn handle_url_command(&self, url: &str) -> bool {
         if !self.owner.is_live() {
             return false;
