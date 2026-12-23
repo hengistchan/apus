@@ -384,7 +384,12 @@ impl MacScreenRecorder {
         // GIF mode disables audio and caps capture FPS at 30 so the temporary
         // MP4 stays lightweight, previews natively at 60fps in `AVPlayerLayer`,
         // and exports via offline 2-Pass Oklab/Wu `AVAssetReader` transcoding.
-        let rec = start_mp4_recording(&filter, &request, info.scale_factor)?;
+        let rec = start_mp4_recording(
+            &filter,
+            &request,
+            info.scale_factor,
+            self.capturer.uses_display_p3(),
+        )?;
         Ok(Box::new(rec))
     }
 }

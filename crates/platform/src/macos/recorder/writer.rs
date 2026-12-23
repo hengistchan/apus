@@ -19,14 +19,15 @@ use objc2_av_foundation::{
     AVAssetWriter, AVAssetWriterInput, AVAssetWriterStatus, AVFileTypeMPEG4, AVMediaTypeAudio,
     AVMediaTypeVideo, AVVideoAllowFrameReorderingKey, AVVideoAverageBitRateKey, AVVideoCodecKey,
     AVVideoCodecTypeH264, AVVideoCodecTypeHEVC, AVVideoColorPrimaries_ITU_R_709_2,
-    AVVideoColorPrimariesKey, AVVideoColorPropertiesKey, AVVideoCompressionPropertiesKey,
-    AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey, AVVideoMaxKeyFrameIntervalKey,
-    AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelKey, AVVideoQualityKey,
-    AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey, AVVideoWidthKey,
-    AVVideoYCbCrMatrix_ITU_R_709_2, AVVideoYCbCrMatrixKey,
+    AVVideoColorPrimaries_P3_D65, AVVideoColorPrimariesKey, AVVideoColorPropertiesKey,
+    AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey,
+    AVVideoMaxKeyFrameIntervalKey, AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelKey,
+    AVVideoQualityKey, AVVideoTransferFunction_IEC_sRGB, AVVideoTransferFunction_ITU_R_709_2,
+    AVVideoTransferFunctionKey, AVVideoWidthKey, AVVideoYCbCrMatrix_ITU_R_709_2,
+    AVVideoYCbCrMatrixKey,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::kCGColorSpaceSRGB;
+use objc2_core_graphics::{kCGColorSpaceDisplayP3, kCGColorSpaceSRGB};
 use objc2_core_media::{
     CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime,
     CMTimeFlags,
@@ -436,8 +437,8 @@ fn store_mic_level_if_active(
 fn compute_mp4_target_bitrate(width: u32, height: u32, fps: u32, codec: VideoCodec) -> u64 {
     let pixels_per_sec = f64::from(width) * f64::from(height) * f64::from(fps.max(1));
     let (bpp, min_bps, max_bps) = match codec {
-        VideoCodec::H264 => (0.35, 12_000_000.0, 100_000_000.0),
-        VideoCodec::Hevc => (0.25, 10_000_000.0, 80_000_000.0),
+        VideoCodec::H264 => (0.35, 12_000_000.0, 250_000_000.0),
+        VideoCodec::Hevc => (0.25, 10_000_000.0, 180_000_000.0),
     };
     (pixels_per_sec * bpp).clamp(min_bps, max_bps).round() as u64
 }
@@ -721,6 +722,7 @@ pub(super) fn start_mp4_recording(
     filter: &SCContentFilter,
     request: &RecordingRequest,
     scale_factor: f64,
+    use_display_p3: bool,
 ) -> Result<MacMp4Recording, PlatformError> {
     let scale = scale_factor.max(1.0);
     let even_size = even_physical_dimensions(PhysicalSize::new(
@@ -887,12 +889,26 @@ pub(super) fn start_mp4_recording(
         let ym_key = AVVideoYCbCrMatrixKey.ok_or_else(|| {
             PlatformError::Backend("AVVideoYCbCrMatrixKey unavailable".to_string())
         })?;
-        let cp_val = AVVideoColorPrimaries_ITU_R_709_2.ok_or_else(|| {
-            PlatformError::Backend("AVVideoColorPrimaries_ITU_R_709_2 unavailable".to_string())
-        })?;
-        let tf_val = AVVideoTransferFunction_ITU_R_709_2.ok_or_else(|| {
-            PlatformError::Backend("AVVideoTransferFunction_ITU_R_709_2 unavailable".to_string())
-        })?;
+        let cp_val = if use_display_p3 {
+            AVVideoColorPrimaries_P3_D65.ok_or_else(|| {
+                PlatformError::Backend("AVVideoColorPrimaries_P3_D65 unavailable".to_string())
+            })?
+        } else {
+            AVVideoColorPrimaries_ITU_R_709_2.ok_or_else(|| {
+                PlatformError::Backend("AVVideoColorPrimaries_ITU_R_709_2 unavailable".to_string())
+            })?
+        };
+        let tf_val = if use_display_p3 {
+            AVVideoTransferFunction_IEC_sRGB.ok_or_else(|| {
+                PlatformError::Backend("AVVideoTransferFunction_IEC_sRGB unavailable".to_string())
+            })?
+        } else {
+            AVVideoTransferFunction_ITU_R_709_2.ok_or_else(|| {
+                PlatformError::Backend(
+                    "AVVideoTransferFunction_ITU_R_709_2 unavailable".to_string(),
+                )
+            })?
+        };
         let ym_val = AVVideoYCbCrMatrix_ITU_R_709_2.ok_or_else(|| {
             PlatformError::Backend("AVVideoYCbCrMatrix_ITU_R_709_2 unavailable".to_string())
         })?;
@@ -1003,7 +1019,11 @@ pub(super) fn start_mp4_recording(
         config.setCapturesAudio(capture_sys_audio);
         config.setExcludesCurrentProcessAudio(true);
         config.setCaptureMicrophone(capture_mic);
-        config.setColorSpaceName(kCGColorSpaceSRGB);
+        config.setColorSpaceName(if use_display_p3 {
+            kCGColorSpaceDisplayP3
+        } else {
+            kCGColorSpaceSRGB
+        });
         config.setQueueDepth(6);
         config.setMinimumFrameInterval(CMTime {
             value: 1,
@@ -1405,6 +1425,25 @@ mod tests {
             flags: CMTimeFlags::Valid,
             epoch: 0,
         }
+    }
+
+    #[test]
+    fn mp4_bitrate_keeps_5k60_text_above_legacy_100mbps_cap() {
+        let hd = compute_mp4_target_bitrate(1920, 1080, 60, VideoCodec::H264);
+        assert!(
+            hd < 100_000_000,
+            "1080p60 should stay below the old 100 Mbps ceiling, got {hd}"
+        );
+        let five_k = compute_mp4_target_bitrate(5120, 2880, 60, VideoCodec::H264);
+        assert!(
+            five_k > 100_000_000,
+            "5K60 H.264 must not stay clamped at 100 Mbps, got {five_k}"
+        );
+        let five_k_hevc = compute_mp4_target_bitrate(5120, 2880, 60, VideoCodec::Hevc);
+        assert!(
+            five_k_hevc > 80_000_000,
+            "5K60 HEVC must not stay clamped at 80 Mbps, got {five_k_hevc}"
+        );
     }
 
     #[test]
