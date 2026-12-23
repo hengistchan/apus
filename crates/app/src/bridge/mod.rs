@@ -411,6 +411,7 @@ impl AppBridge {
         self.sync_global_shortcuts();
         self.bootstrap_tray();
         self.start_pin_watchdog();
+        self.listen_for_url_schemes();
 
         // Prewarm ScreenCaptureKit display metadata (when permitted) and Apple
         // Vision OCR off the main thread so the first capture and first OCR
@@ -462,13 +463,30 @@ impl AppBridge {
             }
             UrlCommand::PinClipboard => {
                 self.pin_from_clipboard();
-                false
+                true
             }
             UrlCommand::Preferences => {
                 self.open_preferences();
                 true
             }
         }
+    }
+
+    /// Listens for `apus://` links and routes them through [`Self::handle_url_command`].
+    fn listen_for_url_schemes(&self) {
+        if nsh_core::prelude::try_os().is_none() || !self.owner.is_live() {
+            return;
+        }
+        let bridge = self.clone();
+        self.spawn_detached(async move {
+            loop {
+                let url = nsh_core::prelude::next_url_scheme_open().await;
+                if !bridge.owner.is_live() {
+                    break;
+                }
+                let _ = bridge.handle_url_command(&url);
+            }
+        });
     }
 
     /// Registers or clears the active Preferences [`WindowRef`] so re-opening
@@ -1038,8 +1056,7 @@ mod tests {
                 bridge.close_preferences();
                 assert!(bridge.handle_url_command("apus://capture"));
                 assert!(bridge.handle_url_command("apus://record"));
-                // Clipboard pinning is not yet implemented, so handle_url_command must return false.
-                assert!(!bridge.handle_url_command("apus://pin-clipboard"));
+                assert!(bridge.handle_url_command("apus://pin-clipboard"));
                 assert!(!bridge.handle_url_command("apus://capture/bad"));
                 assert!(!bridge.handle_url_command("https://example.com"));
 

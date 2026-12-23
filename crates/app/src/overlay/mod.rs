@@ -184,15 +184,15 @@ fn register_overlay_shortcuts(ctrl: &OverlayController) {
     let c_all = ctrl.clone();
     on_key("mod+a", move |_| c_all.handle_cmd_a());
 
-    for (stroke, dx, dy) in [
-        ("up", 0.0, -1.0),
-        ("down", 0.0, 1.0),
-        ("left", -1.0, 0.0),
-        ("right", 1.0, 0.0),
-        ("shift+up", 0.0, -10.0),
-        ("shift+down", 0.0, 10.0),
-        ("shift+left", -10.0, 0.0),
-        ("shift+right", 10.0, 0.0),
+    for (stroke, dx, dy, resize) in [
+        ("up", 0.0, -1.0, false),
+        ("down", 0.0, 1.0, false),
+        ("left", -1.0, 0.0, false),
+        ("right", 1.0, 0.0, false),
+        ("shift+up", 0.0, -10.0, true),
+        ("shift+down", 0.0, 10.0, true),
+        ("shift+left", -10.0, 0.0, true),
+        ("shift+right", 10.0, 0.0, true),
     ] {
         let c = ctrl.clone();
         on_key_with(
@@ -203,7 +203,14 @@ fn register_overlay_shortcuts(ctrl: &OverlayController) {
                 ..KeyOptions::default()
             },
             move |_| {
-                let _ = c.nudge_selected_annotation(dx, dy);
+                if !c.nudge_selected_annotation(dx, dy) {
+                    let (sx, sy) = if resize {
+                        (dx.signum(), dy.signum())
+                    } else {
+                        (dx, dy)
+                    };
+                    let _ = c.nudge_or_resize_selection(sx, sy, resize);
+                }
             },
         );
     }

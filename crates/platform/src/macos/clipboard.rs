@@ -7,6 +7,7 @@ use apus_core::settings::CaptureColorProfile;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF,
 };
 use objc2_foundation::{NSData, NSString, NSURL};
 
@@ -96,4 +97,52 @@ impl ClipboardProvider for MacClipboardProvider {
             }
         })
     }
+
+    fn read_image_rgba(&self) -> Result<Option<(PhysicalSize, Vec<u8>)>, PlatformError> {
+        autoreleasepool(|_| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            // SAFETY: pasteboard type constants are valid AppKit globals.
+            let png = unsafe { pasteboard.dataForType(NSPasteboardTypePNG) };
+            if let Some(data) = png {
+                let bytes = data.to_vec();
+                return crate::decode_png_to_rgba(&bytes).map(Some);
+            }
+            let tiff = unsafe { pasteboard.dataForType(NSPasteboardTypeTIFF) };
+            let Some(data) = tiff else {
+                return Ok(None);
+            };
+            tiff_data_to_rgba(&data)
+        })
+    }
+
+    fn read_text(&self) -> Result<Option<String>, PlatformError> {
+        autoreleasepool(|_| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            // SAFETY: `NSPasteboardTypeString` is a valid AppKit pasteboard type constant.
+            let text = unsafe { pasteboard.stringForType(NSPasteboardTypeString) };
+            Ok(text.map(|s| s.to_string()))
+        })
+    }
+}
+
+fn tiff_data_to_rgba(
+    data: &objc2_foundation::NSData,
+) -> Result<Option<(PhysicalSize, Vec<u8>)>, PlatformError> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_foundation::NSDictionary;
+
+    let Some(rep) = NSBitmapImageRep::imageRepWithData(data) else {
+        return Err(PlatformError::Backend(
+            "clipboard TIFF could not be decoded".to_string(),
+        ));
+    };
+    let props = NSDictionary::new();
+    // SAFETY: empty properties dictionary is valid for PNG encoding.
+    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) };
+    let Some(png) = png else {
+        return Err(PlatformError::Backend(
+            "clipboard TIFF could not be converted to PNG".to_string(),
+        ));
+    };
+    crate::decode_png_to_rgba(&png.to_vec()).map(Some)
 }

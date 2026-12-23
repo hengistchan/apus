@@ -1,11 +1,13 @@
 //! Shared frosted-glass capsule primitives and interactive button builders for
 //! the capture overlay toolbar and its secondary strips.
 
-use nsh_core::element::ImageSrc;
+use nsh_base::button;
+use nsh_core::GlassEffect;
+use nsh_core::element::{ComponentBuilder, ImageSrc};
 use nsh_core::prelude::{
     AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
-    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, PressEvent, Styled, image, px, rgba,
-    text, view,
+    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, PressEvent, Styled, image,
+    os_version, px, rgba, text, try_os, view,
 };
 
 use crate::theme::{
@@ -33,11 +35,23 @@ pub(super) fn capsule_container(theme: SurfaceTheme) -> nsh_core::prelude::View 
         .shadow(floating_capsule_shadow_for(theme.is_dark));
 
     if !reduced_transparency_enabled() {
-        let mut backdrop = MacOsBackdrop::default();
-        backdrop.material = MacOsBackdropMaterial::HudWindow;
-        backdrop.blending = MacOsBackdropBlending::WithinWindow;
-        backdrop.state = MacOsBackdropState::Active;
-        box_view = box_view.macos_backdrop(backdrop);
+        let macos_major = if try_os().is_some() {
+            os_version().0
+        } else {
+            15
+        };
+        if macos_major >= 26 {
+            // Liquid Glass on macOS 26+; backdropFilter is the fallback on older hosts.
+            box_view = box_view
+                .glass_effect(GlassEffect::Regular)
+                .backdrop_blur(px(24.0));
+        } else {
+            let mut backdrop = MacOsBackdrop::default();
+            backdrop.material = MacOsBackdropMaterial::HudWindow;
+            backdrop.blending = MacOsBackdropBlending::WithinWindow;
+            backdrop.state = MacOsBackdropState::Active;
+            box_view = box_view.macos_backdrop(backdrop);
+        }
     }
     box_view
 }
@@ -88,8 +102,16 @@ pub(super) fn icon_button(
         0x00000000
     };
 
-    let mut btn = view()
+    let hover_bg = if active {
+        theme.active_bg
+    } else {
+        theme.hover_bg
+    };
+    let press_bg = theme.press_bg;
+    button()
         .test_id(test_id)
+        .disabled(disabled)
+        .accessibility_label(Some(tooltip.to_string().into()))
         .w(px(metrics::CAPSULE_BTN_SIZE))
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .flex()
@@ -100,23 +122,13 @@ pub(super) fn icon_button(
         .border_1()
         .border_color(rgba(border))
         .tooltip(tooltip_pill(tooltip, theme))
-        .child(image(icon_src).w(px(icon_size)).h(px(icon_size)));
-
-    if !disabled {
-        let hover_bg = if active {
-            theme.active_bg
-        } else {
-            theme.hover_bg
-        };
-        let press_bg = theme.press_bg;
-        btn = btn
-            .cursor(Cursor::Pointer)
-            .hover(move |s| s.bg(rgba(hover_bg)))
-            .active(move |s| s.bg(rgba(press_bg)))
-            .on_press(move |_: &PressEvent| on_press());
-    }
-
-    btn.into_element()
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(rgba(hover_bg)))
+        .active(move |s| s.bg(rgba(press_bg)))
+        .focus_visible(|s| s.border_color(rgba(theme.hairline_active)))
+        .on_press(move |_: &()| on_press())
+        .child(image(icon_src).w(px(icon_size)).h(px(icon_size)))
+        .into_element()
 }
 
 /// Icon + compact label toolbar button (e.g. OCR) with hover & `:active` feedback.

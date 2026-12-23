@@ -14,6 +14,7 @@ use nsh_core::prelude::{
 
 use super::state::OverlayController;
 use crate::i18n::{resolve_language, strings};
+use crate::theme::SurfaceTheme;
 
 /// Renders the floating inline text editor whenever [`OverlayController::text_edit`]
 /// is active.
@@ -24,8 +25,10 @@ pub fn inline_text_editor(ctrl: OverlayController) -> AnyElement {
     when(
         move || text_sig.get().is_some(),
         move || {
-            let lang = resolve_language(settings_sig.get_untracked().language);
+            let settings = settings_sig.get_untracked();
+            let lang = resolve_language(settings.language);
             let placeholder = strings(lang).text_placeholder;
+            let theme = SurfaceTheme::resolve(settings.theme);
 
             let ctrl_change = ctrl.clone();
             let ctrl_key = ctrl.clone();
@@ -65,9 +68,9 @@ pub fn inline_text_editor(ctrl: OverlayController) -> AnyElement {
                 .px(px(6.0))
                 .py(px(4.0))
                 .rounded(px(6.0))
-                .bg(rgba(0x18181BCC))
+                .bg(rgba(theme.bg))
                 .border_1()
-                .border_color(rgba(0x0A84FFFF))
+                .border_color(rgba(theme.hairline_active))
                 .z_index(40)
                 .child(
                     input()

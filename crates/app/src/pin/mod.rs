@@ -544,6 +544,9 @@ fn register_pin_shortcuts(ctrl: &PinController) {
 
     let c = ctrl.clone();
     on_key("o", move |_| c.toggle_ocr());
+
+    let c = ctrl.clone();
+    on_key("c", move |_| c.toggle_click_through());
 }
 
 /// Paints OCR text bounding boxes and the active marquee selection rectangle

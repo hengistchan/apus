@@ -744,6 +744,7 @@ mod tests {
                     alive,
                     temp_files: TempFileRegistry::default(),
                     saved_output_path,
+                    discard_confirm: signal(false),
                 };
 
                 let sample_frames = vec![

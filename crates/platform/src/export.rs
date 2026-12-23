@@ -502,6 +502,56 @@ pub fn save_rgba_as_webp(
     )
 }
 
+/// Decodes PNG bytes into tightly packed RGBA8 pixels.
+pub fn decode_png_to_rgba(bytes: &[u8]) -> Result<(PhysicalSize, Vec<u8>), PlatformError> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| PlatformError::Backend(format!("failed to read PNG: {err}")))?;
+    let buf_len = reader.output_buffer_size().ok_or_else(|| {
+        PlatformError::Backend("PNG output buffer size is unavailable".to_string())
+    })?;
+    let mut buf = vec![0; buf_len];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|err| PlatformError::Backend(format!("failed to decode PNG: {err}")))?;
+    let width = info.width;
+    let height = info.height;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => {
+            let rgb = &buf[..info.buffer_size()];
+            let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            for chunk in rgb.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            rgba
+        }
+        png::ColorType::Grayscale => {
+            let gray = &buf[..info.buffer_size()];
+            let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            for value in gray {
+                rgba.extend_from_slice(&[*value, *value, *value, 255]);
+            }
+            rgba
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let gray = &buf[..info.buffer_size()];
+            let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            for chunk in gray.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            rgba
+        }
+        other => {
+            return Err(PlatformError::Backend(format!(
+                "unsupported PNG color type: {other:?}"
+            )));
+        }
+    };
+    Ok((PhysicalSize::new(width, height), rgba))
+}
+
 /// Writes an RGBA8 pixel buffer to `path` as a WebP file with an explicit
 /// [`CaptureColorProfile`] (`sRGB` or `Display P3` ICC).
 ///
@@ -523,6 +573,18 @@ pub fn save_rgba_as_webp_with_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_png_to_rgba_roundtrips_encoded_rgba() {
+        let size = PhysicalSize::new(2, 2);
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 128,
+        ];
+        let bytes = encode_rgba_to_png(&rgba, size).expect("encode");
+        let (decoded_size, decoded) = decode_png_to_rgba(&bytes).expect("decode");
+        assert_eq!(decoded_size, size);
+        assert_eq!(decoded, rgba);
+    }
 
     #[test]
     fn encode_rgba_to_png_with_scale_writes_retina_phys_dpi() {

@@ -328,6 +328,16 @@ pub trait ClipboardProvider: Send + Sync {
     fn write_file_url(&self, _path: &std::path::Path) -> Result<(), PlatformError> {
         Err(PlatformError::Unimplemented("clipboard file URL"))
     }
+
+    /// Reads an RGBA8 image from the system clipboard, if one is present.
+    fn read_image_rgba(&self) -> Result<Option<(PhysicalSize, Vec<u8>)>, PlatformError> {
+        Err(PlatformError::Unimplemented("clipboard image read"))
+    }
+
+    /// Reads UTF-8 plain text from the system clipboard, if present.
+    fn read_text(&self) -> Result<Option<String>, PlatformError> {
+        Err(PlatformError::Unimplemented("clipboard text read"))
+    }
 }
 
 /// Current authorization status for a progressive OS permission.

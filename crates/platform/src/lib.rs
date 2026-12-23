@@ -52,7 +52,7 @@ pub mod macos;
 
 pub use error::PlatformError;
 pub use export::{
-    encode_rgba_to_jpeg, encode_rgba_to_jpeg_with_profile, encode_rgba_to_png,
+    decode_png_to_rgba, encode_rgba_to_jpeg, encode_rgba_to_jpeg_with_profile, encode_rgba_to_png,
     encode_rgba_to_png_with_profile, encode_rgba_to_png_with_scale, encode_rgba_to_webp,
     encode_rgba_to_webp_with_profile, save_rgba_as_jpeg, save_rgba_as_jpeg_with_profile,
     save_rgba_as_png, save_rgba_as_png_with_profile, save_rgba_as_png_with_scale,

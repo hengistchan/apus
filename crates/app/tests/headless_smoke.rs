@@ -286,6 +286,7 @@ fn headless_preferences_arrow_navigation_hotkey_enter_space_and_copied_dir()
     assert!(initial_counts.layouts < 2_500);
 
     // Left/Right arrow navigation cycles across all 4 tabs and wraps cleanly.
+    app.press("id:tab-general")?;
     app.press_key("right")?;
     app.wait_for("Reset default")?;
     app.press_key("right")?;
@@ -596,6 +597,8 @@ fn headless_recording_host_preview_transitions_emit_no_disposed_binding_errors()
     app.wait_for("id:preview-gif-q-720p")?;
     std::thread::sleep(std::time::Duration::from_millis(450));
     app.press("id:preview-discard-btn")?;
+    app.wait_for("id:preview-discard-confirm-btn")?;
+    app.press("id:preview-discard-confirm-btn")?;
     app.wait_for("id:preview-closed-verified")?;
     std::thread::sleep(std::time::Duration::from_millis(120));
 

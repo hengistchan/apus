@@ -5,15 +5,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use apus_core::coords::{LogicalPoint, LogicalRect, PhysicalSize};
+use apus_core::annotation::AnnotationShape;
+use apus_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
+use apus_core::image::{RgbaColor, RgbaImageData};
 use apus_core::pin::{
     PinState, StuckOverlayTracker, clamp_pin_origin_to_displays, classify_pin_display_placement,
 };
 use nsh_core::element::desktop::{WindowRef, displays as desktop_displays};
-use nsh_core::prelude::{
-    clipboard_has_image, clipboard_has_text, clipboard_image, clipboard_text, set_interval, try_os,
-    untracked,
-};
+use nsh_core::prelude::{blocking, set_interval, try_os, untracked};
 
 use super::AppBridge;
 use super::sessions::PinEntry;
@@ -173,63 +172,78 @@ impl AppBridge {
 
     /// Entrypoint to pin content currently on the system clipboard.
     ///
-    /// Inspects clipboard availability via NSH's ambient clipboard APIs
-    /// (`clipboard_has_image`, `clipboard_image`, `clipboard_has_text`,
-    /// `clipboard_text`). Because NSH currently exposes clipboard images as
-    /// opaque virtual URLs rather than raw RGBA8 buffers (and `apus-platform`'s
-    /// `ClipboardProvider` is write-only), this command logs the detected
-    /// payload type and exits gracefully until raw clipboard image decoding is
-    /// added to `apus-platform`.
+    /// Reads RGBA pixels through [`apus_platform::ClipboardProvider`] so Smart
+    /// Pin never depends on NSH's opaque clipboard image URLs. Text is
+    /// rasterized onto a card with the platform text rasterizer.
     pub fn pin_from_clipboard(&self) {
         if self.services.is_none() || try_os().is_none() || !self.owner.is_live() {
             tracing::debug!("pin_from_clipboard skipped in headless or inactive context");
             return;
         }
+        let Some(services) = self.services.clone() else {
+            return;
+        };
         let bridge = self.clone();
         self.spawn_detached(async move {
-            if clipboard_has_image().await {
-                if let Some(image) = clipboard_image().await {
-                    tracing::info!(
-                        target: "apus::pin",
-                        width = image.size.width.0,
-                        height = image.size.height.0,
-                        "pin_from_clipboard found clipboard image; raw RGBA read not yet exposed in apus-platform"
-                    );
-                } else {
-                    tracing::info!(
-                        target: "apus::pin",
-                        "pin_from_clipboard detected clipboard image; clipboard_image() returned None"
-                    );
-                }
-                if bridge.owner.is_live() {
-                    let t = strings(bridge.current_language());
-                    bridge.notify(
-                        "apus.pin.clipboard",
-                        t.notify_title,
-                        t.notify_pin_clipboard_image_unsupported,
-                    );
-                }
-                return;
-            }
-            if clipboard_has_text().await {
-                let text = clipboard_text().await;
-                if !text.trim().is_empty() {
-                    tracing::info!(
-                        target: "apus::pin",
-                        text_len = text.len(),
-                        "pin_from_clipboard found clipboard text; text-card pinning not yet wired"
-                    );
-                    if bridge.owner.is_live() {
-                        let t = strings(bridge.current_language());
-                        bridge.notify(
-                            "apus.pin.clipboard",
-                            t.notify_title,
-                            t.notify_pin_clipboard_text_unsupported,
-                        );
+            let clipboard = services.clipboard.clone();
+            let image = blocking(move || clipboard.read_image_rgba()).await;
+            match image {
+                Ok(Ok(Some((size, rgba)))) if size.width > 0 && size.height > 0 => {
+                    if !bridge.owner.is_live() {
+                        return;
                     }
+                    let scale = 2.0;
+                    let logical = LogicalSize::new(
+                        f64::from(size.width) / scale,
+                        f64::from(size.height) / scale,
+                    );
+                    bridge.open_pin_with_scale(
+                        Arc::<[u8]>::from(rgba),
+                        size,
+                        LogicalPoint::new(96.0, 96.0),
+                        PinState::new(logical),
+                        scale,
+                    );
                     return;
                 }
+                Ok(Ok(_)) | Ok(Err(_)) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "clipboard image read task failed");
+                }
             }
+
+            let clipboard = services.clipboard.clone();
+            let text = blocking(move || clipboard.read_text()).await;
+            if let Ok(Ok(Some(text))) = text {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let rasterizer = services.text_rasterizer.clone();
+                    let card_text = trimmed.to_string();
+                    let card =
+                        blocking(move || rasterize_clipboard_text_card(&*rasterizer, &card_text))
+                            .await;
+                    match card {
+                        Ok(Ok((size, rgba, logical))) if bridge.owner.is_live() => {
+                            bridge.open_pin_with_scale(
+                                Arc::<[u8]>::from(rgba),
+                                size,
+                                LogicalPoint::new(96.0, 96.0),
+                                PinState::new(logical),
+                                2.0,
+                            );
+                            return;
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "clipboard text card rasterize failed");
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "clipboard text card task failed");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             tracing::debug!(
                 target: "apus::pin",
                 "pin_from_clipboard: clipboard contains no pinnable content"
@@ -371,6 +385,38 @@ impl AppBridge {
             apus_platform::schedule_memory_relief();
         }
     }
+}
+
+fn rasterize_clipboard_text_card(
+    rasterizer: &dyn apus_platform::TextRasterizer,
+    text: &str,
+) -> Result<(PhysicalSize, Vec<u8>, LogicalSize), apus_platform::PlatformError> {
+    let scale = 2.0_f64;
+    let logical_w = 360.0_f64;
+    let font_size = 16.0_f64;
+    let line_count = text.lines().count().max(1) as f64;
+    let logical_h = (48.0 + line_count * font_size * 1.35).clamp(96.0, 480.0);
+    let size = PhysicalSize::new(
+        (logical_w * scale).round() as u32,
+        (logical_h * scale).round() as u32,
+    );
+    let mut rgba = vec![0u8; (size.width as usize) * (size.height as usize) * 4];
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.copy_from_slice(&[24, 24, 27, 255]);
+    }
+    let mut image = RgbaImageData { size, rgba };
+    rasterizer.composite_text_annotations(
+        &mut image,
+        LogicalPoint::new(0.0, 0.0),
+        scale,
+        &[AnnotationShape::Text {
+            position: LogicalPoint::new(16.0, 16.0),
+            text: text.to_string(),
+            color: RgbaColor::new(244, 244, 245, 255),
+            font_size,
+        }],
+    )?;
+    Ok((size, image.rgba, LogicalSize::new(logical_w, logical_h)))
 }
 
 /// Hook for probing stuck macOS `WindowManager` overlays covering active pins.

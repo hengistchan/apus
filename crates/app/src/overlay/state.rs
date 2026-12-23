@@ -613,6 +613,25 @@ impl OverlayController {
         self.refresh_blur_preview(true);
     }
 
+    /// Moves or resizes the locked selection when no annotation is selected.
+    pub fn nudge_or_resize_selection(&self, dx: f64, dy: f64, resize: bool) -> bool {
+        if self.is_locked_elsewhere() || self.text_edit.get_untracked().is_some() {
+            return false;
+        }
+        if self.selected_annotation.get_untracked().is_some() {
+            return false;
+        }
+        let mut moved = false;
+        self.session.update(|session| {
+            moved = if resize {
+                session.resize_selection_by(dx, dy)
+            } else {
+                session.nudge_selection(dx, dy)
+            };
+        });
+        moved
+    }
+
     /// Nudges the currently selected committed annotation by `(dx, dy)` logical
     /// points, coalescing undo snapshots for rapid nudges on the same
     /// annotation index within `400ms`.

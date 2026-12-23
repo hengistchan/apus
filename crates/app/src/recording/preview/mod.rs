@@ -253,6 +253,7 @@ struct PreviewController {
     alive: Arc<AtomicBool>,
     temp_files: TempFileRegistry,
     saved_output_path: Signal<Option<PathBuf>>,
+    discard_confirm: Signal<bool>,
 }
 
 impl PreviewController {
@@ -412,6 +413,7 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
         alive,
         temp_files,
         saved_output_path,
+        discard_confirm: signal(false),
     };
 
     let frames: Signal<Vec<DecodedPreviewFrame>> = signal(Vec::new());
@@ -431,7 +433,7 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
     // Window-scoped keyboard shortcuts.
     {
         let c = ctrl.clone();
-        on_key("escape", move |_| c.discard_and_close());
+        on_key("escape", move |_| c.request_discard_confirm());
     }
     {
         let c = ctrl.clone();
@@ -945,10 +947,13 @@ fn build_footer(
     let status_note = ctrl.status_note;
 
     let c_discard = ctrl.clone();
+    let c_keep = ctrl.clone();
+    let c_confirm = ctrl.clone();
     let c_copy = ctrl.clone();
     let c_save_as = ctrl.clone();
     let c_save = ctrl.clone();
     let theme_pref = ctrl.bridge.theme_pref_signal();
+    let discard_confirm = ctrl.discard_confirm;
 
     view()
         .w_full()
@@ -961,29 +966,78 @@ fn build_footer(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .child(
-            button()
-                .test_id("preview-discard-btn")
-                .on_press(move || c_discard.discard_and_close())
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(6.0))
-                .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).bg_subtle))
-                .border_1()
-                .border_color(move || {
-                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hairline)
-                })
-                .child(
-                    text(move || {
-                        let lang = resolve_language(settings_sig.get().language);
-                        format!("{} (Esc)", strings(lang).rec_discard)
+        .child(when(move || discard_confirm.get(), {
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(move || {
+                            let lang = resolve_language(settings_sig.get().language);
+                            strings(lang).rec_discard_confirm_title
+                        })
+                        .text_xs(),
+                    )
+                    .child(
+                        button()
+                            .test_id("preview-discard-keep-btn")
+                            .on_press({
+                                let c_keep = c_keep.clone();
+                                move || c_keep.cancel_discard_confirm()
+                            })
+                            .child(text(move || {
+                                let lang = resolve_language(settings_sig.get().language);
+                                strings(lang).rec_discard_confirm_cancel
+                            })),
+                    )
+                    .child(
+                        button()
+                            .test_id("preview-discard-confirm-btn")
+                            .on_press({
+                                let c_confirm = c_confirm.clone();
+                                move || c_confirm.confirm_discard()
+                            })
+                            .child(text(move || {
+                                let lang = resolve_language(settings_sig.get().language);
+                                strings(lang).rec_discard
+                            })),
+                    )
+                    .into_element()
+            }
+        }))
+        .child(when(
+            move || !discard_confirm.get(),
+            move || {
+                button()
+                    .test_id("preview-discard-btn")
+                    .on_press({
+                        let c_discard = c_discard.clone();
+                        move || c_discard.request_discard_confirm()
                     })
-                    .text_xs()
-                    .text_color(move || {
-                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
-                    }),
-                ),
-        )
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(move || {
+                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).bg_subtle)
+                    })
+                    .border_1()
+                    .border_color(move || {
+                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hairline)
+                    })
+                    .child(
+                        text(move || {
+                            let lang = resolve_language(settings_sig.get().language);
+                            format!("{} (Esc)", strings(lang).rec_discard)
+                        })
+                        .text_xs()
+                        .text_color(move || {
+                            SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
+                        }),
+                    )
+                    .into_element()
+            },
+        ))
         .child(when(
             move || status_note.get().is_some(),
             move || {

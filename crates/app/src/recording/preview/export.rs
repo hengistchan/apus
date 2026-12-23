@@ -733,9 +733,51 @@ impl PreviewController {
         self.temp_path.clone()
     }
 
+    fn export_trimmed_preview_file(&self) -> Result<PathBuf, String> {
+        if let Some(saved) = self.saved_output_path.get_untracked() {
+            return Ok(saved);
+        }
+        let trim = self.trim.get_untracked();
+        let total_ms = self.total_ms.get_untracked();
+        if self.format.get_untracked() == RecordingFormat::Gif {
+            return Ok(self.current_preview_file());
+        }
+        if !trim.is_trimmed(total_ms) {
+            return Ok(self.temp_path.clone());
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let trimmed_path = trimmed_temp_path(ts);
+        let gif_opts = build_gif_export_options(
+            trim,
+            self.gif_fps.get_untracked(),
+            self.gif_quality.get_untracked().max_width(),
+            self.scale_factor,
+        );
+        trim_recording_with_options(
+            &self.temp_path,
+            &trimmed_path,
+            RecordingFormat::Mp4,
+            trim,
+            gif_opts,
+        )
+        .map_err(|err| err.to_string())?;
+        self.temp_files.track(trimmed_path.clone());
+        Ok(trimmed_path)
+    }
+
     pub(super) fn open_in_player(&self) {
-        let target = self.current_preview_file();
+        let ctrl = self.clone();
         self.spawn_in_window(async move {
+            let exported = blocking({
+                let ctrl = ctrl.clone();
+                move || ctrl.export_trimmed_preview_file()
+            })
+            .await;
+            let Ok(Ok(target)) = exported else {
+                return;
+            };
             if open_path(target.clone()).await.is_err() {
                 let _ = open_file_in_default_app(&target);
             }
@@ -743,13 +785,33 @@ impl PreviewController {
     }
 
     pub(super) fn reveal_in_finder(&self) {
-        let target = self.current_preview_file();
+        let ctrl = self.clone();
         self.spawn_in_window(async move {
-            let _ = reveal_path(target).await;
+            let exported = blocking({
+                let ctrl = ctrl.clone();
+                move || ctrl.export_trimmed_preview_file()
+            })
+            .await;
+            if let Ok(Ok(target)) = exported {
+                let _ = reveal_path(target).await;
+            }
         });
     }
 
-    pub(super) fn discard_and_close(&self) {
+    pub(super) fn request_discard_confirm(&self) {
+        if self.discard_confirm.get_untracked() {
+            self.confirm_discard();
+            return;
+        }
+        self.discard_confirm.set(true);
+    }
+
+    pub(super) fn cancel_discard_confirm(&self) {
+        self.discard_confirm.set(false);
+    }
+
+    pub(super) fn confirm_discard(&self) {
+        self.discard_confirm.set(false);
         self.audio.close();
         self.cancel_and_cleanup_gif_export();
         self.alive.store(false, Ordering::SeqCst);

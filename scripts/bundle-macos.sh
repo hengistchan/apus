@@ -86,6 +86,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <string>Apus optionally uses Accessibility permission for fine-grained UI-element Smart Snap.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Apus optionally uses the Microphone when you enable microphone audio during screen recording.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.apus.app</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>apus</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF

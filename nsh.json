@@ -10,6 +10,7 @@
   "application": {
     "quitMode": "explicit"
   },
+  "schemes": ["apus"],
   "capabilities": {
     "application": true,
     "clipboard": true,

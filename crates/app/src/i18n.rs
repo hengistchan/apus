@@ -132,6 +132,7 @@ pub struct Strings {
     pub pin_copied_image: &'static str,
     pub pin_reset_transform: &'static str,
     pub tray_fix_pins: &'static str,
+    pub tray_pin_clipboard: &'static str,
     pub toast_pins_recovered: &'static str,
 
     // Screen Recording
@@ -151,6 +152,9 @@ pub struct Strings {
     pub rec_pause: &'static str,
     pub rec_open_player: &'static str,
     pub rec_discard: &'static str,
+    pub rec_discard_confirm_title: &'static str,
+    pub rec_discard_confirm_body: &'static str,
+    pub rec_discard_confirm_cancel: &'static str,
     pub rec_copy_file: &'static str,
     pub rec_save_local: &'static str,
     pub rec_click_highlight: &'static str,
@@ -375,6 +379,7 @@ const EN: Strings = Strings {
     pin_copied_image: "Copied image",
     pin_reset_transform: "Reset 100%",
     tray_fix_pins: "Fix Unresponsive Pins",
+    tray_pin_clipboard: "Pin Clipboard",
     toast_pins_recovered: "Recovered unresponsive pins",
 
     record_shortcut: "Record shortcut",
@@ -393,6 +398,9 @@ const EN: Strings = Strings {
     rec_pause: "Pause",
     rec_open_player: "Open in player",
     rec_discard: "Discard",
+    rec_discard_confirm_title: "Discard this recording?",
+    rec_discard_confirm_body: "The unsaved recording will be deleted.",
+    rec_discard_confirm_cancel: "Keep",
     rec_copy_file: "Copy to clipboard",
     rec_save_local: "Save to disk",
     rec_click_highlight: "Clicks",
@@ -612,6 +620,7 @@ const ZH_CN: Strings = Strings {
     pin_copied_image: "已复制图片",
     pin_reset_transform: "重置 100%",
     tray_fix_pins: "修复无响应贴图",
+    tray_pin_clipboard: "贴出剪贴板",
     toast_pins_recovered: "已修复无响应贴图",
 
     record_shortcut: "录屏快捷键",
@@ -630,6 +639,9 @@ const ZH_CN: Strings = Strings {
     rec_pause: "暂停",
     rec_open_player: "用播放器打开",
     rec_discard: "丢弃",
+    rec_discard_confirm_title: "要丢弃这段录制吗？",
+    rec_discard_confirm_body: "未保存的录制将被删除。",
+    rec_discard_confirm_cancel: "保留",
     rec_copy_file: "复制到剪贴板",
     rec_save_local: "保存到本地",
     rec_click_highlight: "点击高亮",
@@ -959,7 +971,7 @@ impl Strings {
 mod tests {
     use super::*;
 
-    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 155] {
+    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 159] {
         [
             ("prefs_window_title", s.prefs_window_title),
             ("prefs_subtitle", s.prefs_subtitle),
@@ -1067,6 +1079,7 @@ mod tests {
             ("pin_copied_image", s.pin_copied_image),
             ("pin_reset_transform", s.pin_reset_transform),
             ("tray_fix_pins", s.tray_fix_pins),
+            ("tray_pin_clipboard", s.tray_pin_clipboard),
             ("toast_pins_recovered", s.toast_pins_recovered),
             ("record_shortcut", s.record_shortcut),
             ("record_shortcut_desc", s.record_shortcut_desc),
@@ -1084,6 +1097,9 @@ mod tests {
             ("rec_pause", s.rec_pause),
             ("rec_open_player", s.rec_open_player),
             ("rec_discard", s.rec_discard),
+            ("rec_discard_confirm_title", s.rec_discard_confirm_title),
+            ("rec_discard_confirm_body", s.rec_discard_confirm_body),
+            ("rec_discard_confirm_cancel", s.rec_discard_confirm_cancel),
             ("rec_copy_file", s.rec_copy_file),
             ("rec_save_local", s.rec_save_local),
             ("rec_click_highlight", s.rec_click_highlight),

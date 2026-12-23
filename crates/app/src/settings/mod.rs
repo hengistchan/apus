@@ -21,10 +21,13 @@ use nsh_core::desktop::{
     TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition,
 };
 use nsh_core::element::desktop::{current_window, window as desktop_window};
+use nsh_core::element::{Element, KeyOptions};
 use nsh_core::geometry::Axis;
+use nsh_core::keymap::When;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, KeyEvent, ParentElement,
-    Styled, cleanup, dynamic, effect, on_key, point, px, scroll, size, text, view,
+    Styled, cleanup, dynamic, effect, element_ref, on_key, on_key_with, point, px, scroll, size,
+    text, view,
 };
 
 use crate::bridge::AppBridge;
@@ -138,22 +141,37 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
         bridge_cleanup.set_preferences_window(None);
     });
 
-    // Window-scoped Left/Right arrow tab navigation and Escape handling.
+    // Window-scoped Left/Right arrow tab navigation, skipped while an input is
+    // editing so caret keys stay in the focused field.
     {
         let s = state.clone();
-        on_key("left", move |_| {
-            if s.recording_target.get_untracked().is_none() {
-                s.select_prev_tab();
-            }
-        });
+        on_key_with(
+            "left",
+            KeyOptions {
+                when: When::NotEditing,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if s.recording_target.get_untracked().is_none() {
+                    s.select_prev_tab();
+                }
+            },
+        );
     }
     {
         let s = state.clone();
-        on_key("right", move |_| {
-            if s.recording_target.get_untracked().is_none() {
-                s.select_next_tab();
-            }
-        });
+        on_key_with(
+            "right",
+            KeyOptions {
+                when: When::NotEditing,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if s.recording_target.get_untracked().is_none() {
+                    s.select_next_tab();
+                }
+            },
+        );
     }
     {
         let s = state.clone();
@@ -207,6 +225,18 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
     let state_body = state.clone();
     let state_footer = state.clone();
 
+    let body_scroll = element_ref();
+    {
+        let last_tab = std::cell::Cell::new(active_tab_sig.get_untracked());
+        effect(move || {
+            let tab = active_tab_sig.get();
+            if tab != last_tab.get() {
+                last_tab.set(tab);
+                body_scroll.scroll_to(point(px(0.0), px(0.0)), false);
+            }
+        });
+    }
+
     view()
         .test_id("apus-preferences-root")
         .focusable(true)
@@ -219,6 +249,7 @@ pub fn preferences_content(bridge: AppBridge) -> AnyElement {
         .child(
             scroll()
                 .test_id("prefs-body-scroll")
+                .element_ref(&body_scroll)
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()

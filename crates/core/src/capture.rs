@@ -327,6 +327,38 @@ impl CaptureSessionState {
         self.selection
     }
 
+    /// Moves a locked selection by `(dx, dy)` logical points, clamped to the display.
+    pub fn nudge_selection(&mut self, dx: f64, dy: f64) -> bool {
+        if self.phase != CapturePhase::Selected {
+            return false;
+        }
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let display_size = LogicalSize::new(self.display.bounds.width, self.display.bounds.height);
+        self.selection = Some(sel.moved_by(dx, dy, display_size));
+        true
+    }
+
+    /// Resizes a locked selection from the bottom-right corner by `(dx, dy)`.
+    pub fn resize_selection_by(&mut self, dx: f64, dy: f64) -> bool {
+        if self.phase != CapturePhase::Selected {
+            return false;
+        }
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let display_size = LogicalSize::new(self.display.bounds.width, self.display.bounds.height);
+        let rect = sel.rect();
+        let target = LogicalPoint::new(rect.max_x() + dx, rect.max_y() + dy);
+        self.selection = Some(sel.resized_by(
+            crate::selection::ResizeHandle::BottomRight,
+            target,
+            display_size,
+        ));
+        true
+    }
+
     /// Returns the rectangle currently cut out from the dimmed backdrop:
     /// either the active selection or the hovered Smart Snap target.
     #[must_use]
@@ -601,6 +633,34 @@ mod tests {
             clamp_selection_to_display(LogicalRect::new(10.0, 10.0, 0.5, 100.0), display),
             None
         );
+    }
+
+    #[test]
+    fn keyboard_nudge_and_resize_keep_selection_inside_display() {
+        let mut session = CaptureSessionState::new(sample_display());
+        session.phase = CapturePhase::Selected;
+        session.selection = Some(SelectionRect::from_rect_clamped(
+            LogicalRect::new(100.0, 80.0, 200.0, 120.0),
+            LogicalSize::new(1440.0, 900.0),
+        ));
+
+        assert!(session.nudge_selection(10.0, -5.0));
+        assert_eq!(
+            session.selection().map(|sel| sel.rect()),
+            Some(LogicalRect::new(110.0, 75.0, 200.0, 120.0))
+        );
+
+        assert!(session.resize_selection_by(20.0, 10.0));
+        assert_eq!(
+            session.selection().map(|sel| sel.rect()),
+            Some(LogicalRect::new(110.0, 75.0, 220.0, 130.0))
+        );
+
+        assert!(session.nudge_selection(10_000.0, 10_000.0));
+        let moved = session.selection().expect("selection").rect();
+        let display = sample_display();
+        assert!(moved.max_x() <= display.bounds.width);
+        assert!(moved.max_y() <= display.bounds.height);
     }
 
     #[test]

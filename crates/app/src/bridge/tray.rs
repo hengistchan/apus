@@ -244,6 +244,12 @@ impl AppBridge {
         }
 
         menu.push(MenuItem::separator());
+        {
+            let b_pin = self.clone();
+            menu.push(MenuItem::new(t.tray_pin_clipboard).on_select(move || {
+                b_pin.pin_from_clipboard();
+            }));
+        }
         if has_pins {
             menu.push(
                 MenuItem::new(t.tray_fix_pins)
