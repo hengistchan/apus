@@ -427,7 +427,9 @@ fn apply_blur_brush(
     let blur_k = ((radius * 0.55).round() as i32).clamp(min_k.max(1), max_k.max(1));
     // Three H+V box passes spread up to `3 * blur_k` pixels beyond the brush
     // radius; pad the ROI accordingly to avoid edge-clamping tint/clipping.
-    let pad = (radius.ceil() as i32) + blur_k * 3 + 2;
+    let pad = (radius.ceil() as i32)
+        .saturating_add(blur_k.saturating_mul(3))
+        .saturating_add(2);
 
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -440,10 +442,10 @@ fn apply_blur_brush(
         max_y = max_y.max(py);
     }
 
-    let rx1 = ((min_x.floor() as i32) - pad).clamp(0, img_w);
-    let ry1 = ((min_y.floor() as i32) - pad).clamp(0, img_h);
-    let rx2 = ((max_x.ceil() as i32) + pad).clamp(0, img_w);
-    let ry2 = ((max_y.ceil() as i32) + pad).clamp(0, img_h);
+    let rx1 = (min_x.floor() as i32).saturating_sub(pad).clamp(0, img_w);
+    let ry1 = (min_y.floor() as i32).saturating_sub(pad).clamp(0, img_h);
+    let rx2 = (max_x.ceil() as i32).saturating_add(pad).clamp(0, img_w);
+    let ry2 = (max_y.ceil() as i32).saturating_add(pad).clamp(0, img_h);
     if rx2 <= rx1 || ry2 <= ry1 {
         return;
     }
@@ -478,14 +480,14 @@ fn apply_blur_brush(
     // diagonal strokes while producing identical smoothstep feathering.
     let mut dist_sq_field = vec![f32::INFINITY; roi_w * roi_h];
     let r_sq = (radius * radius) as f32;
-    let r_pad = radius.ceil() as i32 + 1;
+    let r_pad = (radius.ceil() as i32).saturating_add(1);
 
     if points.len() == 1 {
         let (ax, ay) = points[0];
-        let sx1 = ((ax.floor() as i32) - r_pad).max(rx1);
-        let sy1 = ((ay.floor() as i32) - r_pad).max(ry1);
-        let sx2 = ((ax.ceil() as i32) + r_pad).min(rx2);
-        let sy2 = ((ay.ceil() as i32) + r_pad).min(ry2);
+        let sx1 = (ax.floor() as i32).saturating_sub(r_pad).max(rx1);
+        let sy1 = (ay.floor() as i32).saturating_sub(r_pad).max(ry1);
+        let sx2 = (ax.ceil() as i32).saturating_add(r_pad).min(rx2);
+        let sy2 = (ay.ceil() as i32).saturating_add(r_pad).min(ry2);
         for y in sy1..sy2 {
             let py = f64::from(y) + 0.5;
             let dy = py - ay;
@@ -504,10 +506,10 @@ fn apply_blur_brush(
         for seg in points.windows(2) {
             let (ax, ay) = seg[0];
             let (bx, by) = seg[1];
-            let sx1 = (ax.min(bx).floor() as i32 - r_pad).max(rx1);
-            let sy1 = (ay.min(by).floor() as i32 - r_pad).max(ry1);
-            let sx2 = (ax.max(bx).ceil() as i32 + r_pad).min(rx2);
-            let sy2 = (ay.max(by).ceil() as i32 + r_pad).min(ry2);
+            let sx1 = (ax.min(bx).floor() as i32).saturating_sub(r_pad).max(rx1);
+            let sy1 = (ay.min(by).floor() as i32).saturating_sub(r_pad).max(ry1);
+            let sx2 = (ax.max(bx).ceil() as i32).saturating_add(r_pad).min(rx2);
+            let sy2 = (ay.max(by).ceil() as i32).saturating_add(r_pad).min(ry2);
             if sx2 <= sx1 || sy2 <= sy1 {
                 continue;
             }
@@ -631,18 +633,18 @@ fn min_distance_to_polyline(px: f64, py: f64, points: &[(f64, f64)]) -> f64 {
     best_sq.sqrt()
 }
 
-/// Fixed-point reciprocal for dividing by `win` (`u32`) in `box_blur_*`:
-/// `((sum as u64 * inv as u64 + (1 << 23)) >> 24)` equals
-/// `(sum + win / 2) / win` for all `sum <= 255 * win` with `win <= 257`
-/// (`k <= 128`, covering up to 4x Retina blur kernels).
+/// Fixed-point reciprocal for dividing by `win` (`u32`, `win >= 2`) in `box_blur_*`:
+/// `((sum as u64 * inv as u64 + (1_u64 << 31)) >> 32)` equals
+/// `(sum + win / 2) / win` for all `sum <= 255 * win` whenever
+/// `255 * win^2 < 2^32` (i.e., `win <= 4_104`, `k <= 2_051`).
 #[inline]
 const fn box_blur_inv(win: u32) -> u32 {
-    ((1_u64 << 24) / win as u64) as u32 + 1
+    ((1_u64 << 32) / win as u64) as u32 + 1
 }
 
 #[inline]
 const fn div_win_fast(sum: u32, inv: u32) -> u8 {
-    ((sum as u64 * inv as u64 + (1 << 23)) >> 24) as u8
+    ((sum as u64 * inv as u64 + (1_u64 << 31)) >> 32) as u8
 }
 
 fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
@@ -1319,7 +1321,14 @@ mod tests {
 
     #[test]
     fn div_win_fast_matches_rounded_division_at_large_windows() {
-        for k in [26_u32, 28, 52, 56, 78, 84, 100, 128] {
+        // Explicit adversarial regression point that previously rounded off-by-1 with 24-bit shift.
+        let inv_195 = box_blur_inv(195);
+        assert_eq!(div_win_fast(43_387, inv_195), 222);
+
+        for k in [1_u32, 26, 28, 52, 56, 78, 84, 200, 256]
+            .into_iter()
+            .chain(97..=128)
+        {
             let win = 2 * k + 1;
             let inv = box_blur_inv(win);
             let max_sum = 255 * win;
@@ -1339,5 +1348,15 @@ mod tests {
         assert_eq!(div_win_fast(255 * 169, inv_169), 255);
         let inv_401 = box_blur_inv(401);
         assert_eq!(div_win_fast(255 * 401, inv_401), 255);
+    }
+
+    #[test]
+    fn blur_brush_handles_extreme_scale_and_radius_without_overflow() {
+        let mut img = make_vertical_step_image(16, 16, 0, 255);
+        apply_blur_brush(&mut img, &[(8.0, 8.0)], 1e12, 1e9);
+        apply_blur_brush(&mut img, &[(2.0, 2.0), (14.0, 14.0)], 1e12, f64::MAX);
+        // Should blur without panicking on i32 overflow.
+        let p = pixel_r(&img, 8, 8);
+        assert!(p > 0 && p < 255, "expected blended pixel, got {p}");
     }
 }
