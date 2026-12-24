@@ -21,7 +21,7 @@ use nsh_core::prelude::{
 
 use self::components::{
     ButtonState, capsule_container, cta_button, divider, icon_button, icon_label_button_reactive,
-    tool_button,
+    tool_button_reactive,
 };
 use self::record_bar::render_recording_setup_bar;
 use self::subbars::build_secondary_options_bar;
@@ -176,6 +176,17 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         let ocr_active = computed(move || {
             !matches!(ocr_sig.get(), OcrUiState::Idle) || !barcodes_sig.get().is_empty()
         });
+        let ocr_ready = computed(move || matches!(ocr_sig.get(), OcrUiState::Ready(_)));
+        let ocr_count_label = computed(move || match ocr_sig.get() {
+            OcrUiState::Ready(ref layer) if layer.has_selection() => {
+                format!("{}/{}", layer.selected_count(), layer.len())
+            }
+            OcrUiState::Ready(ref layer) => format!("{}", layer.len()),
+            _ => String::new(),
+        });
+        let ocr_all_selected = computed(
+            move || matches!(ocr_sig.get(), OcrUiState::Ready(ref layer) if !layer.is_empty() && layer.selected_count() == layer.len()),
+        );
         let primary_layout = computed(move || {
             let ocr_state = ocr_sig.get();
             let secondary_w = if let OcrUiState::Ready(ref layer) = ocr_state {
@@ -366,30 +377,24 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
 
         let ctrl_sec = ctrl.clone();
         let secondary_slot = dynamic(move || {
-            let ocr_state = ocr_sig.get();
-            let layout = primary_layout.get();
-            if let OcrUiState::Ready(ref layer) = ocr_state {
+            // Only branch on `ocr_ready` (not `ocr_sig`) so selecting or
+            // deselecting OCR text blocks updates the badge and toggle button
+            // in place without tearing down and flashing the OCR glass capsule.
+            if ocr_ready.get() {
                 let mut ocr_bar = capsule_container(theme);
-                let count_label = if layer.has_selection() {
-                    format!("{}/{}", layer.selected_count(), layer.len())
-                } else {
-                    format!("{}", layer.len())
-                };
                 ocr_bar = ocr_bar.child(
                     view().px(px(6.0)).child(
-                        text(count_label)
+                        text(move || ocr_count_label.get())
                             .text_size(px(11.0))
                             .text_color(rgba(theme.ink_muted)),
                     ),
                 );
-                let all_selected = !layer.is_empty() && layer.selected_count() == layer.len();
                 let c_all = ctrl_sec.clone();
-                ocr_bar = ocr_bar.child(tool_button(
+                ocr_bar = ocr_bar.child(tool_button_reactive(
                     "action-ocr-select-toggle",
-                    ocr_select_toggle_label(lang, all_selected),
-                    ocr_select_toggle_tip(lang, all_selected),
-                    all_selected,
-                    false,
+                    move || ocr_select_toggle_label(lang, ocr_all_selected.get()),
+                    move || ocr_select_toggle_tip(lang, ocr_all_selected.get()),
+                    ocr_all_selected,
                     theme,
                     move || {
                         c_all.ocr.update(|st| {
@@ -428,8 +433,8 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
 
                 view()
                     .absolute()
-                    .left(px(layout.secondary.x as f32))
-                    .top(px(layout.secondary.y as f32))
+                    .left(move || px(primary_layout.get().secondary.x as f32))
+                    .top(move || px(primary_layout.get().secondary.y as f32))
                     .z_index(49)
                     .child(ocr_bar)
                     .into_element()
@@ -438,8 +443,8 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
                     build_secondary_options_bar(&ctrl_sec, subbar_tool, subbar_style, theme, s);
                 view()
                     .absolute()
-                    .left(px(layout.secondary.x as f32))
-                    .top(px(layout.secondary.y as f32))
+                    .left(move || px(primary_layout.get().secondary.x as f32))
+                    .top(move || px(primary_layout.get().secondary.y as f32))
                     .z_index(49)
                     .child(secondary)
                     .into_element()

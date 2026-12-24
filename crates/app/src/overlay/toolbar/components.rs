@@ -13,7 +13,7 @@ use nsh_core::prelude::{
 use crate::theme::{
     SurfaceTheme, floating_capsule_shadow_for, metrics, reduced_transparency_enabled,
 };
-use crate::ui::tooltip_pill;
+use crate::ui::{tooltip_pill, tooltip_pill_reactive};
 
 pub(super) const CAPSULE_ITEM_GAP: f64 = 2.0;
 pub(super) const DIVIDER_OUTER_WIDTH: f64 = 7.0; // 1px line + 3px horizontal margin on each side
@@ -318,6 +318,61 @@ pub(super) fn tool_button(
     }
 
     btn.into_element()
+}
+
+/// Reactive variant of [`tool_button`] that updates active highlight, label,
+/// tooltip, and text color in place without remounting its parent capsule.
+pub(super) fn tool_button_reactive(
+    test_id: &'static str,
+    label_fn: impl Fn() -> &'static str + 'static,
+    tooltip_fn: impl Fn() -> &'static str + 'static,
+    active: Memo<bool>,
+    theme: SurfaceTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let active_bg = theme.active_bg;
+    let hover_bg = theme.hover_bg;
+    let press_bg = theme.press_bg;
+    let hairline_active = theme.hairline_active;
+    let ink_strong = theme.ink_strong;
+    let ink_primary = theme.ink_primary;
+    let tooltip_fn = std::rc::Rc::new(tooltip_fn);
+    let tooltip_a11y = std::rc::Rc::clone(&tooltip_fn);
+    let tooltip_view = std::rc::Rc::clone(&tooltip_fn);
+
+    button()
+        .test_id(test_id)
+        .accessibility_label(move || nsh_core::prelude::SharedString::from(tooltip_a11y()))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .min_w(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(move || rgba(if active.get() { active_bg } else { 0x00000000 }))
+        .border_1()
+        .border_color(move || {
+            rgba(if active.get() {
+                hairline_active
+            } else {
+                0x00000000
+            })
+        })
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(rgba(if active.get() { active_bg } else { hover_bg })))
+        .active(move |s| s.bg(rgba(press_bg)))
+        .focus_visible(|s| s.border_color(rgba(hairline_active)))
+        .tooltip(tooltip_pill_reactive(move || tooltip_view(), theme))
+        .on_press(move |_: &()| on_press())
+        .child(text(label_fn).text_size(px(12.0)).text_color(move || {
+            rgba(if active.get() {
+                ink_strong
+            } else {
+                ink_primary
+            })
+        }))
+        .into_element()
 }
 
 /// Proportional dot button (`5px / 8px / 11px`) for stroke, brush, font, and

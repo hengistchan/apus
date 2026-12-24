@@ -36,6 +36,28 @@ pub fn tooltip_pill(label: &str, theme: SurfaceTheme) -> AnyElement {
         .into_element()
 }
 
+/// Reactive variant of [`tooltip_pill`] whose label updates in place without
+/// remounting its owning button.
+#[must_use]
+pub fn tooltip_pill_reactive(
+    label_fn: impl Fn() -> &'static str + 'static,
+    theme: SurfaceTheme,
+) -> AnyElement {
+    view()
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .bg(rgba(theme.bg))
+        .border_1()
+        .border_color(rgba(theme.hairline))
+        .child(
+            text(label_fn)
+                .text_size(px(11.0))
+                .text_color(rgba(theme.ink_primary)),
+        )
+        .into_element()
+}
+
 /// Semantic tone for a floating status toast rendered via [`status_toast_pill`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastTone {
