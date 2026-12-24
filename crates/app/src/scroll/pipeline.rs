@@ -652,18 +652,9 @@ fn unique_scroll_save_path(dir: &Path, now: SystemTime) -> PathBuf {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let (year, month, day, hour, min, sec) = utc_ymdhms(secs);
-    let stem = format!("Apus-Scroll-{year:04}-{month:02}-{day:02}-{hour:02}{min:02}{sec:02}");
-    let first = dir.join(format!("{stem}.png"));
-    if !first.exists() {
-        return first;
-    }
-    for n in 2_u32..=999 {
-        let candidate = dir.join(format!("{stem}-{n}.png"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{stem}-{secs}.png"))
+    let filename =
+        format!("Apus-Scroll-{year:04}-{month:02}-{day:02}-{hour:02}{min:02}{sec:02}.png");
+    crate::bridge::unique_save_path(dir, &filename, "png")
 }
 
 /// Converts Unix epoch seconds into UTC `(year, month, day, hour, minute, second)`
@@ -743,5 +734,29 @@ mod tests {
             received_stream_frame,
             Duration::from_millis(2_000)
         ));
+    }
+
+    #[test]
+    fn unique_scroll_save_path_avoids_overwriting_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "apus-scroll-unique-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fixed_now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let first = unique_scroll_save_path(&dir, fixed_now);
+        assert!(!first.exists());
+        std::fs::write(&first, b"a").expect("seed first");
+
+        let second = unique_scroll_save_path(&dir, fixed_now);
+        assert_ne!(second, first);
+        assert!(!second.exists());
+        assert_eq!(second.extension().and_then(|e| e.to_str()), Some("png"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

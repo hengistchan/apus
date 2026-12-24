@@ -1,20 +1,56 @@
 //! Disk-backed thread-safe settings store with atomic writes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use apus_core::settings::AppSettings;
 
-/// Writes `contents` to `path` atomically (temp file in the same directory + rename).
-fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)
+static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Removes a staging temp file on drop unless disarmed after a successful rename.
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
 }
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Writes `contents` to `path` atomically (unique sibling temp file + rename),
+/// removing the temp file if writing or renaming fails.
+fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".settings-{pid}-{seq}.tmp"));
+    let guard = TempFileGuard::new(tmp.clone());
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)?;
+    guard.disarm();
+    Ok(())
+}
+
+type PersistWaiter = (u64, mpsc::SyncSender<Result<(), String>>);
 
 /// Thread-safe, disk-backed settings container shared across overlay, Smart Pin,
 /// scroll, recording, and Preferences views.
@@ -30,6 +66,8 @@ pub struct SharedSettings {
     write_lock: Arc<Mutex<()>>,
     /// Last disk persist failure, if the background writer could not save.
     persist_error: Arc<Mutex<Option<String>>>,
+    /// Pending revision-tagged completion listeners waiting for the writer loop.
+    waiters: Arc<Mutex<Vec<PersistWaiter>>>,
 }
 
 impl Default for SharedSettings {
@@ -49,6 +87,7 @@ impl SharedSettings {
             writer_active: Arc::default(),
             write_lock: Arc::default(),
             persist_error: Arc::new(Mutex::new(None)),
+            waiters: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -78,6 +117,7 @@ impl SharedSettings {
             writer_active: Arc::default(),
             write_lock: Arc::default(),
             persist_error: Arc::new(Mutex::new(None)),
+            waiters: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -95,25 +135,57 @@ impl SharedSettings {
 
     /// Mutates settings and persists them to disk if backed by a file path.
     pub fn update(&self, f: impl FnOnce(&mut AppSettings)) -> AppSettings {
+        self.update_with_persist_result(f).0
+    }
+
+    /// Mutates settings and, when backed by a disk path, returns a one-shot
+    /// receiver resolved once the background writer persists (or fails to
+    /// persist) at least this mutation's revision.
+    pub fn update_with_persist_result(
+        &self,
+        f: impl FnOnce(&mut AppSettings),
+    ) -> (AppSettings, Option<mpsc::Receiver<Result<(), String>>>) {
+        self.update_with_writer(f, write_atomic)
+    }
+
+    fn update_with_writer<W>(
+        &self,
+        f: impl FnOnce(&mut AppSettings),
+        writer: W,
+    ) -> (AppSettings, Option<mpsc::Receiver<Result<(), String>>>)
+    where
+        W: Fn(&Path, &str) -> std::io::Result<()> + Send + 'static,
+    {
         let updated = match self.inner.write() {
             Ok(mut guard) => {
                 f(&mut guard);
                 guard.clone()
             }
-            Err(_) => return self.get(),
+            Err(_) => return (self.get(), None),
         };
-        self.revision.fetch_add(1, Ordering::SeqCst);
-        if let Some(path) = &self.path
-            && self
-                .writer_active
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+        let my_rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        let Some(path) = &self.path else {
+            return (updated, None);
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut guard = self
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push((my_rev, tx));
+        }
+        if self
+            .writer_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
         {
             let inner = Arc::clone(&self.inner);
             let latest = Arc::clone(&self.revision);
             let active = Arc::clone(&self.writer_active);
             let lock = Arc::clone(&self.write_lock);
             let persist_error = Arc::clone(&self.persist_error);
+            let waiters = Arc::clone(&self.waiters);
             let path = path.clone();
             std::thread::spawn(move || {
                 let _guard = lock
@@ -125,24 +197,47 @@ impl SharedSettings {
                         .read()
                         .map(|g| g.to_config_string())
                         .unwrap_or_default();
-                    if !contents.is_empty() {
-                        match write_atomic(&path, &contents) {
+                    let outcome: Result<(), String> = if contents.is_empty() {
+                        Ok(())
+                    } else {
+                        match writer(&path, &contents) {
                             Ok(()) => {
                                 if let Ok(mut slot) = persist_error.lock() {
                                     *slot = None;
                                 }
+                                Ok(())
                             }
                             Err(err) => {
+                                let msg = err.to_string();
                                 tracing::error!(
-                                    error = %err,
+                                    error = %msg,
                                     path = %path.display(),
                                     "failed to persist Apus settings"
                                 );
                                 if let Ok(mut slot) = persist_error.lock() {
-                                    *slot = Some(err.to_string());
+                                    *slot = Some(msg.clone());
                                 }
+                                Err(msg)
                             }
                         }
+                    };
+                    let ready: Vec<mpsc::SyncSender<Result<(), String>>> = {
+                        let mut guard = waiters
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut ready = Vec::new();
+                        let mut idx = 0;
+                        while idx < guard.len() {
+                            if guard[idx].0 <= target_rev {
+                                ready.push(guard.swap_remove(idx).1);
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                        ready
+                    };
+                    for tx in ready {
+                        let _ = tx.send(outcome.clone());
                     }
                     if latest.load(Ordering::SeqCst) == target_rev {
                         active.store(false, Ordering::Release);
@@ -157,7 +252,7 @@ impl SharedSettings {
                 }
             });
         }
-        updated
+        (updated, Some(rx))
     }
 
     /// Takes the latest settings persist error, if the background writer failed.
@@ -234,6 +329,7 @@ mod tests {
             writer_active: Arc::default(),
             write_lock: Arc::default(),
             persist_error: Arc::new(Mutex::new(None)),
+            waiters: Arc::new(Mutex::new(Vec::new())),
         };
         store.update(|settings| settings.diagnostics_enabled = true);
 
@@ -246,10 +342,56 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             seen.is_some(),
             "a failed settings write must be recorded instead of only logged"
+        );
+        assert!(
+            leftover_tmp.is_empty(),
+            "failed atomic rename must clean up temp files, found {leftover_tmp:?}"
+        );
+    }
+
+    #[test]
+    fn persist_result_notifies_slow_failures_and_coalesced_updates() {
+        let store = SharedSettings {
+            inner: Arc::new(RwLock::new(AppSettings::default())),
+            path: Some(PathBuf::from("/tmp/apus-slow-settings-test.conf")),
+            revision: Arc::default(),
+            writer_active: Arc::default(),
+            write_lock: Arc::default(),
+            persist_error: Arc::new(Mutex::new(None)),
+            waiters: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let started = Instant::now();
+        let mut receivers = Vec::new();
+        for i in 0..10 {
+            let (_, rx) = store.update_with_writer(
+                |s| s.diagnostics_enabled = i % 2 == 0,
+                |_path, _contents| {
+                    std::thread::sleep(Duration::from_millis(320));
+                    Err(std::io::Error::other("simulated slow disk error"))
+                },
+            );
+            receivers.push(rx.expect("disk-backed store returns persist receiver"));
+        }
+
+        for rx in receivers {
+            let res = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("waiter must receive outcome without hanging");
+            assert!(res.is_err(), "expected simulated disk failure");
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "slow write (>250ms) must still deliver failure notification"
         );
     }
 }

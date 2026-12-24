@@ -643,8 +643,9 @@ pub fn recording_host(bridge: AppBridge) -> AnyElement {
 
                     bridge_eff.spawn_detached(async move {
                         let wait_start = Instant::now();
+                        // Exceeds `SCStream::startCapture`'s 4s timeout in `apus-platform`.
                         while !startup_wait.load(Ordering::Acquire)
-                            && wait_start.elapsed() < Duration::from_secs(3)
+                            && wait_start.elapsed() < Duration::from_secs(5)
                         {
                             timer(Duration::from_millis(40)).await;
                         }

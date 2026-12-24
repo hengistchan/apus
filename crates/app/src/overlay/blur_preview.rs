@@ -240,9 +240,11 @@ pub(crate) fn blur_preview_dirty_rect(
     }
     let visible_logical = LogicalRect::new(vis_x1, vis_y1, vis_x2 - vis_x1, vis_y2 - vis_y1);
 
-    // Pad generously for 3-pass Gaussian blur (`max_blur = 28` -> 3*28 = 84px)
-    // and brush stroke radius; trimmed back to `visible_logical` after compositing.
-    let pad_logical = (90.0 / scale_factor.max(1.0)).max(24.0);
+    // Pad generously for 3-pass Gaussian blur (`physical_blur_radius(28, scale)`)
+    // so 2x/3x Retina blurs are never clipped before trimming back to `visible_logical`.
+    let scale = scale_factor.max(1.0);
+    let max_phys_blur = f64::from(apus_core::annotation::physical_blur_radius(28, scale));
+    let pad_logical = ((max_phys_blur * 3.0 + 6.0) / scale).max(24.0);
     let lx1 = (min_x - pad_logical).max(sel_rect.x);
     let ly1 = (min_y - pad_logical).max(sel_rect.y);
     let lx2 = (max_x + pad_logical).min(sel_rect.max_x());
@@ -952,10 +954,39 @@ mod tests {
             panic!("expected valid blur bounds");
         };
         assert_eq!(bounds.visible_logical, blur_box);
-        assert!((bounds.dirty_logical.x - 155.0).abs() < 1e-6);
-        assert!((bounds.dirty_logical.y - 105.0).abs() < 1e-6);
-        assert!((bounds.dirty_logical.width - 210.0).abs() < 1e-6);
-        assert!((bounds.dirty_logical.height - 170.0).abs() < 1e-6);
+        // At 2x, physical_blur_radius(28, 2.0) = 56 -> (3*56 + 6)/2 = 87 logical px.
+        assert!((bounds.dirty_logical.x - 113.0).abs() < 1e-6);
+        assert!((bounds.dirty_logical.y - 63.0).abs() < 1e-6);
+        assert!((bounds.dirty_logical.width - 294.0).abs() < 1e-6);
+        assert!((bounds.dirty_logical.height - 254.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dirty_rect_scales_convolution_padding_for_3x_retina() {
+        let sel_rect = LogicalRect::new(0.0, 0.0, 800.0, 600.0);
+        let sel_phys = PhysicalRect::new(0, 0, 2400, 1800);
+        let blur_box = LogicalRect::new(200.0, 150.0, 100.0, 60.0);
+        let shapes = [AnnotationShape::BlurRect {
+            rect: blur_box,
+            blur_radius: 28,
+        }];
+
+        let Some(bounds) = blur_preview_dirty_rect(sel_rect, sel_phys, 3.0, &shapes) else {
+            panic!("expected valid 3x blur bounds");
+        };
+        let max_phys_blur = f64::from(apus_core::annotation::physical_blur_radius(28, 3.0));
+        let expected_phys_pad = max_phys_blur * 3.0 + 6.0;
+        let actual_left_phys = (bounds.visible_logical.x - bounds.dirty_logical.x) * 3.0;
+        let actual_right_phys =
+            (bounds.dirty_logical.max_x() - bounds.visible_logical.max_x()) * 3.0;
+        assert!(
+            actual_left_phys + 1e-3 >= expected_phys_pad,
+            "left 3x physical pad {actual_left_phys} must cover {expected_phys_pad}"
+        );
+        assert!(
+            actual_right_phys + 1e-3 >= expected_phys_pad,
+            "right 3x physical pad {actual_right_phys} must cover {expected_phys_pad}"
+        );
     }
 
     #[test]

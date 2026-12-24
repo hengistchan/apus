@@ -112,6 +112,45 @@ fn current_unix_nanos() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
+/// Resolves the effective image export format before reserving a destination
+/// path so oversized WebP images switch to `.png` up front.
+///
+/// Returns `(effective_format, fell_back_to_png)`.
+#[must_use]
+pub(crate) fn resolve_effective_export_format(
+    format: ImageExportFormat,
+    size: PhysicalSize,
+    jpeg_quality: u8,
+) -> (ImageExportFormat, bool) {
+    if format == ImageExportFormat::Webp
+        && !apus_platform::webp_dimensions_supported(size, jpeg_quality)
+    {
+        (ImageExportFormat::Png, true)
+    } else {
+        (format, false)
+    }
+}
+
+/// Returns a collision-free path in `dir` for `filename` using `2..=999`
+/// numeric suffixes followed by a PID + nanosecond + sequence fallback.
+#[must_use]
+pub(crate) fn unique_save_path(dir: &Path, filename: &str, ext: &str) -> PathBuf {
+    unique_save_path_with_limit(dir, filename, ext, MAX_COLLISION_SUFFIX)
+}
+
+/// Like [`unique_save_path`], with an explicit numeric suffix limit.
+#[must_use]
+pub(crate) fn unique_save_path_with_limit(
+    dir: &Path,
+    filename: &str,
+    ext: &str,
+    max_suffix: u32,
+) -> PathBuf {
+    reserve_unique_path_with_limit(dir, filename, ext, max_suffix)
+        .path()
+        .to_path_buf()
+}
+
 pub(super) fn reserve_unique_path(dir: &Path, filename: &str, ext: &str) -> SavePathReservation {
     reserve_unique_path_with_limit(dir, filename, ext, MAX_COLLISION_SUFFIX)
 }
@@ -187,6 +226,10 @@ fn copy_no_overwrite(src: &Path, dest: &Path) -> Result<(), String> {
 /// `dest` via `hard_link` (falling back to `create_new(true)` copy on
 /// filesystems that reject hard links) so an existing file is never silently
 /// overwritten and no 0-byte placeholder is ever left behind on failure.
+///
+/// Callers must resolve oversized WebP → PNG fallback with
+/// [`resolve_effective_export_format`] before calling this function so `dest`
+/// already carries the true output extension.
 fn write_image_no_overwrite(
     format: ImageExportFormat,
     rgba: &[u8],
@@ -196,15 +239,6 @@ fn write_image_no_overwrite(
     jpeg_quality: u8,
     dest: &Path,
 ) -> Result<(), String> {
-    let fallback_png = format == ImageExportFormat::Webp
-        && !apus_platform::webp_dimensions_supported(size, jpeg_quality);
-    let dest_buf;
-    let dest = if fallback_png {
-        dest_buf = dest.with_extension("png");
-        dest_buf.as_path()
-    } else {
-        dest
-    };
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -232,24 +266,20 @@ fn write_image_no_overwrite(
             &tmp_path,
         ),
         ImageExportFormat::Webp => {
-            if apus_platform::webp_dimensions_supported(size, jpeg_quality) {
-                apus_platform::save_rgba_as_webp_with_profile(
-                    rgba,
-                    size,
-                    jpeg_quality,
-                    scale_factor,
-                    color_profile,
-                    &tmp_path,
-                )
-            } else {
-                apus_platform::save_rgba_as_png_with_profile(
-                    rgba,
-                    size,
-                    scale_factor,
-                    color_profile,
-                    &tmp_path,
-                )
+            if !apus_platform::webp_dimensions_supported(size, jpeg_quality) {
+                return Err(
+                    "WebP dimensions exceed limit; resolve fallback format before writing"
+                        .to_string(),
+                );
             }
+            apus_platform::save_rgba_as_webp_with_profile(
+                rgba,
+                size,
+                jpeg_quality,
+                scale_factor,
+                color_profile,
+                &tmp_path,
+            )
         }
     };
     encode_res.map_err(|err| err.to_string())?;
@@ -274,6 +304,83 @@ fn write_image_no_overwrite(
         }
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// Saves `rgba` with `format` to a user-chosen `dest`.
+///
+/// When `format` is WebP and `size` exceeds WebP limits, switches to a
+/// collision-free `.png` path reserved via [`reserve_unique_path`] and writes
+/// atomically without overwriting any existing `.png`.
+///
+/// Returns `(saved_path, fell_back_to_png)`.
+pub(crate) fn save_rgba_to_chosen_path(
+    rgba: &[u8],
+    size: PhysicalSize,
+    scale_factor: f64,
+    format: ImageExportFormat,
+    jpeg_quality: u8,
+    color_profile: CaptureColorProfile,
+    dest: &Path,
+) -> Result<(PathBuf, bool), String> {
+    let (effective_format, fell_back_to_png) =
+        resolve_effective_export_format(format, size, jpeg_quality);
+    if fell_back_to_png {
+        let png_candidate = dest.with_extension("png");
+        let parent = match png_candidate.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        let filename = png_candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.png");
+        let reservation = reserve_unique_path(parent, filename, "png");
+        let saved_path = reservation.path().to_path_buf();
+        write_image_no_overwrite(
+            effective_format,
+            rgba,
+            size,
+            scale_factor,
+            color_profile,
+            jpeg_quality,
+            &saved_path,
+        )?;
+        return Ok((saved_path, true));
+    }
+
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    match effective_format {
+        ImageExportFormat::Png => apus_platform::save_rgba_as_png_with_profile(
+            rgba,
+            size,
+            scale_factor,
+            color_profile,
+            dest,
+        ),
+        ImageExportFormat::Jpeg => apus_platform::save_rgba_as_jpeg_with_profile(
+            rgba,
+            size,
+            jpeg_quality,
+            scale_factor,
+            color_profile,
+            dest,
+        ),
+        ImageExportFormat::Webp => apus_platform::save_rgba_as_webp_with_profile(
+            rgba,
+            size,
+            jpeg_quality,
+            scale_factor,
+            color_profile,
+            dest,
+        ),
+    }
+    .map_err(|err| err.to_string())?;
+    Ok((dest.to_path_buf(), false))
 }
 
 impl AppBridge {
@@ -437,9 +544,13 @@ impl AppBridge {
         // Snapshot settings and wall-clock time exactly once per save.
         let snapshot = self.shared_settings.snapshot();
         let ts = current_unix_secs();
-        let format = format_override.unwrap_or(snapshot.save_format);
+        let requested_format = format_override.unwrap_or(snapshot.save_format);
+        let color_profile = snapshot.color_profile;
+        let jpeg_quality = snapshot.jpeg_quality;
+        let (effective_format, fell_back_to_png) =
+            resolve_effective_export_format(requested_format, size, jpeg_quality);
         let dir = self.shared_settings.save_directory();
-        let ext = format.extension();
+        let ext = effective_format.extension();
         let filename = format_filename(
             &snapshot.filename_template,
             prefix,
@@ -450,8 +561,6 @@ impl AppBridge {
         let reservation = reserve_unique_path(&dir, &filename, ext);
         let path = reservation.path().to_path_buf();
         let path_str = path.to_string_lossy().into_owned();
-        let color_profile = snapshot.color_profile;
-        let jpeg_quality = snapshot.jpeg_quality;
         let notify_on_success = snapshot.save_notifications;
 
         let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -459,7 +568,7 @@ impl AppBridge {
         std::thread::spawn(move || {
             let _reservation = reservation;
             let result = write_image_no_overwrite(
-                format,
+                effective_format,
                 &rgba,
                 size,
                 scale_factor,
@@ -470,7 +579,9 @@ impl AppBridge {
             match result {
                 Ok(()) => {
                     tracing::info!(
-                        format = format.id(),
+                        format = effective_format.id(),
+                        requested_format = requested_format.id(),
+                        fell_back_to_png,
                         path = %path_bg.display(),
                         width = size.width,
                         height = size.height,
@@ -480,7 +591,8 @@ impl AppBridge {
                 }
                 Err(msg) => {
                     tracing::error!(
-                        format = format.id(),
+                        format = effective_format.id(),
+                        requested_format = requested_format.id(),
                         error = %msg,
                         path = %path_bg.display(),
                         "failed to save image"
@@ -516,11 +628,12 @@ impl AppBridge {
                             height: size.height,
                         });
                         if notify_on_success {
-                            bridge.notify(
-                                "apus.save.ok",
-                                t.notify_title,
-                                &fmt_notify_saved(lang, &display_name),
-                            );
+                            let body = if fell_back_to_png {
+                                format!("{} ({display_name})", t.notify_webp_saved_as_png)
+                            } else {
+                                fmt_notify_saved(lang, &display_name)
+                            };
+                            bridge.notify("apus.save.ok", t.notify_title, &body);
                         }
                     }
                     Err(msg) => {
@@ -572,6 +685,65 @@ mod tests {
         let failed_dest = dir.join("failed.bin");
         assert!(copy_no_overwrite(&missing, &failed_dest).is_err());
         assert!(!failed_dest.exists(), "partial dest must be removed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_webp_fallback_reserves_unique_png_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!(
+            "apus-webp-fallback-{}-{}",
+            std::process::id(),
+            current_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let oversized = PhysicalSize::new(16_385, 1);
+        assert_eq!(
+            resolve_effective_export_format(ImageExportFormat::Webp, oversized, 85),
+            (ImageExportFormat::Png, true)
+        );
+        assert_eq!(
+            resolve_effective_export_format(ImageExportFormat::Webp, PhysicalSize::new(32, 32), 85),
+            (ImageExportFormat::Webp, false)
+        );
+
+        let existing_png = dir.join("shot.png");
+        std::fs::write(&existing_png, b"do-not-overwrite").expect("seed existing png");
+
+        let rgba = vec![255_u8; (oversized.width as usize) * (oversized.height as usize) * 4];
+        let (saved_path, fell_back) = save_rgba_to_chosen_path(
+            &rgba,
+            oversized,
+            1.0,
+            ImageExportFormat::Webp,
+            85,
+            CaptureColorProfile::Srgb,
+            &dir.join("shot.webp"),
+        )
+        .expect("oversized webp should save as fallback png");
+
+        assert!(fell_back);
+        assert_eq!(saved_path.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_ne!(saved_path, existing_png);
+        assert_eq!(
+            std::fs::read(&existing_png).expect("read existing png"),
+            b"do-not-overwrite"
+        );
+        assert!(saved_path.exists());
+
+        // Direct write_image_no_overwrite rejects unresolved oversized WebP.
+        let err = write_image_no_overwrite(
+            ImageExportFormat::Webp,
+            &rgba,
+            oversized,
+            1.0,
+            CaptureColorProfile::Srgb,
+            85,
+            &dir.join("raw.webp"),
+        )
+        .expect_err("unresolved oversized webp must be rejected");
+        assert!(err.contains("fallback format"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

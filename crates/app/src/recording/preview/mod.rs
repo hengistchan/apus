@@ -255,6 +255,7 @@ struct PreviewController {
     pending_gif_action: Signal<Option<PendingGifAction>>,
     gif_export_seq: Arc<AtomicU64>,
     gif_export_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    share_export_cancels: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
     alive: Arc<AtomicBool>,
     temp_files: TempFileRegistry,
     saved_output_path: Signal<Option<PathBuf>>,
@@ -375,6 +376,15 @@ fn recording_preview_content_with_close(
     bridge: AppBridge,
     close_seq: Signal<u64>,
 ) -> AnyElement {
+    recording_preview_content_inner(rec, bridge, close_seq, None)
+}
+
+fn recording_preview_content_inner(
+    rec: CompletedRecording,
+    bridge: AppBridge,
+    close_seq: Signal<u64>,
+    initial_saved_path: Option<PathBuf>,
+) -> AnyElement {
     let mp4_size_bytes = std::fs::metadata(&rec.temp_path).map_or(0, |m| m.len());
     let fallback_ms = (rec.duration_secs.max(1) * 1_000).max(200);
 
@@ -392,13 +402,14 @@ fn recording_preview_content_with_close(
     let gif_quality = signal(GifQualityPreset::default());
     let gif_export_state = signal(GifExportState::Idle);
     let pending_gif_action: Signal<Option<PendingGifAction>> = signal(None);
-    let saved_output_path: Signal<Option<PathBuf>> = signal(None);
+    let saved_output_path: Signal<Option<PathBuf>> = signal(initial_saved_path);
 
     let alive = Arc::new(AtomicBool::new(true));
     let temp_files = TempFileRegistry::default();
     temp_files.track(rec.temp_path.clone());
     let gif_export_seq = Arc::new(AtomicU64::new(0));
     let gif_export_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let share_export_cancels: Arc<Mutex<Vec<Arc<AtomicBool>>>> = Arc::new(Mutex::new(Vec::new()));
 
     let ctrl = PreviewController {
         owner: Owner::current(),
@@ -423,6 +434,7 @@ fn recording_preview_content_with_close(
         pending_gif_action,
         gif_export_seq,
         gif_export_cancel,
+        share_export_cancels,
         alive,
         temp_files,
         saved_output_path,
@@ -446,7 +458,7 @@ fn recording_preview_content_with_close(
     // Window-scoped keyboard shortcuts.
     {
         let c = ctrl.clone();
-        on_key("escape", move |_| c.request_discard_confirm());
+        on_key("escape", move |_| c.request_preview_close());
     }
     {
         let c = ctrl.clone();
@@ -1179,5 +1191,113 @@ mod tests {
             GifQualityPreset::High.localized_label(strings(ResolvedLanguage::ZhCn)),
             "原画"
         );
+    }
+
+    #[test]
+    fn escape_confirms_unsaved_recording_and_closes_saved_immediately()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::coords::{DisplayInfo, LogicalRect};
+        use apus_core::settings::AppSettings;
+        use nsh_core::prelude::{Component, NoEvent, Scope};
+        use nsh_engine::EngineConfig;
+
+        struct UnsavedHarness;
+        impl Component for UnsavedHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let rec = CompletedRecording {
+                    session_id: 1,
+                    temp_path: PathBuf::from("/tmp/apus-esc-unsaved-nonexistent.mp4"),
+                    format: RecordingFormat::Mp4,
+                    duration_secs: 2,
+                    scale_factor: 1.0,
+                    warning: None,
+                };
+                recording_preview_content_inner(rec, bridge, signal(0), None)
+            }
+        }
+
+        let mut unsaved_app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                UnsavedHarness,
+            >()))?;
+        unsaved_app.wait_for("id:preview-save-btn")?;
+        unsaved_app.press_key("escape")?;
+        unsaved_app.wait_for("id:preview-discard-confirm-btn")?;
+
+        struct SavedHarness;
+        impl Component for SavedHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let rec_id = bridge.start_recording(
+                    DisplayInfo {
+                        id: 1,
+                        bounds: LogicalRect::new(0.0, 0.0, 1280.0, 720.0),
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    },
+                    LogicalRect::new(0.0, 0.0, 640.0, 360.0),
+                );
+                let rec_sig = bridge.recording_session_signal();
+                let closed = signal(false);
+                effect(move || {
+                    if rec_sig.get().is_none() {
+                        closed.set(true);
+                    }
+                });
+                let rec = CompletedRecording {
+                    session_id: rec_id,
+                    temp_path: PathBuf::from("/tmp/apus-esc-saved-nonexistent.mp4"),
+                    format: RecordingFormat::Mp4,
+                    duration_secs: 2,
+                    scale_factor: 1.0,
+                    warning: None,
+                };
+                view()
+                    .relative()
+                    .size_full()
+                    .child(recording_preview_content_inner(
+                        rec,
+                        bridge,
+                        signal(0),
+                        Some(PathBuf::from("/tmp/apus-already-saved.mp4")),
+                    ))
+                    .child(when(
+                        move || closed.get(),
+                        || {
+                            view()
+                                .absolute()
+                                .top(px(0.0))
+                                .left(px(0.0))
+                                .w(px(40.0))
+                                .h(px(24.0))
+                                .test_id("preview-saved-closed")
+                                .child(text("Closed"))
+                        },
+                    ))
+            }
+        }
+
+        let mut saved_app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                SavedHarness,
+            >()))?;
+        saved_app.wait_for("id:preview-save-btn")?;
+        saved_app.press_key("escape")?;
+        saved_app.wait_for("id:preview-saved-closed")?;
+        assert!(
+            saved_app
+                .screen()
+                .id("id:preview-discard-confirm-btn")
+                .is_err(),
+            "saved recording Escape must not open discard confirmation"
+        );
+        Ok(())
     }
 }

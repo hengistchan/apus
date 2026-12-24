@@ -358,7 +358,7 @@ fn nav_tab_item(
     tab()
         .test_id(id)
         .selected(move || active_tab_sig.get() == target)
-        .accessibility_label(Some(label().to_string().into()))
+        .accessibility_label(move || Some(nsh_core::prelude::SharedString::from(label())))
         .min_w(px(80.0))
         .px(px(12.0))
         .py(px(6.0))

@@ -14,10 +14,7 @@ use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState, is_saf
 use apus_core::pin::PinState;
 use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 use apus_core::settings::{AppSettings, CaptureColorProfile, ImageExportFormat, format_filename};
-use apus_platform::{
-    PermissionStatus, PlatformError, open_url_in_browser, save_rgba_as_jpeg_with_profile,
-    save_rgba_as_png_with_profile, save_rgba_as_webp_with_profile, webp_dimensions_supported,
-};
+use apus_platform::{PermissionStatus, open_url_in_browser};
 use nsh_core::prelude::blocking;
 
 use super::blur_preview::composite_annotations_hybrid;
@@ -86,23 +83,15 @@ pub(super) fn format_for_save_path(path: &Path, fallback: ImageExportFormat) -> 
         .unwrap_or(fallback)
 }
 
-/// Appends a numeric suffix (`-1`, `-2`, ...) if `dir.join(filename)` already exists.
+/// Appends a collision-safe suffix (`-2`..`-999`, then PID/nanos/seq) if
+/// `dir.join(filename)` already exists.
 #[must_use]
 pub(super) fn unique_save_path(dir: &Path, filename: &str) -> PathBuf {
-    let candidate = dir.join(filename);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let path = Path::new(filename);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Apus");
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
-    for idx in 1..=999 {
-        let next = dir.join(format!("{stem}-{idx}.{ext}"));
-        if !next.exists() {
-            return next;
-        }
-    }
-    candidate
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png");
+    crate::bridge::unique_save_path(dir, filename, ext)
 }
 
 fn save_rgba_with_format(
@@ -113,38 +102,16 @@ fn save_rgba_with_format(
     jpeg_quality: u8,
     color_profile: CaptureColorProfile,
     path: &Path,
-) -> Result<(), PlatformError> {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match format {
-        ImageExportFormat::Png => {
-            save_rgba_as_png_with_profile(rgba, size, scale_factor, color_profile, path)
-        }
-        ImageExportFormat::Jpeg => save_rgba_as_jpeg_with_profile(
-            rgba,
-            size,
-            jpeg_quality,
-            scale_factor,
-            color_profile,
-            path,
-        ),
-        ImageExportFormat::Webp => {
-            if webp_dimensions_supported(size, jpeg_quality) {
-                save_rgba_as_webp_with_profile(
-                    rgba,
-                    size,
-                    jpeg_quality,
-                    scale_factor,
-                    color_profile,
-                    path,
-                )
-            } else {
-                let png_path = path.with_extension("png");
-                save_rgba_as_png_with_profile(rgba, size, scale_factor, color_profile, &png_path)
-            }
-        }
-    }
+) -> Result<(PathBuf, bool), String> {
+    crate::bridge::save_rgba_to_chosen_path(
+        rgba,
+        size,
+        scale_factor,
+        format,
+        jpeg_quality,
+        color_profile,
+        path,
+    )
 }
 
 impl OverlayController {
@@ -309,14 +276,7 @@ impl OverlayController {
                     return;
                 }
                 match res {
-                    Ok(Ok(())) => {
-                        let saved_path = if effective_format == ImageExportFormat::Webp
-                            && !webp_dimensions_supported(size, jpeg_quality)
-                        {
-                            path.with_extension("png")
-                        } else {
-                            path.clone()
-                        };
+                    Ok(Ok((saved_path, fell_back_to_png))) => {
                         let saved_name = saved_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -331,8 +291,11 @@ impl OverlayController {
                         });
                         if settings.save_notifications {
                             let lang = bridge_task.current_language();
-                            let body = if saved_path != path {
-                                strings(lang).notify_webp_saved_as_png.to_string()
+                            let body = if fell_back_to_png {
+                                format!(
+                                    "{} ({saved_name})",
+                                    strings(lang).notify_webp_saved_as_png
+                                )
                             } else {
                                 fmt_notify_saved(lang, &saved_name)
                             };
@@ -853,11 +816,19 @@ mod tests {
         std::fs::write(&first, b"x").expect("write collision file");
 
         let second = unique_save_path(&dir, "shot.webp");
-        assert_eq!(second, dir.join("shot-1.webp"));
+        assert_eq!(second, dir.join("shot-2.webp"));
         std::fs::write(&second, b"y").expect("write second file");
 
         let third = unique_save_path(&dir, "shot.webp");
-        assert_eq!(third, dir.join("shot-2.webp"));
+        assert_eq!(third, dir.join("shot-3.webp"));
+        std::fs::write(&third, b"z").expect("write third file");
+
+        let overflow = crate::bridge::unique_save_path_with_limit(&dir, "shot.webp", "webp", 3);
+        assert!(
+            !overflow.exists(),
+            "overflow fallback must never return an already-existing file: {overflow:?}"
+        );
+        assert_eq!(overflow.extension().and_then(|e| e.to_str()), Some("webp"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

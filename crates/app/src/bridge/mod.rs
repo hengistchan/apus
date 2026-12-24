@@ -22,7 +22,10 @@ mod settings_store;
 mod shortcuts;
 mod tray;
 
+#[cfg(test)]
+pub(crate) use export::unique_save_path_with_limit;
 pub use export::{local_utc_offset_secs, timestamp_filename};
+pub(crate) use export::{save_rgba_to_chosen_path, unique_save_path};
 pub use sessions::{CaptureSession, OverlayMode, PinEntry, RecordingSession, ScrollSession};
 pub use settings_store::SharedSettings;
 pub use shortcuts::{ShortcutSuspensionGuard, hotkey_to_nsh_keystroke};
@@ -350,7 +353,7 @@ impl AppBridge {
         f: impl FnOnce(&mut AppSettings),
         resync_shortcuts: bool,
     ) -> AppSettings {
-        let updated = self.shared_settings.update(f);
+        let (updated, persist_rx) = self.shared_settings.update_with_persist_result(f);
         let prev = self.settings.get_untracked();
         self.settings.set(updated.clone());
         if prev.theme != updated.theme {
@@ -377,18 +380,23 @@ impl AppBridge {
         {
             self.sync_tray();
         }
-        let bridge = self.clone();
-        self.spawn_detached(async move {
-            nsh_core::prelude::timer(std::time::Duration::from_millis(250)).await;
-            if bridge.shared_settings.take_persist_error().is_some() {
-                let lang = bridge.current_language();
-                bridge.notify(
-                    "apus.settings.persist",
-                    crate::i18n::strings(lang).notify_title,
-                    crate::i18n::strings(lang).notify_settings_persist_failed,
-                );
-            }
-        });
+        if let Some(rx) = persist_rx {
+            let bridge = self.clone();
+            self.spawn_detached(async move {
+                if let Ok(Ok(Err(err))) = nsh_core::prelude::blocking(move || rx.recv()).await {
+                    tracing::debug!(error = %err, "notifying settings persist failure");
+                    if !bridge.owner.is_live() {
+                        return;
+                    }
+                    let lang = bridge.current_language();
+                    bridge.notify(
+                        "apus.settings.persist",
+                        crate::i18n::strings(lang).notify_title,
+                        crate::i18n::strings(lang).notify_settings_persist_failed,
+                    );
+                }
+            });
+        }
         updated
     }
 

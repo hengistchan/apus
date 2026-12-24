@@ -741,6 +741,7 @@ mod tests {
                     pending_gif_action,
                     gif_export_seq: Arc::new(AtomicU64::new(0)),
                     gif_export_cancel: Arc::new(Mutex::new(None)),
+                    share_export_cancels: Arc::new(Mutex::new(Vec::new())),
                     alive,
                     temp_files: TempFileRegistry::default(),
                     saved_output_path,

@@ -788,11 +788,11 @@ impl PinController {
             {
                 Ok(Some(path)) => path,
                 Ok(None) => return,
-                Err(_) => ctrl
-                    .bridge
-                    .shared_settings
-                    .save_directory()
-                    .join(&default_name),
+                Err(_) => crate::bridge::unique_save_path(
+                    &ctrl.bridge.shared_settings.save_directory(),
+                    &default_name,
+                    default_format.extension(),
+                ),
             };
 
             let display_name = target_path
@@ -801,43 +801,16 @@ impl PinController {
                 .unwrap_or(default_name);
             let export_format = resolve_save_format_for_path(&target_path, default_format);
 
-            let write_res = blocking(move || match export_format {
-                ImageExportFormat::Png => apus_platform::save_rgba_as_png_with_profile(
+            let write_res = blocking(move || {
+                crate::bridge::save_rgba_to_chosen_path(
                     &rgba,
                     phys_size,
                     scale,
-                    color_profile,
-                    &target_path,
-                ),
-                ImageExportFormat::Jpeg => apus_platform::save_rgba_as_jpeg_with_profile(
-                    &rgba,
-                    phys_size,
+                    export_format,
                     jpeg_quality,
-                    scale,
                     color_profile,
                     &target_path,
-                ),
-                ImageExportFormat::Webp => {
-                    if apus_platform::webp_dimensions_supported(phys_size, jpeg_quality) {
-                        apus_platform::save_rgba_as_webp_with_profile(
-                            &rgba,
-                            phys_size,
-                            jpeg_quality,
-                            scale,
-                            color_profile,
-                            &target_path,
-                        )
-                    } else {
-                        let png_path = target_path.with_extension("png");
-                        apus_platform::save_rgba_as_png_with_profile(
-                            &rgba,
-                            phys_size,
-                            scale,
-                            color_profile,
-                            &png_path,
-                        )
-                    }
-                }
+                )
             })
             .await;
 
@@ -845,13 +818,18 @@ impl PinController {
                 return;
             }
             match write_res {
-                Ok(Ok(())) => {
-                    if export_format == ImageExportFormat::Webp
-                        && !apus_platform::webp_dimensions_supported(phys_size, jpeg_quality)
-                    {
-                        ctrl.show_toast(strings(ctrl.lang()).notify_webp_saved_as_png);
+                Ok(Ok((saved_path, fell_back_to_png))) => {
+                    let saved_name = saved_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(display_name);
+                    if fell_back_to_png {
+                        ctrl.show_toast(format!(
+                            "{} ({saved_name})",
+                            strings(ctrl.lang()).notify_webp_saved_as_png
+                        ));
                     } else {
-                        ctrl.show_toast(display_name);
+                        ctrl.show_toast(saved_name);
                     }
                 }
                 Ok(Err(err)) => {
