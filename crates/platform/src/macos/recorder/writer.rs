@@ -108,6 +108,28 @@ impl PauseTracker {
         (self.paused, self.total_paused_ns)
     }
 
+    /// Returns whether an in-flight sample prepared with `expected_offset_ns`
+    /// may still be committed without crossing a `pause()` / `resume()`
+    /// transition or violating per-track PTS monotonicity.
+    fn can_commit(
+        &self,
+        track: MediaTrack,
+        expected_offset_ns: i64,
+        adjusted_pts_ns: Option<i64>,
+        check_monotonic: bool,
+    ) -> bool {
+        if self.paused || self.total_paused_ns != expected_offset_ns {
+            return false;
+        }
+        if check_monotonic
+            && let Some(adj_ns) = adjusted_pts_ns
+            && !self.can_accept(track, adj_ns)
+        {
+            return false;
+        }
+        true
+    }
+
     fn can_accept(&self, track: MediaTrack, adjusted_pts_ns: i64) -> bool {
         if track != MediaTrack::Video
             && let Some(start_ns) = self.session_start_pts_ns
@@ -504,11 +526,22 @@ impl WriterDelegateIvars {
         let to_append = shifted.as_deref().unwrap_or(sample_buffer);
         // SAFETY: `duration` is a read-only getter on a valid `CMSampleBuffer`.
         let duration_ns = cmtime_to_ns(unsafe { CMSampleBuffer::duration(to_append) });
+        // Hold `pause_tracker` across the final pause/offset validation,
+        // `appendSampleBuffer`, and `record_written` so a concurrent
+        // `pause()` + `resume()` cannot advance `total_paused_ns` while a
+        // pre-pause sample writes a stale watermark into the tracker.
+        let Ok(mut tracker) = self.pause_tracker.lock() else {
+            return;
+        };
+        if self.stopped.load(Ordering::Acquire)
+            || !self.session_started.load(Ordering::Acquire)
+            || !tracker.can_commit(track, offset_ns, adjusted_pts_ns, true)
+        {
+            return;
+        }
         // SAFETY: Serialized on `com.apus.mp4-writer`.
         if unsafe { input.appendSampleBuffer(to_append) } {
-            if let Some(adj_ns) = adjusted_pts_ns
-                && let Ok(mut tracker) = self.pause_tracker.lock()
-            {
+            if let Some(adj_ns) = adjusted_pts_ns {
                 tracker.record_written(track, adj_ns, duration_ns);
             }
         } else {
@@ -589,19 +622,33 @@ define_class!(
                             };
                             let to_append = shifted.as_deref().unwrap_or(sample_buffer);
                             let session_pts = CMSampleBuffer::presentation_time_stamp(to_append);
+                            // Hold `pause_tracker` across final validation,
+                            // optional session start, `appendSampleBuffer`, and
+                            // `record_written` so a concurrent `pause()` +
+                            // `resume()` cannot poison `last_video_pts_ns`.
+                            let Ok(mut tracker) = ivars.pause_tracker.lock() else {
+                                return;
+                            };
+                            let started_now = ivars.session_started.load(Ordering::Acquire);
+                            if ivars.stopped.load(Ordering::Acquire)
+                                || !tracker.can_commit(
+                                    MediaTrack::Video,
+                                    offset_ns,
+                                    adjusted_pts_ns,
+                                    started_now,
+                                )
+                            {
+                                return;
+                            }
                             if !ivars.session_started.swap(true, Ordering::AcqRel) {
                                 ivars.writer.startSessionAtSourceTime(session_pts);
-                                if let Some(start_ns) = cmtime_to_ns(session_pts)
-                                    && let Ok(mut tracker) = ivars.pause_tracker.lock()
-                                {
+                                if let Some(start_ns) = cmtime_to_ns(session_pts) {
                                     tracker.record_session_start(start_ns);
                                 }
                             }
                             if ivars.video_input.appendSampleBuffer(to_append) {
                                 ivars.written_video_frames.fetch_add(1, Ordering::Relaxed);
-                                if let Some(adj_ns) = adjusted_pts_ns
-                                    && let Ok(mut tracker) = ivars.pause_tracker.lock()
-                                {
+                                if let Some(adj_ns) = adjusted_pts_ns {
                                     tracker.record_written(MediaTrack::Video, adj_ns, None);
                                 }
                             } else {
@@ -1515,6 +1562,41 @@ mod tests {
         assert!(tracker.can_accept(MediaTrack::SysAudio, 1_000_000_000));
         // First frame retry remains allowed when only session start was latched.
         assert!(tracker.can_accept(MediaTrack::Video, 1_000_000_000));
+    }
+
+    #[test]
+    fn pause_tracker_can_commit_rejects_stale_snapshot_after_pause_resume() {
+        let t0 = Instant::now();
+        let mut tracker = PauseTracker::default();
+        tracker.record_written(MediaTrack::Video, 0, None);
+        tracker.record_written(MediaTrack::SysAudio, 0, Some(20_000_000));
+
+        // Callback snapshots active state before pause/resume advances offset.
+        let (paused, stale_offset_ns) = tracker.snapshot();
+        assert!(!paused);
+        assert_eq!(stale_offset_ns, 0);
+
+        // Concurrent pause for 500ms while callback is in flight.
+        assert!(tracker.pause(t0 + Duration::from_millis(100)));
+        assert!(!tracker.can_commit(MediaTrack::Video, stale_offset_ns, Some(100_000_000), true));
+
+        assert!(tracker.resume(t0 + Duration::from_millis(600), true));
+        let (_, new_offset_ns) = tracker.snapshot();
+        assert_eq!(new_offset_ns, 500_000_000);
+
+        // Stale pre-pause video and audio samples MUST be rejected so they
+        // cannot push `last_*_pts_ns` 500ms ahead of the post-resume timeline.
+        assert!(!tracker.can_commit(MediaTrack::Video, stale_offset_ns, Some(100_000_000), true,));
+        assert!(!tracker.can_commit(
+            MediaTrack::SysAudio,
+            stale_offset_ns,
+            Some(100_000_000),
+            true,
+        ));
+
+        // Post-resume samples carrying the updated offset are accepted.
+        assert!(tracker.can_commit(MediaTrack::Video, new_offset_ns, Some(110_000_000), true,));
+        assert!(tracker.can_commit(MediaTrack::SysAudio, new_offset_ns, Some(110_000_000), true,));
     }
 
     #[test]

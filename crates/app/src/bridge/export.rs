@@ -86,6 +86,7 @@ enum WriteImageError {
     Other(String),
 }
 
+#[cfg(test)]
 impl WriteImageError {
     fn into_message(self) -> String {
         match self {
@@ -664,52 +665,77 @@ impl AppBridge {
         );
         let reservation = reserve_unique_path(&dir, &filename, ext);
         let path = reservation.path().to_path_buf();
-        let path_str = path.to_string_lossy().into_owned();
         let notify_on_success = snapshot.save_notifications;
 
-        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let path_bg = path.clone();
+        let (tx, rx) = mpsc::sync_channel::<Result<PathBuf, String>>(1);
+        let dir_bg = dir.clone();
+        let filename_bg = filename.clone();
         std::thread::spawn(move || {
-            let _reservation = reservation;
-            let result = write_image_no_overwrite(
-                effective_format,
-                &rgba,
-                size,
-                scale_factor,
-                color_profile,
-                jpeg_quality,
-                &path_bg,
-            );
-            match result {
-                Ok(()) => {
+            let mut next_reservation = Some(reservation);
+            let mut outcome: Result<PathBuf, String> =
+                Err("exhausted unique save path retries".to_string());
+            for attempt in 0..=MAX_EXTERNAL_RACE_RETRIES {
+                let res = match next_reservation.take() {
+                    Some(res) => res,
+                    None => reserve_unique_path(&dir_bg, &filename_bg, ext),
+                };
+                let candidate = res.path().to_path_buf();
+                match write_image_no_overwrite(
+                    effective_format,
+                    &rgba,
+                    size,
+                    scale_factor,
+                    color_profile,
+                    jpeg_quality,
+                    &candidate,
+                ) {
+                    Ok(()) => {
+                        drop(res);
+                        outcome = Ok(candidate);
+                        break;
+                    }
+                    Err(WriteImageError::AlreadyExists(msg)) => {
+                        drop(res);
+                        if attempt == MAX_EXTERNAL_RACE_RETRIES {
+                            outcome = Err(msg);
+                            break;
+                        }
+                    }
+                    Err(WriteImageError::Other(msg)) => {
+                        drop(res);
+                        outcome = Err(msg);
+                        break;
+                    }
+                }
+            }
+            match &outcome {
+                Ok(saved_path) => {
                     tracing::info!(
                         format = effective_format.id(),
                         requested_format = requested_format.id(),
                         fell_back_to_png,
-                        path = %path_bg.display(),
+                        path = %saved_path.display(),
                         width = size.width,
                         height = size.height,
                         "saved image"
                     );
-                    let _ = tx.send(Ok(()));
                 }
-                Err(err) => {
-                    let msg = err.into_message();
+                Err(msg) => {
                     tracing::error!(
                         format = effective_format.id(),
                         requested_format = requested_format.id(),
                         error = %msg,
-                        path = %path_bg.display(),
+                        path = %dir_bg.join(&filename_bg).display(),
                         "failed to save image"
                     );
-                    let _ = tx.send(Err(msg));
                 }
             }
+            let _ = tx.send(outcome);
         });
 
         if self.owner.is_live() {
             let bridge = self.clone();
-            let display_name = path
+            let fallback_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("image")
@@ -724,9 +750,14 @@ impl AppBridge {
                 let lang = bridge.current_language();
                 let t = strings(lang);
                 match outcome {
-                    Ok(()) => {
+                    Ok(saved_path) => {
+                        let saved_str = saved_path.to_string_lossy().into_owned();
+                        let display_name = saved_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&fallback_name);
                         bridge.record_recent_capture(RecentCapture {
-                            path: path_str,
+                            path: saved_str,
                             kind: RecentCaptureKind::Screenshot,
                             timestamp_unix_secs: ts,
                             width: size.width,
@@ -736,7 +767,7 @@ impl AppBridge {
                             let body = if fell_back_to_png {
                                 format!("{} ({display_name})", t.notify_webp_saved_as_png)
                             } else {
-                                fmt_notify_saved(lang, &display_name)
+                                fmt_notify_saved(lang, display_name)
                             };
                             bridge.notify("apus.save.ok", t.notify_title, &body);
                         }
@@ -745,7 +776,7 @@ impl AppBridge {
                         bridge.notify_with_sound(
                             "apus.save.error",
                             t.notify_title,
-                            &fmt_notify_save_failed(lang, &display_name, &msg),
+                            &fmt_notify_save_failed(lang, &fallback_name, &msg),
                             false,
                         );
                     }

@@ -123,6 +123,7 @@ pub fn recording_preview_window(
     finalizing_error: Signal<Option<String>>,
 ) -> AnyElement {
     let settings_sig = bridge.settings_signal();
+    let bridge_on_close_press = bridge.clone();
     let bridge_close = bridge.clone();
     let bridge_content = bridge.clone();
     let close_seq = signal(0u64);
@@ -143,7 +144,11 @@ pub fn recording_preview_window(
         .default_size(size(px(PREVIEW_W), px(PREVIEW_H)))
         .attributes(attrs)
         .on_close_press(move |_| {
-            close_seq.update(|seq| *seq = seq.wrapping_add(1));
+            handle_preview_close_press(
+                completed.get_untracked().is_some(),
+                close_seq,
+                &bridge_on_close_press,
+            );
         })
         .on_open_change(move |e| {
             if !e.open {
@@ -173,6 +178,16 @@ pub fn recording_preview_window(
                 ))
         })
         .into_element()
+}
+
+fn handle_preview_close_press(completed_ready: bool, close_seq: Signal<u64>, bridge: &AppBridge) {
+    if completed_ready {
+        close_seq.update(|seq| *seq = seq.wrapping_add(1));
+    } else {
+        // While finalizing (or showing a finalization error), the preview
+        // content mounting the `close_seq` effect is not active yet.
+        bridge.close_recording();
+    }
 }
 
 fn finalizing_placeholder(
@@ -1178,6 +1193,54 @@ fn build_footer(
 mod tests {
     use super::*;
     use apus_core::settings::ResolvedLanguage;
+
+    #[test]
+    fn preview_close_press_closes_during_finalizing_and_signals_when_ready()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::coords::{DisplayInfo, LogicalRect};
+        use apus_core::settings::AppSettings;
+        use nsh_core::prelude::{Component, NoEvent, Scope};
+        use nsh_engine::EngineConfig;
+
+        struct ClosePressHarness;
+        impl Component for ClosePressHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let _rec_id = bridge.start_recording(
+                    DisplayInfo {
+                        id: 1,
+                        bounds: LogicalRect::new(0.0, 0.0, 1280.0, 720.0),
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    },
+                    LogicalRect::new(0.0, 0.0, 640.0, 360.0),
+                );
+                let close_seq = signal(0u64);
+
+                // Once preview content is mounted, close press delegates to `close_seq`.
+                handle_preview_close_press(true, close_seq, &bridge);
+                assert_eq!(close_seq.get_untracked(), 1);
+                assert!(bridge.recording_session_signal().get_untracked().is_some());
+
+                // While finalizing (or showing a finalization error), close press closes directly.
+                handle_preview_close_press(false, close_seq, &bridge);
+                assert_eq!(close_seq.get_untracked(), 1);
+                assert!(bridge.recording_session_signal().get_untracked().is_none());
+
+                view().test_id("close-press-ok").child(text("ok"))
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                ClosePressHarness,
+            >()))?;
+        app.wait_for("id:close-press-ok")?;
+        Ok(())
+    }
 
     #[test]
     fn gif_quality_presets_have_ordered_widths_and_localized_labels() {

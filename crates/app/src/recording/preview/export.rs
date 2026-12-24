@@ -510,9 +510,9 @@ impl PreviewController {
     }
 
     fn finalize_save_exported_gif(&self, gif_path: PathBuf, dest: PathBuf) {
-        self.audio.close();
         if std::fs::rename(&gif_path, &dest).is_ok() {
             tracing::info!(path = %dest.display(), "saved exported GIF to disk");
+            self.audio.close();
             self.temp_files.retain(&gif_path);
             self.saved_output_path.set(Some(dest));
             self.bridge.close_recording();
@@ -536,6 +536,7 @@ impl PreviewController {
             match res {
                 Ok(Ok(())) => {
                     tracing::info!(path = %dest.display(), "saved exported GIF across volumes");
+                    ctrl.audio.close();
                     ctrl.exporting.set(false);
                     ctrl.saved_output_path.set(Some(dest));
                     ctrl.bridge.close_recording();
