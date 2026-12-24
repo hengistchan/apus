@@ -15,7 +15,7 @@ use apus_core::coords::LogicalPoint;
 use apus_core::image::{PixelFormat, RgbaImageData};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_core_image::{
     CIContext, CIContextOption, CIFilter, CIImage, CIVector, kCIContextCacheIntermediates,
     kCIFormatA8, kCIFormatBGRA8, kCIFormatRGBA8,
@@ -130,7 +130,7 @@ impl ImageFilterBackend for MacImageFilterBackend {
                             continue;
                         };
                         let phys_blur =
-                            ((f64::from(*blur_radius) * scale_factor).round() as i32).clamp(10, 28);
+                            apus_core::annotation::physical_blur_radius(*blur_radius, scale_factor);
                         // Core Image `CIGaussianBlur` takes Gaussian sigma; ~0.55x of our
                         // box-blur radius produces an equivalent visual privacy blur.
                         let sigma = (f64::from(phys_blur) * 0.55).max(4.0);
@@ -171,7 +171,8 @@ impl ImageFilterBackend for MacImageFilterBackend {
                         ) else {
                             continue;
                         };
-                        let sigma = (phys_radius * 0.45).clamp(6.0, 20.0);
+                        let scale = scale_factor.max(1.0);
+                        let sigma = (phys_radius * 0.45).clamp(6.0 * scale, 20.0 * scale);
                         if let Some(blurred) = apply_ci_gaussian_blur(&current, sigma, ci_bbox)
                             && let Some(blended) =
                                 apply_ci_blend_alpha_mask(&blurred, &current, &mask_ci)
@@ -249,6 +250,7 @@ fn top_left_rect_to_ci_rect(
     w: u32,
     h: u32,
 ) -> Option<CGRect> {
+    let rect = apus_core::annotation::normalize_logical_rect(rect);
     let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
     let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
     let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
@@ -369,16 +371,22 @@ fn build_brush_alpha_mask(
         phys_pts.push((px, py));
     }
 
-    let pad = phys_radius.ceil() as i32 + 2;
-    let bx1 = ((min_x.floor() as i32) - pad).clamp(0, w as i32);
-    let by1 = ((min_y.floor() as i32) - pad).clamp(0, h as i32);
-    let bx2 = ((max_x.ceil() as i32) + pad).clamp(0, w as i32);
-    let by2 = ((max_y.ceil() as i32) + pad).clamp(0, h as i32);
+    let pad = phys_radius.ceil().clamp(0.0, f64::from(i32::MAX / 4)) as i32 + 2;
+    let bx1 = (min_x.floor() as i32)
+        .saturating_sub(pad)
+        .clamp(0, w as i32);
+    let by1 = (min_y.floor() as i32)
+        .saturating_sub(pad)
+        .clamp(0, h as i32);
+    let bx2 = (max_x.ceil() as i32).saturating_add(pad).clamp(0, w as i32);
+    let by2 = (max_y.ceil() as i32).saturating_add(pad).clamp(0, h as i32);
     if bx2 <= bx1 || by2 <= by1 {
         return None;
     }
 
-    let mut mask = vec![0u8; (w as usize).saturating_mul(h as usize)];
+    let mask_w = (bx2 - bx1) as usize;
+    let mask_h = (by2 - by1) as usize;
+    let mut mask = vec![0u8; mask_w.saturating_mul(mask_h)];
     let r_inner = (phys_radius - 1.5).max(0.0);
     let r_outer = phys_radius + 0.5;
     let r_outer_sq = r_outer * r_outer;
@@ -390,17 +398,25 @@ fn build_brush_alpha_mask(
         } else {
             (ax, ay)
         };
-        let seg_x1 = (ax.min(bx).floor() as i32 - pad).clamp(bx1, bx2);
-        let seg_y1 = (ay.min(by).floor() as i32 - pad).clamp(by1, by2);
-        let seg_x2 = (ax.max(bx).ceil() as i32 + pad).clamp(bx1, bx2);
-        let seg_y2 = (ay.max(by).ceil() as i32 + pad).clamp(by1, by2);
+        let seg_x1 = (ax.min(bx).floor() as i32)
+            .saturating_sub(pad)
+            .clamp(bx1, bx2);
+        let seg_y1 = (ay.min(by).floor() as i32)
+            .saturating_sub(pad)
+            .clamp(by1, by2);
+        let seg_x2 = (ax.max(bx).ceil() as i32)
+            .saturating_add(pad)
+            .clamp(bx1, bx2);
+        let seg_y2 = (ay.max(by).ceil() as i32)
+            .saturating_add(pad)
+            .clamp(by1, by2);
 
         let dx = bx - ax;
         let dy = by - ay;
         let len_sq = dx * dx + dy * dy;
 
         for py in seg_y1..seg_y2 {
-            let row = (py as usize) * (w as usize);
+            let row = ((py - by1) as usize) * mask_w;
             let fy = f64::from(py) + 0.5;
             for px in seg_x1..seg_x2 {
                 let fx = f64::from(px) + 0.5;
@@ -422,7 +438,7 @@ fn build_brush_alpha_mask(
                     let frac = ((r_outer - d) / (r_outer - r_inner).max(1e-3)).clamp(0.0, 1.0);
                     (frac * 255.0).round() as u8
                 };
-                let slot = &mut mask[row + px as usize];
+                let slot = &mut mask[row + ((px - bx1) as usize)];
                 if alpha > *slot {
                     *slot = alpha;
                 }
@@ -431,21 +447,32 @@ fn build_brush_alpha_mask(
     }
 
     let mask_data = NSData::with_bytes(&mask);
-    let full_size = CGSize::new(f64::from(w), f64::from(h));
-    // SAFETY: `mask_data` has `w * h` bytes matching `kCIFormatA8` (1 byte/px).
-    let mask_ci = unsafe {
+    let mask_size = CGSize::new(mask_w as f64, mask_h as f64);
+    let ci_bbox = CGRect::new(
+        CGPoint::new(f64::from(bx1), f64::from((h as i32) - by2)),
+        mask_size,
+    );
+    // SAFETY: `mask_data` has `mask_w * mask_h` bytes matching `kCIFormatA8` (1 byte/px).
+    let raw_mask = unsafe {
         CIImage::imageWithBitmapData_bytesPerRow_size_format_colorSpace(
             &mask_data,
-            w as usize,
-            full_size,
+            mask_w,
+            mask_size,
             kCIFormatA8,
             None,
         )
     };
-    let ci_bbox = CGRect::new(
-        CGPoint::new(f64::from(bx1), f64::from((h as i32) - by2)),
-        CGSize::new(f64::from(bx2 - bx1), f64::from(by2 - by1)),
-    );
+    let translate = CGAffineTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: ci_bbox.origin.x,
+        ty: ci_bbox.origin.y,
+    };
+    // SAFETY: `raw_mask` is a valid `CIImage` and `translate` aligns the tight
+    // mask bbox pixel-for-pixel with `ci_bbox` in Core Image bottom-left space.
+    let mask_ci = unsafe { raw_mask.imageByApplyingTransform(translate) };
     Some((mask_ci, ci_bbox))
 }
 
@@ -544,6 +571,50 @@ mod tests {
     }
 
     #[test]
+    fn gpu_reverse_drag_negative_blur_and_mosaic_rects_modify_normalized_region() {
+        let orig = checkerboard_image(200, 200);
+        let mut img = orig.clone();
+        let shapes = vec![
+            AnnotationShape::BlurRect {
+                rect: LogicalRect::new(90.0, 80.0, -90.0, -80.0),
+                blur_radius: 16,
+            },
+            AnnotationShape::Mosaic {
+                rect: LogicalRect::new(190.0, 80.0, -90.0, -80.0),
+                block_size: 16,
+            },
+        ];
+
+        let handled = MacImageFilterBackend
+            .apply_blur_mosaic(
+                &mut img,
+                PixelFormat::Bgra8,
+                LogicalPoint::new(0.0, 0.0),
+                1.0,
+                &shapes,
+            )
+            .expect("Core Image GPU filter should succeed");
+        assert!(handled);
+
+        let blur_diffs: usize = (10..70)
+            .flat_map(|y| (10..80).map(move |x| ((y * 200 + x) * 4) as usize))
+            .filter(|&i| img.rgba[i].abs_diff(orig.rgba[i]) > 10)
+            .count();
+        let mosaic_diffs: usize = (10..70)
+            .flat_map(|y| (110..180).map(move |x| ((y * 200 + x) * 4) as usize))
+            .filter(|&i| img.rgba[i].abs_diff(orig.rgba[i]) > 10)
+            .count();
+        assert!(
+            blur_diffs > 200,
+            "reverse-drag BlurRect must blur the normalized box, got {blur_diffs}"
+        );
+        assert!(
+            mosaic_diffs > 200,
+            "reverse-drag Mosaic must pixelate the normalized box, got {mosaic_diffs}"
+        );
+    }
+
+    #[test]
     fn gpu_blur_brush_and_mosaic_brush_modify_stroke_pixels_only() {
         let orig = checkerboard_image(200, 200);
         let mut img = orig.clone();
@@ -600,6 +671,54 @@ mod tests {
             .filter(|&i| img.rgba[i].abs_diff(orig.rgba[i]) > 2)
             .count();
         assert_eq!(distant_diffs, 0, "distant pixels must remain untouched");
+    }
+
+    #[test]
+    fn gpu_brush_tight_bbox_mask_aligns_at_bottom_right_corner() {
+        let orig = checkerboard_image(240, 240);
+        let mut img = orig.clone();
+        let shapes = vec![AnnotationShape::MosaicBrush {
+            points: vec![
+                LogicalPoint::new(180.0, 195.0),
+                LogicalPoint::new(220.0, 195.0),
+            ],
+            block_size: 16,
+            radius: 12.0,
+        }];
+
+        let handled = MacImageFilterBackend
+            .apply_blur_mosaic(
+                &mut img,
+                PixelFormat::Rgba8,
+                LogicalPoint::new(0.0, 0.0),
+                1.0,
+                &shapes,
+            )
+            .expect("offset brush filter should succeed");
+        assert!(handled);
+
+        // Stroke pixels near bottom-right corner must change.
+        let stroke_diffs = (180..220)
+            .map(|x| ((195 * 240 + x) * 4) as usize)
+            .filter(|&i| img.rgba[i].abs_diff(orig.rgba[i]) > 10)
+            .count();
+        assert!(
+            stroke_diffs > 10,
+            "expected bottom-right stroke diffs, got {stroke_diffs}"
+        );
+
+        // Top-left and vertically mirrored regions must remain untouched (proves tight mask translation).
+        let top_half_diffs = (0..160)
+            .flat_map(|y| (0..240).map(move |x| ((y * 240 + x) * 4) as usize))
+            .filter(|&i| img.rgba[i].abs_diff(orig.rgba[i]) > 2)
+            .count();
+        assert_eq!(top_half_diffs, 0, "top region must not bleed or shift");
+
+        let left_diffs = (160..240)
+            .flat_map(|y| (0..160).map(move |x| ((y * 240 + x) * 4) as usize))
+            .filter(|&i| img.rgba[i].abs_diff(orig.rgba[i]) > 2)
+            .count();
+        assert_eq!(left_diffs, 0, "left region must not bleed or shift");
     }
 
     #[test]

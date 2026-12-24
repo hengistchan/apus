@@ -144,3 +144,45 @@ pub fn system_prefers_dark_mode() -> bool {
         .stringForKey(&key)
         .is_some_and(|val| val.to_string().eq_ignore_ascii_case("dark"))
 }
+
+/// Mirror of Darwin's `struct tm` from `<time.h>` (LP64 macOS layout).
+#[repr(C)]
+struct LibcTm {
+    tm_sec: std::ffi::c_int,
+    tm_min: std::ffi::c_int,
+    tm_hour: std::ffi::c_int,
+    tm_mday: std::ffi::c_int,
+    tm_mon: std::ffi::c_int,
+    tm_year: std::ffi::c_int,
+    tm_wday: std::ffi::c_int,
+    tm_yday: std::ffi::c_int,
+    tm_isdst: std::ffi::c_int,
+    tm_gmtoff: std::ffi::c_long,
+    tm_zone: *mut std::ffi::c_char,
+}
+
+unsafe extern "C" {
+    fn time(tloc: *mut std::ffi::c_long) -> std::ffi::c_long;
+    fn localtime_r(timep: *const std::ffi::c_long, result: *mut LibcTm) -> *mut LibcTm;
+}
+
+/// Returns the local system UTC offset in seconds (e.g. `+28_800` for UTC+8,
+/// `-28_800` for UTC-8), accounting for DST at the current instant.
+#[must_use]
+pub fn local_utc_offset_secs() -> i32 {
+    let mut out = std::mem::MaybeUninit::<LibcTm>::zeroed();
+    // SAFETY: `time(null)` is thread-safe and reads the current epoch time.
+    // On 64-bit Darwin (LP64), `time_t` is `c_long` and `LibcTm` matches
+    // `<time.h>`'s `struct tm` layout. `now` is initialized before passing by
+    // const pointer, and `out` is a properly aligned writable `LibcTm` buffer.
+    // `localtime_r` is thread-safe and returns null on error.
+    let gmtoff = unsafe {
+        let now = time(std::ptr::null_mut());
+        let res = localtime_r(&raw const now, out.as_mut_ptr());
+        if res.is_null() {
+            return 0;
+        }
+        out.assume_init().tm_gmtoff
+    };
+    i32::try_from(gmtoff).unwrap_or(0)
+}

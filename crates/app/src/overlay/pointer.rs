@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use apus_core::annotation::{
     AnnotationHandle, AnnotationShape, AnnotationTool, MosaicDrawMode, MosaicStyle,
-    simplify_polyline,
+    constrain_shape_end, simplify_polyline,
 };
 use apus_core::capture::CapturePhase;
 use apus_core::coords::{LogicalPoint, LogicalRect};
@@ -17,6 +17,30 @@ use super::state::{ActiveTextEdit, EditingAnnotationDrag, OcrUiState, OverlayCon
 use crate::bridge::OverlayMode;
 
 impl OverlayController {
+    /// Updates the tracked `Shift` modifier state and re-constrains any active
+    /// draft annotation immediately.
+    pub fn set_shift_held(&self, shift: bool) {
+        let prev = self.shift_held.get_untracked();
+        if prev != shift {
+            self.shift_held.set(shift);
+        }
+        if prev != shift && self.draft_shape.get_untracked().is_some() {
+            let last_pt = self.draft_last_point.lock().ok().and_then(|g| *g);
+            if let Some(pt) = last_pt {
+                self.update_draft_shape(pt);
+                self.refresh_blur_preview(false);
+            }
+        }
+    }
+
+    /// Handles pointer movement along with the live `Shift` modifier state.
+    pub fn on_pointer_move_with_modifiers(&self, pt: LogicalPoint, shift: bool) {
+        if self.shift_held.get_untracked() != shift {
+            self.shift_held.set(shift);
+        }
+        self.on_pointer_move(pt);
+    }
+
     /// Handles pointer movement in display-local logical coordinates.
     pub fn on_pointer_move(&self, pt: LogicalPoint) {
         if self.is_locked_elsewhere() {
@@ -116,6 +140,15 @@ impl OverlayController {
             self.cancel_ocr();
         } else if matches!(self.ocr.get_untracked(), OcrUiState::Loading) {
             self.cancel_ocr();
+        } else if !self.barcodes.get_untracked().is_empty() {
+            let inside_sel = self
+                .session
+                .get_untracked()
+                .selection()
+                .is_some_and(|sel| sel.rect().contains_point(pt));
+            if !inside_sel {
+                self.cancel_ocr();
+            }
         }
 
         let phase = self.session.get_untracked().phase();
@@ -131,6 +164,7 @@ impl OverlayController {
                 // Allow clicking an existing annotation to select/move it.
                 let hit = self.annotations.get_untracked().hit_test(pt, 6.0);
                 if let Some((idx, handle)) = hit {
+                    self.reset_nudge_coalesce();
                     self.selected_annotation.set(Some(idx));
                     self.editing_drag.set(Some(EditingAnnotationDrag {
                         index: idx,
@@ -140,6 +174,7 @@ impl OverlayController {
                     }));
                     return;
                 }
+                self.reset_nudge_coalesce();
                 self.selected_annotation.set(None);
             } else if sel.rect().contains_point(pt) {
                 if tool == AnnotationTool::Text {
@@ -178,6 +213,10 @@ impl OverlayController {
         }
 
         // 3. Default: selection / Smart Snap press.
+        if !self.barcodes.get_untracked().is_empty() {
+            self.cancel_ocr();
+        }
+        self.reset_nudge_coalesce();
         self.selected_annotation.set(None);
         self.session.update(|s| s.on_pointer_down(pt));
         if self.session.get_untracked().phase() != CapturePhase::HoverSnap {
@@ -216,6 +255,7 @@ impl OverlayController {
         // 3. Commit in-progress draft annotation.
         if let Some(draft) = self.draft_shape.get_untracked() {
             self.draft_shape.set(None);
+            self.clear_draft_last_point();
             if let Some(finalized) = finalize_draft_shape(draft) {
                 self.annotations.update(|stack| stack.push(finalized));
             }
@@ -287,20 +327,40 @@ impl OverlayController {
     /// Handles pointer leaving this display window.
     pub fn on_mouse_leave(&self) {
         self.pointer_inside.set(false);
+        if self.draft_shape.get_untracked().is_none() {
+            self.set_shift_held(false);
+        }
     }
 
     /// Handles raw modifier-key transitions not covered by NSH `on_key` bindings
-    /// (specifically bare `Shift` cycling the pixel loupe color format).
+    /// (tracking `Shift` for shape constraints and cycling the pixel loupe color
+    /// format when no selection is locked).
     pub fn on_key_down(&self, event: &KeyEvent) {
         if self.text_edit.get_untracked().is_some() || self.is_locked_elsewhere() {
             return;
         }
-        if event.key.as_ref() == "Shift"
-            && !event.repeat
-            && self.session.get_untracked().selection().is_none()
-        {
+        let is_shift_key = event.key.as_ref() == "Shift";
+        self.set_shift_held(event.modifiers.shift || is_shift_key);
+        if is_shift_key && !event.repeat && self.session.get_untracked().selection().is_none() {
             self.cycle_color_format();
         }
+    }
+
+    /// Handles raw modifier-key release transitions (releasing `Shift` while
+    /// drawing restores unconstrained geometry immediately).
+    ///
+    /// Always clears `shift_held` when `Shift` is released, even if inline text
+    /// editing is active or another display holds the interaction lock.
+    pub fn on_key_up(&self, event: &KeyEvent) {
+        let is_shift_release = event.key.as_ref() == "Shift" || !event.modifiers.shift;
+        if is_shift_release {
+            self.set_shift_held(false);
+            return;
+        }
+        if self.text_edit.get_untracked().is_some() || self.is_locked_elsewhere() {
+            return;
+        }
+        self.set_shift_held(event.modifiers.shift);
     }
 
     /// Handles `Enter` / `Return` across Record, OCR, and Screenshot modes.
@@ -403,13 +463,16 @@ impl OverlayController {
             self.cancel_text_edit();
             return;
         }
-        if !matches!(self.ocr.get_untracked(), OcrUiState::Idle) {
+        if !matches!(self.ocr.get_untracked(), OcrUiState::Idle)
+            || !self.barcodes.get_untracked().is_empty()
+        {
             self.cancel_ocr();
             return;
         }
         if self.active_tool.get_untracked() != AnnotationTool::Select {
             self.active_tool.set(AnnotationTool::Select);
             self.draft_shape.set(None);
+            self.clear_draft_last_point();
             return;
         }
         self.bridge.close_overlay();
@@ -495,24 +558,70 @@ impl OverlayController {
     }
 
     fn update_draft_shape(&self, pt: LogicalPoint) {
+        if let Ok(mut guard) = self.draft_last_point.lock() {
+            *guard = Some(pt);
+        }
+        let shift = self.shift_held.get_untracked();
         self.draft_shape.update(|slot| {
             let Some(shape) = slot else {
                 return;
             };
             match shape {
-                AnnotationShape::Rectangle { rect, .. }
-                | AnnotationShape::Ellipse { rect, .. }
-                | AnnotationShape::Mosaic { rect, .. }
-                | AnnotationShape::BlurRect { rect, .. }
-                | AnnotationShape::Spotlight { rect, .. } => {
+                AnnotationShape::Rectangle { rect, .. } => {
                     let origin = LogicalPoint::new(rect.x, rect.y);
+                    let end = if shift {
+                        constrain_shape_end(AnnotationTool::Rectangle, origin, pt)
+                    } else {
+                        pt
+                    };
                     // Preserve original press anchor when dragging left/up by storing
                     // signed width/height during draft, normalized on finalize.
-                    rect.width = pt.x - origin.x;
-                    rect.height = pt.y - origin.y;
+                    rect.width = end.x - origin.x;
+                    rect.height = end.y - origin.y;
                 }
-                AnnotationShape::Line { end, .. } | AnnotationShape::Arrow { end, .. } => {
-                    *end = pt;
+                AnnotationShape::Ellipse { rect, .. } => {
+                    let origin = LogicalPoint::new(rect.x, rect.y);
+                    let end = if shift {
+                        constrain_shape_end(AnnotationTool::Ellipse, origin, pt)
+                    } else {
+                        pt
+                    };
+                    rect.width = end.x - origin.x;
+                    rect.height = end.y - origin.y;
+                }
+                AnnotationShape::Mosaic { rect, .. } | AnnotationShape::BlurRect { rect, .. } => {
+                    let origin = LogicalPoint::new(rect.x, rect.y);
+                    let end = if shift {
+                        constrain_shape_end(AnnotationTool::Mosaic, origin, pt)
+                    } else {
+                        pt
+                    };
+                    rect.width = end.x - origin.x;
+                    rect.height = end.y - origin.y;
+                }
+                AnnotationShape::Spotlight { rect, .. } => {
+                    let origin = LogicalPoint::new(rect.x, rect.y);
+                    let end = if shift {
+                        constrain_shape_end(AnnotationTool::Spotlight, origin, pt)
+                    } else {
+                        pt
+                    };
+                    rect.width = end.x - origin.x;
+                    rect.height = end.y - origin.y;
+                }
+                AnnotationShape::Line { start, end, .. } => {
+                    *end = if shift {
+                        constrain_shape_end(AnnotationTool::Line, *start, pt)
+                    } else {
+                        pt
+                    };
+                }
+                AnnotationShape::Arrow { start, end, .. } => {
+                    *end = if shift {
+                        constrain_shape_end(AnnotationTool::Arrow, *start, pt)
+                    } else {
+                        pt
+                    };
                 }
                 AnnotationShape::Freehand { points, .. }
                 | AnnotationShape::Highlighter { points, .. }

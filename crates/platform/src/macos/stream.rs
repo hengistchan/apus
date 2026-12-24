@@ -25,8 +25,8 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutput,
-    SCStreamOutputType,
+    SCCaptureResolutionType, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamDelegate,
+    SCStreamOutput, SCStreamOutputType,
 };
 
 use crate::error::PlatformError;
@@ -78,6 +78,23 @@ define_class!(
             });
         }
     }
+
+    // SAFETY: `SCStreamDelegate::stream:didStopWithError:` may fire on an
+    // arbitrary ScreenCaptureKit queue; only touches `AtomicBool` and logs.
+    unsafe impl SCStreamDelegate for StreamOutputDelegate {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stream_did_stop_with_error(&self, _stream: &SCStream, error: &NSError) {
+            objc2::rc::autoreleasepool(|_| {
+                let msg = error.localizedDescription().to_string();
+                tracing::error!(
+                    target: "apus::scroll",
+                    error = %msg,
+                    "scroll SCStream stopped unexpectedly with error"
+                );
+                self.ivars().stopped.store(true, Ordering::SeqCst);
+            });
+        }
+    }
 );
 
 impl StreamOutputDelegate {
@@ -104,12 +121,12 @@ pub struct MacRegionStream {
 unsafe impl Send for MacRegionStream {}
 
 impl MacRegionStream {
-    /// Starts a live `SCStream` scoped to `phys_rect` on `display` at native
-    /// resolution (30fps, cursor hidden — ideal for Scroll Capture).
-    pub(crate) fn start(
+    /// Starts a scroll-capture stream in the same color space as screenshots.
+    pub(crate) fn start_with_color_profile(
         filter: &SCContentFilter,
         phys_rect: PhysicalRect,
         scale_factor: f64,
+        use_display_p3: bool,
     ) -> Result<Self, PlatformError> {
         Self::start_configured(
             filter,
@@ -118,6 +135,7 @@ impl MacRegionStream {
             PhysicalSize::new(phys_rect.width, phys_rect.height),
             30,
             false,
+            use_display_p3,
         )
     }
 
@@ -133,6 +151,7 @@ impl MacRegionStream {
         output_size: PhysicalSize,
         fps: u32,
         shows_cursor: bool,
+        use_display_p3: bool,
     ) -> Result<Self, PlatformError> {
         if phys_rect.width == 0
             || phys_rect.height == 0
@@ -157,7 +176,7 @@ impl MacRegionStream {
         let needs_scale =
             output_size.width != phys_rect.width || output_size.height != phys_rect.height;
 
-        let (tx, rx) = mpsc::sync_channel::<RawBgraSample>(3);
+        let (tx, rx) = mpsc::sync_channel::<RawBgraSample>(1);
         let stopped = Arc::new(AtomicBool::new(false));
         let output = StreamOutputDelegate::new(tx, Arc::clone(&stopped));
 
@@ -177,15 +196,21 @@ impl MacRegionStream {
                 flags: CMTimeFlags::Valid,
                 epoch: 0,
             });
-            config.setQueueDepth(5);
+            config.setQueueDepth(3);
             config.setShowsCursor(shows_cursor);
-            config.setColorSpaceName(kCGColorSpaceSRGB);
+            config.setColorSpaceName(if use_display_p3 {
+                objc2_core_graphics::kCGColorSpaceDisplayP3
+            } else {
+                kCGColorSpaceSRGB
+            });
 
+            let delegate_proto: &ProtocolObject<dyn SCStreamDelegate> =
+                ProtocolObject::from_ref(&*output);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 filter,
                 &config,
-                None,
+                Some(delegate_proto),
             );
             let queue = DispatchQueue::new("com.apus.scroll-stream", DispatchQueueAttr::SERIAL);
             let proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
@@ -256,6 +281,10 @@ impl MacRegionStream {
 }
 
 impl RegionFrameStream for MacRegionStream {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
     fn recv_timeout(&self, timeout: Duration) -> Option<RgbaImageData> {
         if self.stopped.load(Ordering::Relaxed) {
             return None;

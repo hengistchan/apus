@@ -472,6 +472,30 @@ fn preview_for_viewport_keeps_tall_scroll_aspect_and_width_legible() {
 }
 
 #[test]
+fn wide_tail_preview_downsamples_to_viewport_width() {
+    let width = 2560_u32;
+    let frame_h = 400_u32;
+    let doc = synthetic_tall_page(width, 1200);
+    let mut stitcher = ScrollStitcher::new(&slice_frame(&doc, width, 0, frame_h));
+    for i in 1..=4_u32 {
+        let next = slice_frame(&doc, width, i * 160, frame_h);
+        let _ = stitcher.append_frame(&next);
+    }
+    let preview = stitcher.tail_preview_for_viewport(640, 360);
+    assert_eq!(preview.size.width, 640);
+    assert!(preview.size.height <= 360);
+    assert_eq!(
+        preview.rgba.len(),
+        preview.size.width as usize * preview.size.height as usize * 4
+    );
+    // The live well must still show the newest bottom rows, not a stale top crop.
+    let last = preview_pixel(&preview, 0, preview.size.height - 1);
+    let expected = page_pixel(&doc, width, stitcher.size().height - 1, 0);
+    assert_eq!(last[3], 255);
+    assert_eq!(expected[3], 255);
+}
+
+#[test]
 fn upward_scroll_updates_tail_preview_with_top_edge() {
     let width = 320;
     let frame_h = 160;
@@ -512,4 +536,139 @@ fn upward_scroll_updates_tail_preview_with_top_edge() {
     ));
     let down_preview = stitcher.tail_preview_for_viewport(320, frame_h);
     assert_eq!(down_preview.rgba, down2.rgba);
+}
+
+#[test]
+fn consecutive_upward_scrolls_preserve_sticky_header_once() {
+    let w = 120_u32;
+    let body_h = 360_u32;
+    let header_h = 24_u32;
+    let frame_h = 160_u32;
+    let body = synthetic_tall_page(w, body_h);
+
+    let frame_with_header = |body_y: u32| -> RgbaImageData {
+        let mut rgba = Vec::with_capacity(w as usize * frame_h as usize * 4);
+        // Textured sticky header (high horizontal contrast so `sticky_header_h` detects it).
+        for y in 0..header_h {
+            for x in 0..w {
+                let dark = (x / 6 + y / 4) % 2 == 0;
+                let v = if dark { 20_u8 } else { 220_u8 };
+                rgba.extend_from_slice(&[v, v.wrapping_add(15), 140, 255]);
+            }
+        }
+        let body_rows = frame_h - header_h;
+        let row_bytes = w as usize * 4;
+        let start = body_y as usize * row_bytes;
+        let end = start + body_rows as usize * row_bytes;
+        rgba.extend_from_slice(&body[start..end]);
+        RgbaImageData {
+            size: PhysicalSize::new(w, frame_h),
+            rgba,
+        }
+    };
+
+    let f0 = frame_with_header(120);
+    let f1 = frame_with_header(70);
+    let f2 = frame_with_header(20);
+
+    let mut stitcher = ScrollStitcher::new(&f0);
+    assert_eq!(
+        stitcher.append_frame(&f1),
+        ScrollAppendOutcome::Stitched {
+            added_rows: 50,
+            total_height: 210,
+        }
+    );
+    assert_eq!(
+        stitcher.append_frame(&f2),
+        ScrollAppendOutcome::Stitched {
+            added_rows: 50,
+            total_height: 260,
+        }
+    );
+    assert!(stitcher.is_last_edge_top());
+
+    let out = stitcher.into_image();
+    assert_eq!(out.size, PhysicalSize::new(w, 260));
+    let row_bytes = w as usize * 4;
+    // Sticky header appears at the very top (0..header_h).
+    assert_eq!(
+        &out.rgba[..header_h as usize * row_bytes],
+        &f2.rgba[..header_h as usize * row_bytes]
+    );
+    // Body rows right after the sticky header must match `body[20..]` with zero
+    // duplicated sticky header rows stamped into the body.
+    assert_eq!(
+        &out.rgba[header_h as usize * row_bytes..],
+        &body[20 * row_bytes..(20 + 260 - header_h as usize) * row_bytes]
+    );
+}
+
+#[test]
+fn fast_upward_scroll_beyond_old_margin_limit_stitches_cleanly() {
+    let w = 120_u32;
+    let frame_h = 200_u32;
+    // Use coprime moduli so the image is non-periodic over 420 rows (avoiding
+    // exact alias matches like `251 - 164 = 87` on `synthetic_tall_page`).
+    let mut doc = Vec::with_capacity(w as usize * 420 * 4);
+    for y in 0..420_u32 {
+        let r = ((y * 7) % 251) as u8;
+        let g = ((y * 13 + 40) % 241) as u8;
+        let b = ((y * 19 + 90) % 239) as u8;
+        for x in 0..w {
+            let dx = (x % 17) as u8;
+            doc.extend_from_slice(&[r.wrapping_add(dx), g, b, 255]);
+        }
+    }
+
+    // Jump upward by 164px (82% of frame height). Previously `margin_y = frame_h / 8`
+    // reduced usable overlap to 75%, causing a permanent Mismatch stall.
+    let f0 = slice_frame(&doc, w, 180, frame_h);
+    let f1 = slice_frame(&doc, w, 16, frame_h);
+
+    let mut stitcher = ScrollStitcher::new(&f0);
+    assert_eq!(
+        stitcher.append_frame(&f1),
+        ScrollAppendOutcome::Stitched {
+            added_rows: 164,
+            total_height: 364,
+        }
+    );
+    assert!(stitcher.is_last_edge_top());
+    let out = stitcher.into_image();
+    assert_eq!(out.size, PhysicalSize::new(w, 364));
+    assert_eq!(out.rgba, doc[(16 * w as usize * 4)..(380 * w as usize * 4)]);
+}
+
+fn assert_periodic_document_scroll_appends_exact_steps(width: u32) {
+    let page_h = 2400_u32;
+    let frame_h = 800_u32;
+    let step = 80_u32;
+    let frames = 11_u32;
+    let doc = synthetic_document_page(width, page_h.max(frame_h + frames * step));
+    let mut stitcher = ScrollStitcher::new(&slice_frame(&doc, width, 0, frame_h));
+
+    for i in 1..=frames {
+        let outcome = stitcher.append_frame(&slice_frame(&doc, width, i * step, frame_h));
+        assert_eq!(
+            outcome,
+            ScrollAppendOutcome::Stitched {
+                added_rows: step,
+                total_height: frame_h + i * step,
+            },
+            "{width}-wide periodic document frame {i} must stitch exactly {step} rows, got {outcome:?}"
+        );
+    }
+
+    let expected_h = frame_h + frames * step;
+    let out = stitcher.into_image();
+    assert_eq!(out.size, PhysicalSize::new(width, expected_h));
+    assert_eq!(out.rgba, doc[..(expected_h as usize * width as usize * 4)]);
+}
+
+#[test]
+fn periodic_document_scroll_appends_exact_step_rows_at_common_widths() {
+    for width in [400_u32, 1280, 1440] {
+        assert_periodic_document_scroll_appends_exact_steps(width);
+    }
 }

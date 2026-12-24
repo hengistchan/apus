@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds a release macOS .app bundle for Apus (menu-bar-only LSUIElement app,
-# powered by NSH v0.10.0) at target/bundle/Apus.app. Keeps bundle metadata
+# powered by NSH v0.11.0) at target/bundle/Apus.app. Keeps bundle metadata
 # aligned with `nsh.json` (`com.apus.app`, macOS 15.0+, accessory activation
 # policy) while adding macOS TCC usage descriptions and cross-arch CI support.
 # (Local developers can also explore `nsh package --target macos`; this script
@@ -86,6 +86,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <string>Apus optionally uses Accessibility permission for fine-grained UI-element Smart Snap.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Apus optionally uses the Microphone when you enable microphone audio during screen recording.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.apus.app</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>apus</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF

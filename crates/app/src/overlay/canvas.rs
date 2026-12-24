@@ -176,13 +176,15 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
     if show_loupe {
         p = paint_pixel_loupe(
             p,
-            session.cursor(),
-            session.cursor_physical(),
-            LogicalSize::new(display_w, display_h),
-            ctrl.safe_area_insets(),
-            &ctrl.rgba_backdrop,
-            ctrl.pixel_size,
-            color_format,
+            PixelLoupeParams {
+                cursor: session.cursor(),
+                cursor_phys: session.cursor_physical(),
+                display_size: LogicalSize::new(display_w, display_h),
+                safe_area: ctrl.safe_area_insets(),
+                rgba_backdrop: &ctrl.rgba_backdrop,
+                pixel_size: ctrl.pixel_size,
+                color_format,
+            },
         );
     }
 
@@ -736,17 +738,26 @@ fn paint_ocr_layer(mut p: Painter, layer: &OcrLayerState) -> Painter {
     p.restore()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_pixel_loupe(
-    mut p: Painter,
+struct PixelLoupeParams<'a> {
     cursor: LogicalPoint,
     cursor_phys: PhysicalPoint,
     display_size: LogicalSize,
     safe_area: SafeAreaInsets,
-    rgba_backdrop: &[u8],
+    rgba_backdrop: &'a [u8],
     pixel_size: PhysicalSize,
     color_format: ColorFormat,
-) -> Painter {
+}
+
+fn paint_pixel_loupe(mut p: Painter, params: PixelLoupeParams<'_>) -> Painter {
+    let PixelLoupeParams {
+        cursor,
+        cursor_phys,
+        display_size,
+        safe_area,
+        rgba_backdrop,
+        pixel_size,
+        color_format,
+    } = params;
     let layout = compute_loupe_layout_with_insets(
         cursor,
         display_size,

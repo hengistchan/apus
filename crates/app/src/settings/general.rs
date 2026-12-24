@@ -1,14 +1,18 @@
 //! General Preferences tab: hotkeys, save destination, appearance, language,
 //! Launch at Login, diagnostics, and Signed In-App Updater.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 use apus_core::settings::{
-    CaptureColorProfile, Hotkey, LanguagePreference, SaveLocation, ThemePreference,
+    CaptureColorProfile, Hotkey, ImageExportFormat, LanguagePreference, SaveLocation,
+    ThemePreference, format_filename,
 };
 use apus_platform::UpdateProgress;
 use nsh_base::button;
 use nsh_core::prelude::{
-    AnyElement, ComponentBuilder, IntoElement, ParentElement, Signal, Styled, dynamic, px, text,
-    view, when,
+    AnyElement, ComponentBuilder, Interactive, IntoElement, ParentElement, Signal, Styled, dynamic,
+    px, text, view, when,
 };
 
 use crate::diagnostics;
@@ -22,6 +26,16 @@ use super::ui::{
     PrefsPalette, caption_text, external_link, form_row, keycap, outline_button,
     outline_icon_button, primary_button, segment_button, styled_switch, svg_icon,
 };
+
+/// Supported JPEG/WebP quality preset tiers in Preferences.
+const QUALITY_PRESETS: [u8; 4] = [65, 85, 95, 100];
+
+/// Preset filename templates exposed as quick-pick buttons in Preferences.
+const FILENAME_PRESETS: [(&str, &str); 3] = [
+    ("datetime", "{prefix}-{date}-{time}"),
+    ("compact", "{prefix}-{date}_{time}"),
+    ("unix", "{prefix}-{unix}"),
+];
 
 /// Renders the General Preferences tab reactively.
 pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
@@ -54,6 +68,20 @@ pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
         );
 
         let save_row = render_save_location_row(state.clone(), &current, t);
+        let format_row =
+            render_save_format_row(state.clone(), current.save_format, current.jpeg_quality, t);
+        let filename_row = render_filename_template_row(
+            state.clone(),
+            &current.filename_template,
+            current.save_format,
+            t,
+        );
+        let notify_row =
+            render_save_notifications_row(state.clone(), current.save_notifications, t);
+        let countdown_row =
+            render_recording_countdown_row(state.clone(), current.recording_countdown_secs, t);
+        let rec_defaults_row =
+            render_recording_defaults_row(state.clone(), current.recording_options, t);
         let color_row = render_color_profile_row(state.clone(), current.color_profile, t);
         let theme_row = render_theme_row(state.clone(), current.theme, t);
         let lang_row = render_language_row(state.clone(), current.language, t);
@@ -107,6 +135,31 @@ pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
             .child(form_row(
                 format!("{}{}", t.save_location, t.colon),
                 save_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.save_format_label, t.colon),
+                format_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.filename_template_label, t.colon),
+                filename_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.save_notifications_label, t.colon),
+                notify_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.rec_countdown_label, t.colon),
+                countdown_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.rec_defaults_label, t.colon),
+                rec_defaults_row,
                 theme_sig,
             ))
             .child(form_row(
@@ -366,6 +419,301 @@ fn render_color_profile_row(
         .into_element()
 }
 
+fn render_save_format_row(
+    state: PrefsState,
+    current_format: ImageExportFormat,
+    current_quality: u8,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref_signal();
+    let mut formats = view().flex_row().items_center().gap(px(6.0)).flex_wrap();
+    for &fmt in ImageExportFormat::all() {
+        let state_f = state.clone();
+        formats = formats.child(segment_button(
+            format!("save-format-{}", fmt.id()),
+            fmt.label(),
+            current_format == fmt,
+            theme_sig,
+            move || state_f.select_save_format(fmt),
+        ));
+    }
+
+    let mut col = view()
+        .w_full()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(formats);
+
+    if matches!(
+        current_format,
+        ImageExportFormat::Jpeg | ImageExportFormat::Webp
+    ) {
+        let mut qualities = view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_wrap()
+            .child(caption_text(
+                format!("{}{}", t.image_quality_label, t.colon),
+                theme_sig,
+            ));
+        for q in QUALITY_PRESETS {
+            let state_q = state.clone();
+            let label = if q == 100 && current_format == ImageExportFormat::Webp {
+                format!("100 · {}", t.image_quality_lossless)
+            } else {
+                q.to_string()
+            };
+            qualities = qualities.child(segment_button(
+                format!("image-quality-{q}"),
+                label,
+                current_quality == q,
+                theme_sig,
+                move || state_q.select_jpeg_quality(q),
+            ));
+        }
+        col = col.child(qualities);
+    }
+
+    col.child(caption_text(t.save_format_desc, theme_sig))
+        .into_element()
+}
+
+fn render_filename_template_row(
+    state: PrefsState,
+    current_template: &str,
+    save_format: ImageExportFormat,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref_signal();
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let preview = format_filename(
+        current_template,
+        "Apus",
+        save_format.extension(),
+        unix_secs,
+        crate::bridge::local_utc_offset_secs(),
+    );
+
+    let mut presets = view().flex_row().items_center().gap(px(6.0)).flex_wrap();
+    for (id, template) in FILENAME_PRESETS {
+        let label = match id {
+            "datetime" => t.filename_preset_datetime,
+            "compact" => t.filename_preset_compact,
+            _ => t.filename_preset_unix,
+        };
+        let state_t = state.clone();
+        presets = presets.child(segment_button(
+            format!("filename-template-{id}"),
+            label,
+            current_template == template,
+            theme_sig,
+            move || state_t.select_filename_template(template),
+        ));
+    }
+
+    view()
+        .w_full()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(presets)
+        .child(
+            view()
+                .test_id("filename-template-preview")
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded_md()
+                .border_1()
+                .border_color(move || PrefsPalette::resolve(theme_sig.get()).border)
+                .bg(move || PrefsPalette::resolve(theme_sig.get()).muted)
+                .child(
+                    text(format!("{}{} {preview}", t.filename_preview_label, t.colon))
+                        .text_xs()
+                        .text_color(move || PrefsPalette::resolve(theme_sig.get()).foreground),
+                ),
+        )
+        .child(caption_text(t.filename_template_desc, theme_sig))
+        .into_element()
+}
+
+fn render_save_notifications_row(
+    state: PrefsState,
+    enabled: bool,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref_signal();
+    let state_toggle = state.clone();
+    view()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(styled_switch(
+            "save-notifications-switch",
+            enabled,
+            t.save_notifications_label,
+            theme_sig,
+            move |checked| {
+                state_toggle.toggle_save_notifications(checked);
+                if checked {
+                    state_toggle.bridge.request_notifications_if_default();
+                }
+            },
+        ))
+        .child(caption_text(t.save_notifications_desc, theme_sig))
+        .into_element()
+}
+
+fn render_recording_countdown_row(
+    state: PrefsState,
+    current_secs: u8,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref_signal();
+    let state_off = state.clone();
+    let state_3s = state;
+    view()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(segment_button(
+                    "rec-countdown-0".to_string(),
+                    t.rec_countdown_off,
+                    current_secs == 0,
+                    theme_sig,
+                    move || state_off.select_recording_countdown(0),
+                ))
+                .child(segment_button(
+                    "rec-countdown-3".to_string(),
+                    t.rec_countdown_3s,
+                    current_secs >= 3,
+                    theme_sig,
+                    move || state_3s.select_recording_countdown(3),
+                )),
+        )
+        .child(caption_text(t.rec_countdown_desc, theme_sig))
+        .into_element()
+}
+
+fn render_recording_defaults_row(
+    state: PrefsState,
+    options: RecordingOptions,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref_signal();
+    let state_mp4 = state.clone();
+    let state_gif = state.clone();
+    let state_clicks = state.clone();
+    let state_keys = state.clone();
+
+    let mut selectors = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .flex_wrap()
+        .child(segment_button(
+            "rec-default-format-mp4".to_string(),
+            RecordingFormat::Mp4.label(),
+            options.format == RecordingFormat::Mp4,
+            theme_sig,
+            move || state_mp4.select_recording_default_format(RecordingFormat::Mp4),
+        ))
+        .child(segment_button(
+            "rec-default-format-gif".to_string(),
+            RecordingFormat::Gif.label(),
+            options.format == RecordingFormat::Gif,
+            theme_sig,
+            move || state_gif.select_recording_default_format(RecordingFormat::Gif),
+        ));
+
+    if options.format == RecordingFormat::Mp4 {
+        let state_h264 = state.clone();
+        let state_hevc = state;
+        selectors = selectors
+            .child(
+                view()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(2.0))
+                    .bg(move || PrefsPalette::resolve(theme_sig.get()).border),
+            )
+            .child(segment_button(
+                "rec-default-codec-h264".to_string(),
+                VideoCodec::H264.label(),
+                options.codec == VideoCodec::H264,
+                theme_sig,
+                move || state_h264.select_recording_default_codec(VideoCodec::H264),
+            ))
+            .child(segment_button(
+                "rec-default-codec-hevc".to_string(),
+                VideoCodec::Hevc.label(),
+                options.codec == VideoCodec::Hevc,
+                theme_sig,
+                move || state_hevc.select_recording_default_codec(VideoCodec::Hevc),
+            ));
+    }
+
+    let toggles = view()
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .flex_wrap()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(styled_switch(
+                    "rec-default-clicks-switch",
+                    options.show_click_highlight,
+                    t.rec_click_highlight,
+                    theme_sig,
+                    move |checked| state_clicks.toggle_recording_default_clicks(checked),
+                ))
+                .child(
+                    text(t.rec_click_highlight)
+                        .text_xs()
+                        .text_color(move || PrefsPalette::resolve(theme_sig.get()).foreground),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(styled_switch(
+                    "rec-default-keys-switch",
+                    options.show_keystrokes,
+                    t.rec_keystrokes,
+                    theme_sig,
+                    move |checked| state_keys.toggle_recording_default_keystrokes(checked),
+                ))
+                .child(
+                    text(t.rec_keystrokes)
+                        .text_xs()
+                        .text_color(move || PrefsPalette::resolve(theme_sig.get()).foreground),
+                ),
+        );
+
+    view()
+        .w_full()
+        .flex_col()
+        .items_start()
+        .gap(px(8.0))
+        .child(selectors)
+        .child(toggles)
+        .child(caption_text(t.rec_defaults_desc, theme_sig))
+        .into_element()
+}
+
 fn render_theme_row(
     state: PrefsState,
     current_theme: ThemePreference,
@@ -622,4 +970,79 @@ fn render_updates_row(state: PrefsState, t: &'static Strings) -> AnyElement {
 
         row.into_element()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apus_core::settings::{AppSettings, LanguagePreference};
+    use nsh_core::prelude::{Component, NoEvent, Scope};
+    use nsh_engine::EngineConfig;
+
+    use crate::bridge::AppBridge;
+    use crate::settings::preferences_content;
+
+    struct GeneralPrefsFixture;
+
+    impl Component for GeneralPrefsFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let bridge = AppBridge::headless(AppSettings {
+                language: LanguagePreference::English,
+                ..AppSettings::default()
+            });
+            preferences_content(bridge)
+        }
+    }
+
+    #[test]
+    fn headless_general_settings_updates_export_filename_notifications_and_recording_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = EngineConfig::new(nsh_testing::windowed_root::<GeneralPrefsFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        cfg.viewport = nsh_core::prelude::size(px(640.0), px(900.0));
+        let mut app = nsh_testing::Headless::start(cfg)?;
+
+        app.wait_for("id:save-format-png")?;
+        // Quality selector stays hidden for lossless PNG.
+        assert!(!app.screen().matches("id:image-quality-85")?);
+        assert!(app.screen().matches("id:filename-template-preview")?);
+
+        // Switching to JPEG reveals quality preset selector.
+        app.press("id:save-format-jpeg")?;
+        app.wait_for("id:image-quality-85")?;
+        app.press("id:image-quality-95")?;
+        app.wait_for("text:/\\.jpg/")?;
+
+        // Switching to WebP shows lossless label for 100 and updates preview extension.
+        app.press("id:save-format-webp")?;
+        app.wait_for("100 · Lossless")?;
+        app.wait_for("text:/\\.webp/")?;
+
+        // Filename preset selector updates live preview.
+        app.press("id:filename-template-compact")?;
+        app.wait_for("text:/Apus-\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}\\.webp/")?;
+        app.press("id:filename-template-unix")?;
+        app.wait_for("text:/Apus-\\d+\\.webp/")?;
+
+        // Toggle save notifications & countdown.
+        app.press("id:save-notifications-switch")?;
+        app.press("id:rec-countdown-3")?;
+        app.settle();
+
+        // Recording defaults: codec visible for MP4, hidden for GIF.
+        assert!(app.screen().matches("id:rec-default-codec-h264")?);
+        app.press("id:rec-default-codec-hevc")?;
+        app.press("id:rec-default-clicks-switch")?;
+        app.press("id:rec-default-keys-switch")?;
+        app.settle();
+        app.press("id:rec-default-format-gif")?;
+        app.settle();
+        assert!(!app.screen().matches("id:rec-default-codec-h264")?);
+
+        Ok(())
+    }
 }

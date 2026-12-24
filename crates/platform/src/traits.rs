@@ -78,6 +78,11 @@ pub trait RegionFrameStream: Send {
     /// returning `None` on timeout or after the stream has stopped.
     fn recv_timeout(&self, timeout: std::time::Duration) -> Option<RgbaImageData>;
 
+    /// Returns `true` after the underlying capture stream has stopped or failed.
+    fn is_stopped(&self) -> bool {
+        false
+    }
+
     /// Stops the underlying OS capture stream and releases system resources.
     fn stop(&self);
 }
@@ -172,6 +177,31 @@ pub trait ActiveRecording: Send {
 
     /// Stops recording and deletes any partial output file.
     fn cancel(self: Box<Self>);
+
+    /// Pauses capturing new frames and audio into this recording session.
+    ///
+    /// Implementations should shift post-resume sample timestamps so paused
+    /// intervals do not introduce frozen gaps or A/V drift in the output file.
+    fn pause(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unimplemented("recording pause"))
+    }
+
+    /// Resumes a paused recording session.
+    fn resume(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unimplemented("recording resume"))
+    }
+
+    /// Returns `true` if this recording session is currently paused.
+    fn is_paused(&self) -> bool {
+        false
+    }
+
+    /// Returns the most recent normalized microphone input level in `[0.0, 1.0]`.
+    ///
+    /// Returns `0.0` when microphone capture is disabled or unsupported.
+    fn mic_level(&self) -> f32 {
+        0.0
+    }
 }
 
 /// Starts hardware-accelerated MP4 or animated GIF screen recordings.
@@ -214,6 +244,18 @@ pub struct OcrBlock {
     pub confidence: f32,
 }
 
+/// A QR code or barcode detected by [`OcrEngine::detect_barcodes_rgba`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarcodeDetection {
+    /// Decoded UTF-8 payload string.
+    pub payload: String,
+    /// Symbology identifier (e.g. `"QR"`, `"EAN13"`, `"Code128"`).
+    pub kind: String,
+    /// Normalized bounding box in `[0.0, 1.0]` relative to the cropped image
+    /// (top-left origin, Y downward).
+    pub normalized_bounds: LogicalRect,
+}
+
 /// Offline OCR engine (e.g. Apple Vision `VNRecognizeTextRequest` on macOS).
 pub trait OcrEngine: Send + Sync {
     /// Recognizes text in an RGBA8 image buffer.
@@ -222,6 +264,15 @@ pub trait OcrEngine: Send + Sync {
         rgba: &[u8],
         size: PhysicalSize,
     ) -> Result<Vec<OcrBlock>, PlatformError>;
+
+    /// Detects QR codes and barcodes in an RGBA8 image buffer.
+    fn detect_barcodes_rgba(
+        &self,
+        _rgba: &[u8],
+        _size: PhysicalSize,
+    ) -> Result<Vec<BarcodeDetection>, PlatformError> {
+        Ok(Vec::new())
+    }
 
     /// Optionally prewarms neural OCR models/lexicons in the background at
     /// app startup so the first user OCR request avoids cold-start latency.
@@ -239,6 +290,18 @@ pub trait TextRasterizer: Send + Sync {
         scale_factor: f64,
         annotations: &[AnnotationShape],
     ) -> Result<(), PlatformError>;
+}
+
+/// RGBA clipboard image plus optional backing scale from DPI metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipboardImage {
+    /// Native pixel dimensions of [`Self::rgba`].
+    pub size: PhysicalSize,
+    /// Tightly packed RGBA8 pixels.
+    pub rgba: Vec<u8>,
+    /// Backing scale from PNG `pHYs` or TIFF point size, if the payload
+    /// carries DPI metadata (`2.0` for a Retina screenshot).
+    pub scale_factor: Option<f64>,
 }
 
 /// Writes captured images and recognized text to the OS clipboard.
@@ -276,6 +339,26 @@ pub trait ClipboardProvider: Send + Sync {
     /// clipboard so it can be pasted directly into Finder, chat apps, or PRs.
     fn write_file_url(&self, _path: &std::path::Path) -> Result<(), PlatformError> {
         Err(PlatformError::Unimplemented("clipboard file URL"))
+    }
+
+    /// Reads an RGBA8 image from the system clipboard, if one is present.
+    fn read_image_rgba(&self) -> Result<Option<(PhysicalSize, Vec<u8>)>, PlatformError> {
+        Err(PlatformError::Unimplemented("clipboard image read"))
+    }
+
+    /// Reads a clipboard image together with optional DPI / backing-scale
+    /// metadata. Default implementation wraps [`Self::read_image_rgba`].
+    fn read_clipboard_image(&self) -> Result<Option<ClipboardImage>, PlatformError> {
+        Ok(self.read_image_rgba()?.map(|(size, rgba)| ClipboardImage {
+            size,
+            rgba,
+            scale_factor: None,
+        }))
+    }
+
+    /// Reads UTF-8 plain text from the system clipboard, if present.
+    fn read_text(&self) -> Result<Option<String>, PlatformError> {
+        Err(PlatformError::Unimplemented("clipboard text read"))
     }
 }
 

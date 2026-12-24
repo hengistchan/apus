@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apus_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
-use apus_core::ocr::{NormalizedTextBlock, OcrLayerState};
+use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState};
 use apus_core::pin::PinState;
-use apus_core::settings::ResolvedLanguage;
-use nsh_core::desktop::WindowFrame;
+use apus_core::settings::{ImageExportFormat, ResolvedLanguage};
+use apus_platform::BarcodeDetection;
+use nsh_core::desktop::{WindowAttributes, WindowFrame, WindowPointerEvents};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::WindowRef;
 use nsh_core::prelude::{
@@ -18,8 +19,40 @@ use super::{
     DOUBLE_CLICK_ARM_MS, LIFECYCLE_SETTLE_MS, MAX_PIN_GPU_DIM, MIPMAP_MIN_DIM_PX,
     TOAST_AUTO_DISMISS_MS, ZOOM_SYNC_GRACE,
 };
-use crate::bridge::{AppBridge, PinEntry, timestamp_filename};
+use crate::bridge::{AppBridge, PinEntry};
 use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, strings};
+
+/// Returns the trimmed canonical `https://` payload when `barcode` is safe and
+/// supported by `apus_platform::open_url_in_browser`, or `None` otherwise.
+pub(super) fn openable_barcode_url(barcode: &DetectedBarcode) -> Option<String> {
+    let trimmed = barcode.payload.trim();
+    apus_core::ocr::is_safe_https_url(trimmed).then(|| trimmed.to_string())
+}
+
+fn save_dialog_filter(format: ImageExportFormat) -> (&'static str, &'static [&'static str]) {
+    match format {
+        ImageExportFormat::Png => ("PNG Image", &["png"]),
+        ImageExportFormat::Jpeg => ("JPEG Image", &["jpg", "jpeg"]),
+        ImageExportFormat::Webp => ("WebP Image", &["webp"]),
+    }
+}
+
+fn resolve_save_format_for_path(
+    path: &std::path::Path,
+    default_format: ImageExportFormat,
+) -> ImageExportFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => ImageExportFormat::Jpeg,
+        Some("webp") => ImageExportFormat::Webp,
+        Some("png") => ImageExportFormat::Png,
+        _ => default_format,
+    }
+}
 
 /// Shared reactive controller for a single Smart Pin panel instance.
 ///
@@ -45,6 +78,13 @@ pub(crate) struct PinController {
     pub(crate) ocr_layer: Signal<Option<Arc<OcrLayerState>>>,
     pub(crate) ocr_loading: Signal<bool>,
     pub(crate) ocr_seq: Signal<u64>,
+    pub(crate) barcodes: Signal<Vec<DetectedBarcode>>,
+    /// Whether this pin passes pointer events through its image to windows
+    /// below using NSH's live `WindowPointerEvents::BoxNone` attribute.
+    ///
+    /// Only the compact unlock pill stays `PointerEvents::Auto` so users can
+    /// never trap themselves behind a click-through pin.
+    pub(crate) click_through: Signal<bool>,
     pub(crate) toast: Signal<Option<String>>,
     pub(crate) toast_seq: Signal<u64>,
     pub(crate) half_image_src: Signal<Option<ImageSrc>>,
@@ -77,6 +117,8 @@ impl PinController {
             ocr_layer: signal_with(None, SignalEquals::Never),
             ocr_loading: signal(false),
             ocr_seq: signal(0),
+            barcodes: signal(Vec::new()),
+            click_through: signal(false),
             toast: signal(None),
             toast_seq: signal(0),
             half_image_src: signal_with(None, SignalEquals::Never),
@@ -482,9 +524,15 @@ impl PinController {
 
         self.spawn_in_window(async move {
             let started = Instant::now();
-            let result = blocking(move || ocr_engine.recognize_rgba(&rgba, phys_size)).await;
+            let result = blocking(move || {
+                let text = ocr_engine.recognize_rgba(&rgba, phys_size);
+                let barcodes = ocr_engine.detect_barcodes_rgba(&rgba, phys_size);
+                (text, barcodes)
+            })
+            .await;
 
-            if ctrl.ocr_seq.get_untracked() != next_seq
+            if !ctrl.owner.is_live()
+                || ctrl.ocr_seq.get_untracked() != next_seq
                 || !ctrl.pin_state.get_untracked().is_ocr_active()
             {
                 return;
@@ -494,41 +542,70 @@ impl PinController {
             let t = strings(lang);
 
             match result {
-                Ok(Ok(blocks)) if blocks.is_empty() => {
-                    let mut s = ctrl.pin_state.get_untracked();
-                    s.set_ocr_active(false);
-                    ctrl.pin_state.set(s);
-                    ctrl.show_toast(t.pin_no_text);
-                }
-                Ok(Ok(blocks)) => {
-                    let normalized: Vec<NormalizedTextBlock> = blocks
-                        .into_iter()
-                        .map(|b| NormalizedTextBlock {
-                            text: b.text,
-                            normalized_bounds: b.normalized_bounds,
-                            confidence: b.confidence,
-                        })
-                        .collect();
-                    let cur = ctrl.live_size.get_untracked();
-                    let layer = OcrLayerState::from_blocks(
-                        &normalized,
-                        LogicalRect::new(0.0, 0.0, cur.width, cur.height),
-                    );
-                    let count = layer.len();
-                    ctrl.ocr_layer.set(Some(Arc::new(layer)));
-                    tracing::info!(
-                        blocks = count,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "Smart Pin Vision OCR complete"
-                    );
-                    ctrl.show_toast(fmt_pin_ocr_ready(lang, count));
-                }
-                Ok(Err(err)) => {
-                    tracing::error!(error = %err, "Smart Pin Vision OCR failed");
-                    let mut s = ctrl.pin_state.get_untracked();
-                    s.set_ocr_active(false);
-                    ctrl.pin_state.set(s);
-                    ctrl.show_toast(t.toast_ocr_failed);
+                Ok((text_res, barcode_res)) => {
+                    let detected_barcodes = match barcode_res {
+                        Ok(raw) => map_barcode_detections(raw),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Smart Pin Vision barcode detection failed");
+                            Vec::new()
+                        }
+                    };
+                    let has_barcodes = !detected_barcodes.is_empty();
+                    if has_barcodes {
+                        tracing::info!(
+                            count = detected_barcodes.len(),
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "Smart Pin Vision barcodes detected"
+                        );
+                        ctrl.barcodes.set(detected_barcodes);
+                    }
+
+                    match text_res {
+                        Ok(blocks) if blocks.is_empty() => {
+                            let mut s = ctrl.pin_state.get_untracked();
+                            s.set_ocr_active(false);
+                            ctrl.pin_state.set(s);
+                            if has_barcodes {
+                                ctrl.clear_toast();
+                            } else {
+                                ctrl.show_toast(t.pin_no_text);
+                            }
+                        }
+                        Ok(blocks) => {
+                            let normalized: Vec<NormalizedTextBlock> = blocks
+                                .into_iter()
+                                .map(|b| NormalizedTextBlock {
+                                    text: b.text,
+                                    normalized_bounds: b.normalized_bounds,
+                                    confidence: b.confidence,
+                                })
+                                .collect();
+                            let cur = ctrl.live_size.get_untracked();
+                            let layer = OcrLayerState::from_blocks(
+                                &normalized,
+                                LogicalRect::new(0.0, 0.0, cur.width, cur.height),
+                            );
+                            let count = layer.len();
+                            ctrl.ocr_layer.set(Some(Arc::new(layer)));
+                            tracing::info!(
+                                blocks = count,
+                                elapsed_ms = started.elapsed().as_millis(),
+                                "Smart Pin Vision OCR complete"
+                            );
+                            ctrl.show_toast(fmt_pin_ocr_ready(lang, count));
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "Smart Pin Vision OCR failed");
+                            let mut s = ctrl.pin_state.get_untracked();
+                            s.set_ocr_active(false);
+                            ctrl.pin_state.set(s);
+                            if has_barcodes {
+                                ctrl.clear_toast();
+                            } else {
+                                ctrl.show_toast(t.toast_ocr_failed);
+                            }
+                        }
+                    }
                 }
                 Err(join_err) => {
                     tracing::error!(error = %join_err, "Smart Pin OCR background task failed");
@@ -539,6 +616,81 @@ impl PinController {
                 }
             }
         });
+    }
+
+    /// Copies a detected barcode/QR payload to the clipboard and shows a toast.
+    pub(crate) fn copy_barcode(&self, payload: String) {
+        self.bridge.copy_text(payload);
+        self.show_toast(strings(self.lang()).pin_qr_copied);
+    }
+
+    /// Opens a detected barcode URL in the default browser off-thread.
+    ///
+    /// Trims whitespace and verifies canonical `https://` URL syntax matching
+    /// `apus_platform::open_url_in_browser`.
+    pub(crate) fn open_barcode_url(&self, url: String) {
+        let probe = DetectedBarcode {
+            payload: url,
+            kind: String::new(),
+            normalized_bounds: LogicalRect::new(0.0, 0.0, 0.0, 0.0),
+        };
+        let Some(trimmed_url) = openable_barcode_url(&probe) else {
+            self.show_toast(strings(self.lang()).pin_qr_open_failed);
+            return;
+        };
+        let ctrl = self.clone();
+        self.spawn_in_window(async move {
+            let res = blocking(move || apus_platform::open_url_in_browser(&trimmed_url)).await;
+            if !ctrl.owner.is_live() {
+                return;
+            }
+            if !matches!(res, Ok(Ok(()))) {
+                ctrl.show_toast(strings(ctrl.lang()).pin_qr_open_failed);
+            }
+        });
+    }
+
+    /// Hides any active barcode/QR action pill on this pin.
+    pub(crate) fn dismiss_barcodes(&self) {
+        self.barcodes.set(Vec::new());
+    }
+
+    /// Toggles safe click-through mode using NSH's live
+    /// [`WindowPointerEvents::BoxNone`] attribute.
+    pub(crate) fn toggle_click_through(&self) {
+        let next = !self.click_through.get_untracked();
+        self.set_click_through(next);
+    }
+
+    /// Enables or disables click-through mode on this floating Smart Pin panel.
+    ///
+    /// Uses `WindowPointerEvents::BoxNone` rather than `WindowPointerEvents::None`
+    /// so pointer events pass through the pinned image to windows below while the
+    /// compact unlock pill (`PointerEvents::Auto`) stays clickable and prevents
+    /// trapping the user when keyboard focus moves to another app.
+    pub(crate) fn set_click_through(&self, enabled: bool) {
+        if !self.owner.is_live() {
+            return;
+        }
+        self.click_through.set(enabled);
+        let mut attrs = WindowAttributes::default();
+        if enabled {
+            self.set_menu_pinned(false);
+            let mut s = self.pin_state.get_untracked();
+            if s.is_ocr_active() {
+                s.set_ocr_active(false);
+                self.pin_state.set(s);
+            }
+            attrs.pointer_events = Some(WindowPointerEvents::BoxNone);
+            attrs.movable = Some(false);
+            self.window_ref.set(attrs);
+            self.show_toast(strings(self.lang()).pin_click_through_on);
+        } else {
+            attrs.pointer_events = Some(WindowPointerEvents::Auto);
+            attrs.movable = Some(true);
+            self.window_ref.set(attrs);
+            self.show_toast(strings(self.lang()).pin_click_through_off);
+        }
     }
 
     /// Copies selected OCR text if OCR is active and at least one box is selected;
@@ -589,10 +741,13 @@ impl PinController {
     }
 
     /// Saves the pinned RGBA buffer directly to the configured save directory
-    /// off-thread (`Cmd+S` / Save button) and shows a confirmation toast.
+    /// off-thread (`Cmd+S` / Save button), honoring `save_format`,
+    /// `jpeg_quality`, `filename_template`, `RecentCaptureList`, and
+    /// save notifications.
     pub(crate) fn save_png_action(&self) {
         let scale = self.native_scale_factor();
-        let path = self.bridge.save_rgba_auto_png_with_scale(
+        let format = self.bridge.shared_settings.snapshot().save_format;
+        let path = self.bridge.save_rgba_auto_image(
             "Apus-Pin",
             self.pixel_size,
             scale,
@@ -601,58 +756,96 @@ impl PinController {
         let display_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| timestamp_filename("Apus-Pin", "png"));
+            .unwrap_or_else(|| {
+                self.bridge
+                    .format_capture_filename("Apus-Pin", format.extension())
+            });
         self.show_toast(display_name);
     }
 
-    /// Prompts for a PNG destination via NSH's native Save Dialog (`Shift+Cmd+S`)
+    /// Prompts for a save destination via NSH's native Save Dialog (`Shift+Cmd+S`),
+    /// honoring `save_format`, `jpeg_quality`, and `filename_template` defaults,
     /// and writes the pinned RGBA buffer off-thread.
     pub(crate) fn save_png_as_action(&self) {
-        let default_name = timestamp_filename("Apus-Pin", "png");
+        let settings = self.bridge.shared_settings.snapshot();
+        let default_format = settings.save_format;
+        let color_profile = settings.color_profile;
+        let jpeg_quality = settings.jpeg_quality;
+        let (filter_name, extensions) = save_dialog_filter(default_format);
+        let default_name = self
+            .bridge
+            .format_capture_filename("Apus-Pin", default_format.extension());
         let rgba = Arc::clone(&self.rgba);
         let phys_size = self.pixel_size;
         let scale = self.native_scale_factor();
         let ctrl = self.clone();
 
         self.spawn_in_window(async move {
-            let target_path = match ctrl
+            let target = match ctrl
                 .bridge
-                .prompt_save_file(&default_name, "PNG Image", &["png"])
+                .prompt_save_file(&default_name, filter_name, extensions)
                 .await
             {
-                Ok(Some(path)) => path,
+                Ok(Some(path)) => crate::bridge::SaveTarget::Chosen(path),
                 Ok(None) => return,
-                Err(_) => ctrl
-                    .bridge
-                    .shared_settings
-                    .save_directory()
-                    .join(&default_name),
+                Err(_) => crate::bridge::SaveTarget::Unique {
+                    dir: ctrl.bridge.shared_settings.save_directory(),
+                    filename: default_name.clone(),
+                },
             };
 
-            let display_name = target_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or(default_name);
+            let (export_format, display_name) = match &target {
+                crate::bridge::SaveTarget::Chosen(path) => (
+                    resolve_save_format_for_path(path, default_format),
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(default_name),
+                ),
+                crate::bridge::SaveTarget::Unique { filename, .. }
+                | crate::bridge::SaveTarget::Reserved { filename, .. } => (
+                    resolve_save_format_for_path(std::path::Path::new(filename), default_format),
+                    filename.clone(),
+                ),
+            };
 
-            let color_profile = ctrl.bridge.shared_settings.snapshot().color_profile;
             let write_res = blocking(move || {
-                apus_platform::save_rgba_as_png_with_profile(
+                crate::bridge::save_rgba_to_target(
                     &rgba,
                     phys_size,
                     scale,
+                    export_format,
+                    jpeg_quality,
                     color_profile,
-                    &target_path,
+                    target,
                 )
             })
             .await;
 
+            if !ctrl.owner.is_live() {
+                return;
+            }
             match write_res {
-                Ok(Ok(())) => ctrl.show_toast(display_name),
+                Ok(Ok((saved_path, fell_back_to_png))) => {
+                    let saved_name = saved_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(display_name);
+                    if fell_back_to_png {
+                        ctrl.show_toast(format!(
+                            "{} ({saved_name})",
+                            strings(ctrl.lang()).notify_webp_saved_as_png
+                        ));
+                    } else {
+                        ctrl.show_toast(saved_name);
+                    }
+                }
                 Ok(Err(err)) => {
-                    tracing::error!(error = %err, "failed to save Smart Pin PNG");
+                    tracing::error!(error = %err, format = export_format.id(), "failed to save Smart Pin image");
+                    ctrl.show_toast(strings(ctrl.lang()).scroll_export_failed);
                 }
                 Err(join_err) => {
-                    tracing::error!(error = %join_err, "Smart Pin PNG save task failed");
+                    tracing::error!(error = %join_err, "Smart Pin image save task failed");
+                    ctrl.show_toast(strings(ctrl.lang()).scroll_export_failed);
                 }
             }
         });
@@ -675,14 +868,98 @@ impl PinController {
         self.bridge.close_pin_with_reason(self.pin_id, reason);
     }
 
-    /// Handles Escape key with layered dismissal: pinned menu -> OCR -> close pin.
+    /// Handles Escape key with layered dismissal: click-through -> pinned menu -> OCR -> close pin.
     pub(super) fn handle_escape(&self) {
-        if self.menu_pinned.get_untracked() {
+        if self.click_through.get_untracked() {
+            self.set_click_through(false);
+        } else if self.menu_pinned.get_untracked() {
             self.set_menu_pinned(false);
         } else if self.pin_state.get_untracked().is_ocr_active() {
             self.toggle_ocr();
         } else {
             self.close_with_reason("esc_key");
         }
+    }
+}
+
+/// Maps platform [`BarcodeDetection`] DTOs to pure-domain [`DetectedBarcode`] values,
+/// discarding blank payloads.
+pub(super) fn map_barcode_detections(detections: Vec<BarcodeDetection>) -> Vec<DetectedBarcode> {
+    detections
+        .into_iter()
+        .filter(|b| !b.payload.trim().is_empty())
+        .map(|b| DetectedBarcode {
+            payload: b.payload,
+            kind: b.kind,
+            normalized_bounds: b.normalized_bounds,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_barcode_detections_filters_blank_and_preserves_url_check() {
+        let raw = vec![
+            BarcodeDetection {
+                payload: "   ".to_string(),
+                kind: "QR".to_string(),
+                normalized_bounds: LogicalRect::new(0.0, 0.0, 0.1, 0.1),
+            },
+            BarcodeDetection {
+                payload: "https://example.com/apus".to_string(),
+                kind: "QR".to_string(),
+                normalized_bounds: LogicalRect::new(0.2, 0.3, 0.4, 0.4),
+            },
+            BarcodeDetection {
+                payload: "javascript:alert(1)".to_string(),
+                kind: "QR".to_string(),
+                normalized_bounds: LogicalRect::new(0.1, 0.1, 0.2, 0.2),
+            },
+        ];
+
+        let mapped = map_barcode_detections(raw);
+        assert_eq!(mapped.len(), 2);
+        assert!(mapped[0].is_url());
+        assert_eq!(mapped[0].kind, "QR");
+        assert!(!mapped[1].is_url());
+    }
+
+    #[test]
+    fn openable_barcode_url_trims_and_matches_https_only_policy() {
+        let make = |payload: &str| DetectedBarcode {
+            payload: payload.to_string(),
+            kind: "QR".to_string(),
+            normalized_bounds: LogicalRect::new(0.0, 0.0, 0.2, 0.2),
+        };
+        assert_eq!(
+            openable_barcode_url(&make("  https://example.com/path  ")).as_deref(),
+            Some("https://example.com/path")
+        );
+        assert_eq!(openable_barcode_url(&make("http://example.com")), None);
+        assert_eq!(openable_barcode_url(&make("HTTPS://example.com")), None);
+        assert_eq!(openable_barcode_url(&make("javascript:alert(1)")), None);
+    }
+
+    #[test]
+    fn resolve_save_format_respects_extension_and_default() {
+        assert_eq!(
+            resolve_save_format_for_path(std::path::Path::new("pin.jpg"), ImageExportFormat::Png),
+            ImageExportFormat::Jpeg
+        );
+        assert_eq!(
+            resolve_save_format_for_path(std::path::Path::new("pin.WEBP"), ImageExportFormat::Png),
+            ImageExportFormat::Webp
+        );
+        assert_eq!(
+            resolve_save_format_for_path(std::path::Path::new("pin.png"), ImageExportFormat::Jpeg),
+            ImageExportFormat::Png
+        );
+        assert_eq!(
+            resolve_save_format_for_path(std::path::Path::new("pin"), ImageExportFormat::Webp),
+            ImageExportFormat::Webp
+        );
     }
 }

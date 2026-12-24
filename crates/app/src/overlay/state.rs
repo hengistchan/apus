@@ -8,19 +8,19 @@ use std::time::{Duration, Instant};
 
 use apus_core::annotation::{
     AnnotationHandle, AnnotationShape, AnnotationStack, AnnotationStyle, AnnotationTool,
-    MosaicDrawMode, MosaicStyle, ShapeFillMode,
+    MosaicDrawMode, MosaicStyle, ShapeFillMode, nudge_shape,
 };
 use apus_core::capture::{CapturePhase, CaptureSessionState, HANDLE_HIT_RADIUS};
 use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize, SafeAreaInsets};
 use apus_core::image::{PixelFormat, RgbaColor, sample_pixel_with_format};
-use apus_core::ocr::OcrLayerState;
+use apus_core::ocr::{DetectedBarcode, OcrLayerState};
 use apus_core::recording::RecordingOptions;
 use apus_core::selection::SelectionHit;
 use apus_core::window::WindowSnapshot;
 use apus_platform::CapturedFrame;
 use nsh_core::prelude::{Cursor, Owner, Signal, SignalEquals, signal, signal_with, spawn, timer};
 
-use super::blur_preview::{BlurPreviewState, BlurPreviewTexture};
+use super::blur_preview::{BlurPreviewLayer, BlurPreviewState, BlurPreviewTexture};
 use crate::bridge::{AppBridge, OverlayMode};
 use crate::i18n::fmt_copied_hex;
 
@@ -107,6 +107,7 @@ pub(super) struct OcrCacheEntry {
     pub(super) sel_rect: LogicalRect,
     pub(super) shapes: Vec<AnnotationShape>,
     pub(super) layer: OcrLayerState,
+    pub(super) barcodes: Vec<DetectedBarcode>,
 }
 
 /// Shared reactive controller for one display's capture overlay window.
@@ -114,7 +115,7 @@ pub(super) struct OcrCacheEntry {
 pub struct OverlayController {
     /// Window-root NSH [`Owner`] so tasks spawned from `dynamic` toolbar
     /// callbacks survive toolbar reruns and cancel cleanly when the overlay closes.
-    owner: Owner,
+    pub(super) owner: Owner,
     /// Global app bridge (settings, platform services, cross-window actions).
     pub bridge: AppBridge,
     /// Screenshot vs. Screen Recording region selection mode.
@@ -149,11 +150,19 @@ pub struct OverlayController {
     pub(super) text_edit: Signal<Option<ActiveTextEdit>>,
     /// In-selection OCR layer state.
     pub(super) ocr: Signal<OcrUiState>,
+    /// Detected QR codes / barcodes from the latest Vision scan.
+    pub(super) barcodes: Signal<Vec<DetectedBarcode>>,
     /// Cached OCR layer keyed by selection + annotations.
     pub(super) cached_ocr: Signal<Option<OcrCacheEntry>>,
     /// Monotonic generation counter invalidating cancelled or superseded OCR runs.
     pub(super) ocr_seq: Arc<AtomicU64>,
-    /// Live GPU/CPU-composited Mosaic & Gaussian Blur preview texture.
+    /// Whether the `Shift` modifier is currently held (used for constrained shapes).
+    pub(super) shift_held: Signal<bool>,
+    /// Last raw pointer position recorded while dragging a draft annotation.
+    pub(super) draft_last_point: Arc<Mutex<Option<LogicalPoint>>>,
+    /// Cached persistent layers for disjoint committed Mosaic / Blur clusters.
+    pub(super) blur_committed_layers: Signal<Vec<BlurPreviewLayer>>,
+    /// Live GPU/CPU-composited Mosaic & Gaussian Blur preview texture for the active draft cluster.
     pub(super) blur_preview: Signal<Option<BlurPreviewTexture>>,
     /// Coalescing state for background blur preview updates.
     pub(super) blur_state: Arc<Mutex<BlurPreviewState>>,
@@ -163,6 +172,9 @@ pub struct OverlayController {
     pub(super) toast: Signal<Option<ToastState>>,
     /// Monotonic counter for toast auto-dismissal.
     toast_seq: Arc<AtomicU64>,
+    /// Last nudge target annotation index and timestamp used to coalesce rapid
+    /// arrow-key undo snapshots within `NUDGE_COALESCE_WINDOW`.
+    pub(super) last_nudge: Arc<Mutex<Option<(usize, Instant)>>>,
     /// Last timestamp an Accessibility UI-element hit-test ran (throttled to ~25Hz).
     pub(super) last_ax_probe: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Cached UI-element Smart Snap rectangle from the latest Accessibility probe.
@@ -206,13 +218,18 @@ impl OverlayController {
             editing_drag: signal(None),
             text_edit: signal(None),
             ocr: signal_with(OcrUiState::Idle, SignalEquals::Never),
+            barcodes: signal(Vec::new()),
             cached_ocr: signal_with(None, SignalEquals::Never),
             ocr_seq: Arc::new(AtomicU64::new(0)),
+            shift_held: signal(false),
+            draft_last_point: Arc::new(Mutex::new(None)),
+            blur_committed_layers: signal(Vec::new()),
             blur_preview: signal(None),
             blur_state: Arc::new(Mutex::new(BlurPreviewState::default())),
-            recording_options: signal(RecordingOptions::default()),
+            recording_options: signal(settings.recording_options),
             toast: signal(None),
             toast_seq: Arc::new(AtomicU64::new(1)),
+            last_nudge: Arc::new(Mutex::new(None)),
             last_ax_probe: Arc::new(std::sync::Mutex::new(None)),
             cached_ax_rect: signal(None),
         }
@@ -294,13 +311,38 @@ impl OverlayController {
         self.show_toast(fmt_copied_hex(lang, &formatted), ToastKind::Success, 1600);
     }
 
+    /// Clears any cached draft pointer coordinate.
+    pub(super) fn clear_draft_last_point(&self) {
+        if let Ok(mut guard) = self.draft_last_point.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Breaks arrow-key nudge undo coalescing so the next nudge starts a fresh
+    /// undo snapshot.
+    pub(super) fn reset_nudge_coalesce(&self) {
+        if let Ok(mut guard) = self.last_nudge.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Persists the current [`RecordingOptions`] back into app settings.
+    pub(super) fn persist_recording_options(&self) {
+        let options = self.recording_options.get_untracked();
+        let _ = self
+            .bridge
+            .update_settings_without_shortcut_resync(|cfg| cfg.recording_options = options);
+    }
+
     /// Activates or toggles off an annotation tool.
     pub fn select_tool(&self, tool: AnnotationTool) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
         }
         // Exit OCR when switching tools (including `v` back to Select).
-        if !matches!(self.ocr.get_untracked(), OcrUiState::Idle) {
+        if !matches!(self.ocr.get_untracked(), OcrUiState::Idle)
+            || !self.barcodes.get_untracked().is_empty()
+        {
             self.cancel_ocr();
         }
         let current = self.active_tool.get_untracked();
@@ -310,6 +352,8 @@ impl OverlayController {
             self.active_tool.set(tool);
         }
         self.draft_shape.set(None);
+        self.clear_draft_last_point();
+        self.reset_nudge_coalesce();
         self.selected_annotation.set(None);
         self.editing_drag.set(None);
     }
@@ -326,6 +370,7 @@ impl OverlayController {
         self.style.update(|s| s.color = color);
         self.persist_annotation_style();
         if let Some(idx) = self.selected_annotation.get_untracked() {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
                 if let Some(shape) = stack.get_mut(idx) {
@@ -359,6 +404,7 @@ impl OverlayController {
         self.persist_annotation_style();
         let mut updated_blur = false;
         if let Some(idx) = self.selected_annotation.get_untracked() {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
                 if let Some(shape) = stack.get_mut(idx) {
@@ -408,6 +454,7 @@ impl OverlayController {
         self.style.update(|s| s.fill_mode = mode);
         self.persist_annotation_style();
         if let Some(idx) = self.selected_annotation.get_untracked() {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
                 if let Some(shape) = stack.get_mut(idx) {
@@ -546,6 +593,8 @@ impl OverlayController {
     pub fn undo(&self) {
         self.selected_annotation.set(None);
         self.draft_shape.set(None);
+        self.clear_draft_last_point();
+        self.reset_nudge_coalesce();
         self.annotations.update(|stack| {
             stack.undo();
         });
@@ -556,10 +605,81 @@ impl OverlayController {
     pub fn redo(&self) {
         self.selected_annotation.set(None);
         self.draft_shape.set(None);
+        self.clear_draft_last_point();
+        self.reset_nudge_coalesce();
         self.annotations.update(|stack| {
             stack.redo();
         });
         self.refresh_blur_preview(true);
+    }
+
+    /// Moves or resizes the locked selection when no annotation is selected.
+    pub fn nudge_or_resize_selection(&self, dx: f64, dy: f64, resize: bool) -> bool {
+        if self.is_locked_elsewhere() || self.text_edit.get_untracked().is_some() {
+            return false;
+        }
+        if self.selected_annotation.get_untracked().is_some() {
+            return false;
+        }
+        let mut moved = false;
+        self.session.update(|session| {
+            moved = if resize {
+                session.resize_selection_by(dx, dy)
+            } else {
+                session.nudge_selection(dx, dy)
+            };
+        });
+        moved
+    }
+
+    /// Nudges the currently selected committed annotation by `(dx, dy)` logical
+    /// points, coalescing undo snapshots for rapid nudges on the same
+    /// annotation index within `400ms`.
+    pub fn nudge_selected_annotation(&self, dx: f64, dy: f64) -> bool {
+        const NUDGE_COALESCE_WINDOW: Duration = Duration::from_millis(400);
+
+        if self.is_locked_elsewhere() || self.text_edit.get_untracked().is_some() {
+            return false;
+        }
+        let Some(idx) = self.selected_annotation.get_untracked() else {
+            return false;
+        };
+        let now = Instant::now();
+        let should_snapshot = match self.last_nudge.lock() {
+            Ok(mut guard) => {
+                let coalesce = guard.is_some_and(|(prev_idx, prev_at)| {
+                    prev_idx == idx && now.duration_since(prev_at) < NUDGE_COALESCE_WINDOW
+                });
+                *guard = Some((idx, now));
+                !coalesce
+            }
+            Err(_) => true,
+        };
+        let mut nudged = false;
+        let mut touched_blur = false;
+        self.annotations.update(|stack| {
+            if stack.get(idx).is_none() {
+                return;
+            }
+            if should_snapshot {
+                stack.snapshot_for_edit();
+            }
+            if let Some(shape) = stack.get_mut(idx) {
+                nudge_shape(shape, dx, dy);
+                nudged = true;
+                touched_blur = matches!(
+                    shape,
+                    AnnotationShape::Mosaic { .. }
+                        | AnnotationShape::BlurRect { .. }
+                        | AnnotationShape::MosaicBrush { .. }
+                        | AnnotationShape::BlurBrush { .. }
+                );
+            }
+        });
+        if touched_blur {
+            self.refresh_blur_preview(true);
+        }
+        nudged
     }
 
     /// Deletes the currently selected committed annotation, if any.
@@ -568,6 +688,7 @@ impl OverlayController {
             return false;
         };
         self.selected_annotation.set(None);
+        self.reset_nudge_coalesce();
         let mut removed = false;
         self.annotations.update(|stack| {
             removed = stack.remove(idx).is_some();
@@ -600,6 +721,7 @@ impl OverlayController {
             font_size: edit.font_size,
         };
         if let Some(idx) = edit.editing_index {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.snapshot_for_edit();
                 if let Some(slot) = stack.get_mut(idx) {
@@ -607,6 +729,7 @@ impl OverlayController {
                 }
             });
         } else {
+            self.reset_nudge_coalesce();
             self.annotations.update(|stack| {
                 stack.push(shape);
             });

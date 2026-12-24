@@ -101,9 +101,9 @@ export const BREW_COMMAND =
 
 export const REPO_URL = 'https://github.com/hengistchan/apus';
 export const RELEASE_ARM_URL =
-  'https://github.com/hengistchan/apus/releases/download/v0.1.4/Apus-v0.1.4-macos-arm64.dmg';
+  'https://github.com/hengistchan/apus/releases/download/v0.2.0/Apus-v0.2.0-macos-arm64.dmg';
 export const RELEASE_INTEL_URL =
-  'https://github.com/hengistchan/apus/releases/download/v0.1.4/Apus-v0.1.4-macos-x64.dmg';
+  'https://github.com/hengistchan/apus/releases/download/v0.2.0/Apus-v0.2.0-macos-x64.dmg';
 
 export const COPY: Record<Locale, Copy> = {
   en: {
@@ -117,7 +117,7 @@ export const COPY: Record<Locale, Copy> = {
       github: 'GitHub',
     },
     hero: {
-      pill: 'v0.1.4 · macOS 15+ · Rust & NSH v0.10.0',
+      pill: 'v0.2.0 · macOS 15+ · Rust & NSH v0.11.0',
       title: 'Capture at Retina speed.',
       titleAccent: 'Record at 120fps.',
       subtitle:
@@ -159,7 +159,7 @@ export const COPY: Record<Locale, Copy> = {
           caption:
             'SCStream + AVAssetWriter fragmented MP4 recording with 10s periodic fragments, SCStreamDelegate error capture, drop telemetry, and inline trim handles.',
           image: './assets/recording-preview.png',
-          alt: 'Apus v0.1.4 recording preview and trim window',
+          alt: 'Apus v0.2.0 recording preview and trim window',
         },
         pin: {
           label: 'Smart Pin',
@@ -167,7 +167,7 @@ export const COPY: Record<Locale, Copy> = {
           caption:
             'Borderless, cursor-anchored floating pin windows running at 120fps across Spaces with scroll-to-scale, opacity control, and direct text selection.',
           image: './assets/smart-pin.png',
-          alt: 'Apus v0.1.4 floating Smart Pin window',
+          alt: 'Apus v0.2.0 floating Smart Pin window',
         },
       },
     },
@@ -196,7 +196,7 @@ export const COPY: Record<Locale, Copy> = {
     bento: {
       eyebrow: 'Feature Showcase',
       title: 'Built for people who live in macOS.',
-      subtitle: 'Real v0.1.4 captures — no mockups, no heavy standalone image editor window.',
+      subtitle: 'Real v0.2.0 captures — no mockups, no heavy standalone image editor window.',
       cards: {
         recording: {
           title: 'SCStream + AVAssetWriter fMP4 Recording',
@@ -226,7 +226,7 @@ export const COPY: Record<Locale, Copy> = {
         preferences: {
           title: 'Native NSH Preferences',
           tag: 'Bilingual & Theme-aware',
-          desc: 'Progressive authorization, global hotkeys, capture/recording presets, and diagnostics crafted with NSH v0.10.0.',
+          desc: 'Progressive authorization, global hotkeys, capture/recording presets, and diagnostics crafted with NSH v0.11.0.',
         },
       },
     },
@@ -262,7 +262,7 @@ export const COPY: Record<Locale, Copy> = {
       crates: [
         {
           name: 'apus-app',
-          role: 'NSH v0.10.0 UI & AppBridge',
+          role: 'NSH v0.11.0 UI & AppBridge',
           details: 'Overlays, inline toolbar, Smart Pin, Recording Preview, Preferences, and nsh-testing headless suites.',
         },
         {
@@ -289,23 +289,23 @@ export const COPY: Record<Locale, Copy> = {
       },
       items: {
         global: [
-          { action: 'Capture Region / Smart Snap', keys: ['⌘', '⇧', 'A'] },
-          { action: 'Start Screen Recording', keys: ['⌘', '⇧', 'R'] },
-          { action: 'Scroll Capture', keys: ['⌘', '⇧', 'S'] },
-          { action: 'Pin Clipboard Image', keys: ['⌘', '⇧', 'P'] },
+          { action: 'Capture Region / Smart Snap (customizable)', keys: ['⌘', '⇧', 'X'] },
+          { action: 'Start Screen Recording (customizable)', keys: ['⌘', '⇧', 'R'] },
         ],
         overlay: [
           { action: 'Confirm & Copy PNG', keys: ['Enter'] },
           { action: 'Copy Hex Color under Loupe', keys: ['C'] },
           { action: 'Toggle OCR Text Selection', keys: ['O'] },
+          { action: 'Pin Selection to Screen', keys: ['P'] },
+          { action: 'Start Scroll Capture after Selection', keys: ['G'] },
           { action: 'Undo / Redo Annotation', keys: ['⌘', 'Z'] },
           { action: 'Cancel Overlay', keys: ['Esc'] },
         ],
         preview: [
           { action: 'Play / Pause Preview', keys: ['Space'] },
-          { action: 'Set Trim In / Out', keys: ['I', 'O'] },
-          { action: 'Export fMP4 / HEVC', keys: ['⌘', 'S'] },
-          { action: 'Export Wu + Oklab GIF', keys: ['⌘', 'G'] },
+          { action: 'Set Trim In / Out', keys: ['[', ']'] },
+          { action: 'Save Recording', keys: ['⌘', 'S'] },
+          { action: 'Copy Recording', keys: ['⌘', 'C'] },
         ],
         pin: [
           { action: 'Scale Pin Window', keys: ['Scroll'] },
@@ -317,14 +317,14 @@ export const COPY: Record<Locale, Copy> = {
     },
     cta: {
       title: 'Ready for faster captures?',
-      subtitle: 'Install Apus v0.1.4 with Homebrew or grab the signed macOS 15+ DMG directly.',
+      subtitle: 'Install Apus v0.2.0 with Homebrew or grab the signed macOS 15+ DMG directly.',
       brewLabel: 'Homebrew Cask',
       dmgArm: 'Apple Silicon DMG (arm64)',
       dmgIntel: 'Intel DMG (x86_64)',
       permTitle: 'Progressive Authorization',
       permDesc:
         'Screen Recording is requested only on first capture, while Accessibility and Microphone are strictly opt-in. Starting with v0.1.3, releases use a persistent signing certificate so macOS preserves permissions across future updates, with one-click reset & live status refresh in Settings.',
-      footerNote: 'Apus v0.1.4 · Dual-licensed under MIT OR Apache-2.0 · Built with Rust & NSH v0.10.0',
+      footerNote: 'Apus v0.2.0 · Dual-licensed under MIT OR Apache-2.0 · Built with Rust & NSH v0.11.0',
     },
   },
   zh: {
@@ -338,7 +338,7 @@ export const COPY: Record<Locale, Copy> = {
       github: 'GitHub',
     },
     hero: {
-      pill: 'v0.1.4 · macOS 15+ · Rust & NSH v0.10.0',
+      pill: 'v0.2.0 · macOS 15+ · Rust & NSH v0.11.0',
       title: 'Retina 级瞬时截图，',
       titleAccent: '120fps 流畅录屏。',
       subtitle:
@@ -380,7 +380,7 @@ export const COPY: Record<Locale, Copy> = {
           caption:
             '基于 SCStream + AVAssetWriter 的 fMP4 录制，每 10 秒定期写入防崩溃分片，支持 SCStreamDelegate 错误捕获、丢帧遥测与内联裁剪。',
           image: './assets/recording-preview.png',
-          alt: 'Apus v0.1.4 录屏预览与裁剪窗口',
+          alt: 'Apus v0.2.0 录屏预览与裁剪窗口',
         },
         pin: {
           label: '智能贴图',
@@ -388,7 +388,7 @@ export const COPY: Record<Locale, Copy> = {
           caption:
             '无边框、光标锚定的 120fps 悬浮贴图窗口，跨 Space 置顶，支持滚轮缩放、透明度调节与直接文字提取。',
           image: './assets/smart-pin.png',
-          alt: 'Apus v0.1.4 悬浮智能贴图窗口',
+          alt: 'Apus v0.2.0 悬浮智能贴图窗口',
         },
       },
     },
@@ -417,7 +417,7 @@ export const COPY: Record<Locale, Copy> = {
     bento: {
       eyebrow: '核心特性',
       title: '为重度 macOS 用户而生。',
-      subtitle: '全部来自 v0.1.4 真实截图 — 没有臃肿的独立图像编辑器窗口。',
+      subtitle: '全部来自 v0.2.0 真实截图 — 没有臃肿的独立图像编辑器窗口。',
       cards: {
         recording: {
           title: 'SCStream + AVAssetWriter fMP4 录屏',
@@ -447,7 +447,7 @@ export const COPY: Record<Locale, Copy> = {
         preferences: {
           title: '原生 NSH 偏好设置',
           tag: '双语与深浅色',
-          desc: '基于 NSH v0.10.0 构建的渐进式权限管理、全局快捷键、录制预设与诊断面板。',
+          desc: '基于 NSH v0.11.0 构建的渐进式权限管理、全局快捷键、录制预设与诊断面板。',
         },
       },
     },
@@ -483,7 +483,7 @@ export const COPY: Record<Locale, Copy> = {
       crates: [
         {
           name: 'apus-app',
-          role: 'NSH v0.10.0 界面与 AppBridge',
+          role: 'NSH v0.11.0 界面与 AppBridge',
           details: '捕获遮罩、内联工具栏、智能贴图、录屏预览、偏好设置与 nsh-testing 无头 UI 测试。',
         },
         {
@@ -510,23 +510,23 @@ export const COPY: Record<Locale, Copy> = {
       },
       items: {
         global: [
-          { action: '区域截图 / 智能吸附', keys: ['⌘', '⇧', 'A'] },
-          { action: '开始屏幕录制', keys: ['⌘', '⇧', 'R'] },
-          { action: '滚动长截图', keys: ['⌘', '⇧', 'S'] },
-          { action: '贴图剪贴板图片', keys: ['⌘', '⇧', 'P'] },
+          { action: '区域截图 / 智能吸附（可自定义）', keys: ['⌘', '⇧', 'X'] },
+          { action: '开始屏幕录制（可自定义）', keys: ['⌘', '⇧', 'R'] },
         ],
         overlay: [
           { action: '确认并复制 PNG', keys: ['Enter'] },
           { action: '复制放大镜处 Hex 色值', keys: ['C'] },
           { action: '切换 OCR 文字选择', keys: ['O'] },
+          { action: '将选区钉在桌面上（贴图）', keys: ['P'] },
+          { action: '选区完成后开始滚动长截图', keys: ['G'] },
           { action: '撤销 / 重做标注', keys: ['⌘', 'Z'] },
           { action: '取消捕获', keys: ['Esc'] },
         ],
         preview: [
           { action: '播放 / 暂停预览', keys: ['Space'] },
-          { action: '设置裁剪入点 / 出点', keys: ['I', 'O'] },
-          { action: '导出 fMP4 / HEVC', keys: ['⌘', 'S'] },
-          { action: '导出 Wu + Oklab GIF', keys: ['⌘', 'G'] },
+          { action: '设置裁剪入点 / 出点', keys: ['[', ']'] },
+          { action: '保存录屏', keys: ['⌘', 'S'] },
+          { action: '复制录屏', keys: ['⌘', 'C'] },
         ],
         pin: [
           { action: '缩放贴图窗口', keys: ['Scroll'] },
@@ -538,14 +538,14 @@ export const COPY: Record<Locale, Copy> = {
     },
     cta: {
       title: '准备好体验更快的捕获了吗？',
-      subtitle: '通过 Homebrew 一键安装 Apus v0.1.4，或直接下载已签名的 macOS 15+ DMG。',
+      subtitle: '通过 Homebrew 一键安装 Apus v0.2.0，或直接下载已签名的 macOS 15+ DMG。',
       brewLabel: 'Homebrew Cask',
       dmgArm: 'Apple Silicon DMG (arm64)',
       dmgIntel: 'Intel DMG (x86_64)',
       permTitle: '渐进式权限策略',
       permDesc:
         '仅在首次捕获时请求屏幕录制权限，辅助功能与麦克风均按需开启。自 v0.1.3 起发布包使用固定证书签名，后续升级自动保留权限；偏好设置内也提供一键重置重注册与状态自动刷新。',
-      footerNote: 'Apus v0.1.4 · MIT OR Apache-2.0 双许可 · 基于 Rust 与 NSH v0.10.0 构建',
+      footerNote: 'Apus v0.2.0 · MIT OR Apache-2.0 双许可 · 基于 Rust 与 NSH v0.11.0 构建',
     },
   },
 };

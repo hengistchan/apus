@@ -1,8 +1,23 @@
 //! Pure Rust physical-pixel RGBA8/BGRA8 compositing and blur/mosaic rasterizers.
 
-use super::model::{AnnotationShape, ShapeFillMode, arrow_head_wings, contrasting_ink};
+use super::model::{
+    AnnotationShape, ShapeFillMode, arrow_head_wings, contrasting_ink, normalize_logical_rect,
+};
 use crate::coords::LogicalPoint;
 use crate::image::{RgbaColor, RgbaImageData};
+
+/// Converts a logical blur radius into physical pixels, scaling the 1x cap with DPI.
+#[must_use]
+pub fn physical_blur_radius(logical_radius: u32, scale_factor: f64) -> i32 {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.max(1.0)
+    } else {
+        1.0
+    };
+    let min_radius = (10.0 * scale).round() as i32;
+    let max_radius = (28.0 * scale).round() as i32;
+    ((f64::from(logical_radius) * scale).round() as i32).clamp(min_radius.max(1), max_radius.max(1))
+}
 
 /// Composites `annotations` onto a cropped physical-pixel [`RgbaImageData`] buffer.
 ///
@@ -28,6 +43,7 @@ pub fn composite_annotations(
                 }
             }
             AnnotationShape::Mosaic { rect, block_size } => {
+                let rect = normalize_logical_rect(*rect);
                 let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
@@ -57,12 +73,12 @@ pub fn composite_annotations(
                 apply_mosaic_brush(image, &phys_pts, phys_block, phys_radius);
             }
             AnnotationShape::BlurRect { rect, blur_radius } => {
+                let rect = normalize_logical_rect(*rect);
                 let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
                 let y2 = ((rect.max_y() - selection_origin.y) * scale_factor).round() as i32;
-                let phys_blur =
-                    ((f64::from(*blur_radius) * scale_factor).round() as i32).clamp(10, 28);
+                let phys_blur = physical_blur_radius(*blur_radius, scale_factor);
                 apply_blur_rect(image, x1, y1, x2, y2, phys_blur);
             }
             AnnotationShape::BlurBrush { points, radius } => {
@@ -79,7 +95,7 @@ pub fn composite_annotations(
                     })
                     .collect();
                 let phys_radius = (*radius * scale_factor).max(4.0);
-                apply_blur_brush(image, &phys_pts, phys_radius);
+                apply_blur_brush(image, &phys_pts, phys_radius, scale_factor);
             }
             AnnotationShape::Rectangle {
                 rect,
@@ -87,6 +103,7 @@ pub fn composite_annotations(
                 stroke_width,
                 fill_mode,
             } => {
+                let rect = normalize_logical_rect(*rect);
                 let x1 = ((rect.x - selection_origin.x) * scale_factor).round() as i32;
                 let y1 = ((rect.y - selection_origin.y) * scale_factor).round() as i32;
                 let x2 = ((rect.max_x() - selection_origin.x) * scale_factor).round() as i32;
@@ -107,12 +124,24 @@ pub fn composite_annotations(
                 stroke_width,
                 fill_mode,
             } => {
+                let rect = normalize_logical_rect(*rect);
                 let cx = (rect.x + rect.width * 0.5 - selection_origin.x) * scale_factor;
                 let cy = (rect.y + rect.height * 0.5 - selection_origin.y) * scale_factor;
                 let rx = rect.width * 0.5 * scale_factor;
                 let ry = rect.height * 0.5 * scale_factor;
                 let thickness = (*stroke_width * scale_factor).max(1.0);
-                draw_ellipse(image, cx, cy, rx, ry, thickness, *color, *fill_mode);
+                draw_ellipse(
+                    image,
+                    EllipseParams {
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        thickness,
+                        color: *color,
+                        fill_mode: *fill_mode,
+                    },
+                );
             }
             AnnotationShape::Line {
                 start,
@@ -376,15 +405,31 @@ fn apply_mosaic_brush(
     }
 }
 
-fn apply_blur_brush(image: &mut RgbaImageData, points: &[(f64, f64)], radius: f64) {
+fn apply_blur_brush(
+    image: &mut RgbaImageData,
+    points: &[(f64, f64)],
+    radius: f64,
+    scale_factor: f64,
+) {
     let img_w = image.size.width as i32;
     let img_h = image.size.height as i32;
-    if img_w <= 0 || img_h <= 0 || points.is_empty() {
+    if img_w <= 0 || img_h <= 0 || points.is_empty() || !radius.is_finite() || radius <= 0.0 {
         return;
     }
 
-    let blur_k = ((radius * 0.55).round() as i32).clamp(6, 26);
-    let pad = (radius.ceil() as i32) + blur_k + 2;
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.max(1.0)
+    } else {
+        1.0
+    };
+    let min_k = (6.0 * scale).round() as i32;
+    let max_k = (26.0 * scale).round() as i32;
+    let blur_k = ((radius * 0.55).round() as i32).clamp(min_k.max(1), max_k.max(1));
+    // Three H+V box passes spread up to `3 * blur_k` pixels beyond the brush
+    // radius; pad the ROI accordingly to avoid edge-clamping tint/clipping.
+    let pad = (radius.ceil() as i32)
+        .saturating_add(blur_k.saturating_mul(3))
+        .saturating_add(2);
 
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -397,10 +442,10 @@ fn apply_blur_brush(image: &mut RgbaImageData, points: &[(f64, f64)], radius: f6
         max_y = max_y.max(py);
     }
 
-    let rx1 = ((min_x.floor() as i32) - pad).clamp(0, img_w);
-    let ry1 = ((min_y.floor() as i32) - pad).clamp(0, img_h);
-    let rx2 = ((max_x.ceil() as i32) + pad).clamp(0, img_w);
-    let ry2 = ((max_y.ceil() as i32) + pad).clamp(0, img_h);
+    let rx1 = (min_x.floor() as i32).saturating_sub(pad).clamp(0, img_w);
+    let ry1 = (min_y.floor() as i32).saturating_sub(pad).clamp(0, img_h);
+    let rx2 = (max_x.ceil() as i32).saturating_add(pad).clamp(0, img_w);
+    let ry2 = (max_y.ceil() as i32).saturating_add(pad).clamp(0, img_h);
     if rx2 <= rx1 || ry2 <= ry1 {
         return;
     }
@@ -435,14 +480,14 @@ fn apply_blur_brush(image: &mut RgbaImageData, points: &[(f64, f64)], radius: f6
     // diagonal strokes while producing identical smoothstep feathering.
     let mut dist_sq_field = vec![f32::INFINITY; roi_w * roi_h];
     let r_sq = (radius * radius) as f32;
-    let r_pad = radius.ceil() as i32 + 1;
+    let r_pad = (radius.ceil() as i32).saturating_add(1);
 
     if points.len() == 1 {
         let (ax, ay) = points[0];
-        let sx1 = ((ax.floor() as i32) - r_pad).max(rx1);
-        let sy1 = ((ay.floor() as i32) - r_pad).max(ry1);
-        let sx2 = ((ax.ceil() as i32) + r_pad).min(rx2);
-        let sy2 = ((ay.ceil() as i32) + r_pad).min(ry2);
+        let sx1 = (ax.floor() as i32).saturating_sub(r_pad).max(rx1);
+        let sy1 = (ay.floor() as i32).saturating_sub(r_pad).max(ry1);
+        let sx2 = (ax.ceil() as i32).saturating_add(r_pad).min(rx2);
+        let sy2 = (ay.ceil() as i32).saturating_add(r_pad).min(ry2);
         for y in sy1..sy2 {
             let py = f64::from(y) + 0.5;
             let dy = py - ay;
@@ -461,10 +506,10 @@ fn apply_blur_brush(image: &mut RgbaImageData, points: &[(f64, f64)], radius: f6
         for seg in points.windows(2) {
             let (ax, ay) = seg[0];
             let (bx, by) = seg[1];
-            let sx1 = (ax.min(bx).floor() as i32 - r_pad).max(rx1);
-            let sy1 = (ay.min(by).floor() as i32 - r_pad).max(ry1);
-            let sx2 = (ax.max(bx).ceil() as i32 + r_pad).min(rx2);
-            let sy2 = (ay.max(by).ceil() as i32 + r_pad).min(ry2);
+            let sx1 = (ax.min(bx).floor() as i32).saturating_sub(r_pad).max(rx1);
+            let sy1 = (ay.min(by).floor() as i32).saturating_sub(r_pad).max(ry1);
+            let sx2 = (ax.max(bx).ceil() as i32).saturating_add(r_pad).min(rx2);
+            let sy2 = (ay.max(by).ceil() as i32).saturating_add(r_pad).min(ry2);
             if sx2 <= sx1 || sy2 <= sy1 {
                 continue;
             }
@@ -515,10 +560,16 @@ fn apply_blur_brush(image: &mut RgbaImageData, points: &[(f64, f64)], radius: f6
             let dist = f64::from(d_sq).sqrt();
             let alpha = if dist <= inner_r {
                 1.0
-            } else {
+            } else if feather.is_finite() && feather > 0.0 {
                 let u = ((radius - dist) / feather).clamp(0.0, 1.0);
-                // Smoothstep falloff for soft finger-smudge edges.
-                u * u * (3.0 - 2.0 * u)
+                if u.is_finite() {
+                    // Smoothstep falloff for soft finger-smudge edges.
+                    u * u * (3.0 - 2.0 * u)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
             };
 
             let roi_idx = (row_off + x) * 4;
@@ -588,17 +639,19 @@ fn min_distance_to_polyline(px: f64, py: f64, points: &[(f64, f64)]) -> f64 {
     best_sq.sqrt()
 }
 
-/// Fixed-point reciprocal for dividing by `win` (`u32`) in `box_blur_*`:
-/// `((sum * inv + (1 << 23)) >> 24)` equals `(sum + win / 2) / win` for
-/// all `sum <= 255 * (2 * 28 + 1) = 14_535`.
+/// Fixed-point reciprocal for dividing by `win` (`u32`, `win >= 2`) in `box_blur_*`:
+/// `((sum as u64 * inv as u64 + (1_u64 << 31)) >> 32)` equals
+/// `(sum + win / 2) / win` for all `sum <= 255 * win` whenever
+/// `510 * win^2 < 2^32` (i.e., `win <= 2_901`, `k <= 1_450`; the first actual
+/// mismatch occurs at `win = 2_953`, `k = 1_476`, `sum = 745_632`: got `253` vs `252`).
 #[inline]
 const fn box_blur_inv(win: u32) -> u32 {
-    ((1_u64 << 24) / win as u64) as u32 + 1
+    ((1_u64 << 32) / win as u64) as u32 + 1
 }
 
 #[inline]
 const fn div_win_fast(sum: u32, inv: u32) -> u8 {
-    ((sum.saturating_mul(inv) + (1 << 23)) >> 24) as u8
+    ((sum as u64 * inv as u64 + (1_u64 << 31)) >> 32) as u8
 }
 
 fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
@@ -895,9 +948,9 @@ fn draw_arrow_phys(
     fill_triangle(image, (ex, ey), (w1x, w1y), (w2x, w2y), color);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_ellipse(
-    image: &mut RgbaImageData,
+/// Geometry and style parameters for rasterizing an ellipse.
+#[derive(Debug, Clone, Copy)]
+struct EllipseParams {
     cx: f64,
     cy: f64,
     rx: f64,
@@ -905,7 +958,18 @@ fn draw_ellipse(
     thickness: f64,
     color: RgbaColor,
     fill_mode: ShapeFillMode,
-) {
+}
+
+fn draw_ellipse(image: &mut RgbaImageData, params: EllipseParams) {
+    let EllipseParams {
+        cx,
+        cy,
+        rx,
+        ry,
+        thickness,
+        color,
+        fill_mode,
+    } = params;
     if rx < 0.5 || ry < 0.5 {
         return;
     }
@@ -1166,4 +1230,181 @@ fn blend_pixel(image: &mut RgbaImageData, x: i32, y: i32, src: RgbaColor) {
     dst[1] = ((u32::from(src.g) * sa + u32::from(dst[1]) * inv) / 255) as u8;
     dst[2] = ((u32::from(src.b) * sa + u32::from(dst[2]) * inv) / 255) as u8;
     dst[3] = 255;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coords::PhysicalSize;
+
+    fn make_vertical_step_image(width: u32, height: u32, left_v: u8, right_v: u8) -> RgbaImageData {
+        let mid = width / 2;
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let v = if x < mid { left_v } else { right_v };
+                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                rgba[idx] = v;
+                rgba[idx + 1] = v;
+                rgba[idx + 2] = v;
+                rgba[idx + 3] = 255;
+            }
+        }
+        RgbaImageData {
+            size: PhysicalSize::new(width, height),
+            rgba,
+        }
+    }
+
+    fn pixel_r(image: &RgbaImageData, x: u32, y: u32) -> u8 {
+        let idx = ((y as usize) * (image.size.width as usize) + (x as usize)) * 4;
+        image.rgba[idx]
+    }
+
+    #[test]
+    fn blur_brush_scales_kernel_with_dpi_2x_and_3x() {
+        // Logical width 200, vertical step at x = 100.
+        // Brush radius = 60.0 logical -> at 1x, blur_k = 26; at 2x, 52; at 3x, 78.
+        let sample_at_scale = |scale: f64| -> u8 {
+            let w = (200.0 * scale) as u32;
+            let h = (200.0 * scale) as u32;
+            let mut img = make_vertical_step_image(w, h, 0, 255);
+            let shape = AnnotationShape::BlurBrush {
+                points: vec![LogicalPoint::new(100.0, 100.0)],
+                radius: 60.0,
+            };
+            composite_annotations(&mut img, LogicalPoint::new(0.0, 0.0), scale, &[shape]);
+            // Sample at logical (130, 100): 30 logical px inside the bright half,
+            // inside the 60 logical px brush radius. At 3x that is 90 physical px
+            // from the edge (beyond the old hard-capped 3 * 26 = 78 px spread).
+            pixel_r(&img, (130.0 * scale) as u32, (100.0 * scale) as u32)
+        };
+
+        let p1 = sample_at_scale(1.0);
+        let p2 = sample_at_scale(2.0);
+        let p3 = sample_at_scale(3.0);
+
+        assert!(
+            p1 < 230 && p2 < 230 && p3 < 230,
+            "expected blurred pixels at 1x/2x/3x, got p1={p1}, p2={p2}, p3={p3}"
+        );
+        assert!(
+            p1.abs_diff(p2) <= 10 && p1.abs_diff(p3) <= 10,
+            "expected DPI-consistent blur intensity, got p1={p1}, p2={p2}, p3={p3}"
+        );
+    }
+
+    #[test]
+    fn blur_brush_three_pass_padding_avoids_edge_clipping() {
+        // With scale = 1.0 and radius = 50.0, blur_k = 26:
+        // - Old 1-pass pad = 50 + 26 + 2 = 78  -> right ROI edge at x = 278.
+        // - New 3-pass pad = 50 + 78 + 2 = 130 -> right ROI edge at x = 330.
+        // Place a bright wall starting at x = 285 (outside old ROI, inside 3-pass spread).
+        let mut img = make_vertical_step_image(400, 256, 0, 0);
+        for y in 0..img.size.height {
+            for x in 285..img.size.width {
+                let idx = ((y as usize) * (img.size.width as usize) + (x as usize)) * 4;
+                img.rgba[idx] = 255;
+                img.rgba[idx + 1] = 255;
+                img.rgba[idx + 2] = 255;
+                img.rgba[idx + 3] = 255;
+            }
+        }
+
+        let shape = AnnotationShape::BlurBrush {
+            points: vec![LogicalPoint::new(200.0, 128.0)],
+            radius: 50.0,
+        };
+        composite_annotations(&mut img, LogicalPoint::new(0.0, 0.0), 1.0, &[shape]);
+
+        // Inside the brush near its right edge (x = 235, 50 px from the bright wall),
+        // 3-pass blur (spread 78 px) must pull energy from x >= 285.
+        let near_edge = pixel_r(&img, 235, 128);
+        assert!(
+            near_edge > 0,
+            "expected bright wall outside old 1-pass pad to contribute to 3-pass blur, got {near_edge}"
+        );
+    }
+
+    #[test]
+    fn div_win_fast_matches_rounded_division_at_large_windows() {
+        // Explicit adversarial regression point that previously rounded off-by-1 with 24-bit shift.
+        let inv_195 = box_blur_inv(195);
+        assert_eq!(div_win_fast(43_387, inv_195), 222);
+
+        for k in [1_u32, 26, 28, 52, 56, 78, 84, 200, 256]
+            .into_iter()
+            .chain(97..=128)
+        {
+            let win = 2 * k + 1;
+            let inv = box_blur_inv(win);
+            let max_sum = 255 * win;
+            for sum in 0..=max_sum {
+                let expected = ((sum + win / 2) / win) as u8;
+                let actual = div_win_fast(sum, inv);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for k={k}, win={win}, sum={sum}: actual={actual}, expected={expected}"
+                );
+            }
+        }
+
+        // Verify explicit 3x max case (k=84, win=169) and an even larger window
+        // do not overflow or wrap with u64 arithmetic.
+        let inv_169 = box_blur_inv(169);
+        assert_eq!(div_win_fast(255 * 169, inv_169), 255);
+        let inv_401 = box_blur_inv(401);
+        assert_eq!(div_win_fast(255 * 401, inv_401), 255);
+
+        // Verify exact nearest-integer bound documented on `box_blur_inv`:
+        // win = 2_901 (k = 1_450) matches at the tightest sum; win = 2_953
+        // (k = 1_476, sum = 745_632) is the first actual 1-LSB mismatch.
+        let inv_2901 = box_blur_inv(2_901);
+        let s_2901 = 255 * 2_901;
+        assert_eq!(
+            div_win_fast(s_2901, inv_2901),
+            ((s_2901 + 2_901 / 2) / 2_901) as u8
+        );
+        let inv_2953 = box_blur_inv(2_953);
+        assert_eq!((745_632_u32 + 2_953 / 2) / 2_953, 252);
+        assert_eq!(div_win_fast(745_632, inv_2953), 253);
+    }
+
+    #[test]
+    fn blur_brush_handles_extreme_scale_and_radius_without_overflow() {
+        let mut img = make_vertical_step_image(16, 16, 0, 255);
+        apply_blur_brush(&mut img, &[(8.0, 8.0)], 1e12, 1e9);
+        apply_blur_brush(&mut img, &[(2.0, 2.0), (14.0, 14.0)], 1e12, f64::MAX);
+        // Should blur without panicking on i32 overflow.
+        let p = pixel_r(&img, 8, 8);
+        assert!(p > 0 && p < 255, "expected blended pixel, got {p}");
+    }
+
+    #[test]
+    fn blur_brush_guards_non_finite_and_extreme_radius_values() {
+        let base = make_vertical_step_image(16, 16, 0, 255);
+
+        // Non-finite and non-positive radii must be ignored cleanly without
+        // mutating the image or introducing NaN blend weights.
+        for bad_radius in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -10.0, 0.0] {
+            let mut img = base.clone();
+            apply_blur_brush(&mut img, &[(8.0, 8.0)], bad_radius, 2.0);
+            assert_eq!(
+                img.rgba, base.rgba,
+                "expected image unchanged for bad_radius={bad_radius}"
+            );
+        }
+
+        // f64::MAX radius with normal and edge-case scale factors must blend
+        // cleanly without NaN weights, panics, or overflow.
+        for scale in [1.0, f64::NAN, 0.0, -2.0, f64::INFINITY, f64::MAX] {
+            let mut img = base.clone();
+            apply_blur_brush(&mut img, &[(8.0, 8.0)], f64::MAX, scale);
+            let p = pixel_r(&img, 8, 8);
+            assert!(
+                p > 0 && p < 255,
+                "expected clean blend for f64::MAX radius at scale={scale}, got {p}"
+            );
+        }
+    }
 }

@@ -9,9 +9,9 @@
 基于 **Rust** 与 **Native Shell (NSH)** 打造的开源、原生极速桌面截图与录屏应用。<br/>
 为 **macOS 15+** 深度打磨，架构上已为 Windows / Linux 跨平台后端与未来 TSX 扩展做好准备。
 
-[![Version](https://img.shields.io/badge/version-v0.1.4-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
+[![Version](https://img.shields.io/badge/version-v0.2.0-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181b.svg?style=flat-square&logo=apple&logoColor=white)](#快速上手)
-[![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.10-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#架构概览)
+[![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.11-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#架构概览)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6.svg?style=flat-square)](./LICENSE-MIT)
 
 [English](./README.md) · **[简体中文](./README.zh-CN.md)**
@@ -64,10 +64,10 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 - **分段防崩溃与异常告警**：每 10 秒定期刷新 `moof` + `mdat` 片段，意外中断时已完成片段依然可播放；`SCStreamDelegate` 捕获异常停止事件、记录音视频丢帧遥测，并在预览弹窗 `status_note` 中提示中断原因，同时保留已抢救的视频文件。
 - **高画质紧凑 GIF（10 / 15 FPS）**：GPU 缩放与光标采集，配合帧间差分脏矩形裁剪、Lanczos-3 重采样与 Wu + Oklab 调色板量化。
 - **系统音频、麦克风与演示高亮**：自动排除应用自身音频杜绝啸叫；可选点击波纹高亮与自适应宽度按键回显（Keystroke HUD），自动遵循「减弱动态效果」。
-- **极简悬浮条、时间轴裁剪 & 录后即时预览**：录制中在选区外显示时长与停止（`■`）胶囊；停止后弹出原生预览窗，支持流式首帧秒开、**首尾裁剪手柄**（MP4 无损秒裁 / GIF 帧区间裁剪）、**用播放器打开**、**保存（`⌘S`）**、**复制（`⌘C`）**或**放弃（`Esc`）**。
+- **极简悬浮条、时间轴裁剪 & 录后即时预览**：录制中在选区外显示时长、**暂停/继续**、实时**麦克风电平**、可选**倒计时**与停止（`■`）胶囊；停止后弹出原生预览窗，支持流式首帧秒开、**首尾裁剪手柄**（MP4 无损秒裁 / GIF 帧区间裁剪）、**用播放器打开**、**保存（`⌘S`）**、**复制（`⌘C`）**或**放弃**（删除未保存录制前会先确认）。
 
 <div align="center">
-  <img src="./docs/assets/recording-preview.png" alt="Apus v0.1.4 录屏预览与时间轴裁剪" width="760" />
+  <img src="./docs/assets/recording-preview.png" alt="Apus v0.2.0 录屏预览与时间轴裁剪" width="760" />
 </div>
 
 ### 🎯 瞬时多屏冻结与智能吸附
@@ -84,6 +84,7 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 
 - **矢量与文字标注**：箭头、矩形、椭圆、直线、自由画笔、荧光笔、序号步骤、支持中文输入法的文字标注、聚光灯镂空；支持二次拖拽编辑与撤销/重做（`⌘Z` / `⌘⇧Z`）。
 - **四合一打码**：经典像素马赛克 × 平滑高斯模糊，均支持框选与画笔涂抹。
+- **多格式导出与二维码识别**：支持保存 PNG / JPEG / WebP（保留 Display P3 ICC 配置，超大 WebP 自动安全回退为 PNG），并内置离线二维码/条码识别胶囊，一键复制或打开链接。
 
 <div align="center">
   <img src="./docs/assets/annotations-toolbar.png" alt="Apus 磨砂悬浮工具栏与矢量标注" width="820" />
@@ -100,21 +101,22 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 </div>
 
 ### 📌 增强型桌面贴图（Smart Pin）
-按 `P` 将任意截图变成无边框置顶悬浮窗：
+按 `P` 将任意截图变成无边框置顶悬浮窗。菜单栏 **贴出剪贴板** 与 `apus://pin-clipboard` 可将当前剪贴板图片或文字卡片贴出：
 - **光标锚定 120fps 缩放**：触控板双指捏合、滚轮或拖拽边角等比缩放。
 - **透明度调节**：`⌘ + 滚轮`（或 `[` / `]`）实时调整透明度。
 - **贴图内直接 OCR**：对桌面悬浮贴图按 `O` 即可选字复制。
+- **点击穿透**：按 `C` 让点击穿过贴图，再通过解锁胶囊恢复交互。
 - **极简交互**：右键或悬停 `⋯` 展开微工具栏，双击或 `Esc` 关闭。
 
 <div align="center">
-  <img src="./docs/assets/smart-pin.png" alt="Apus v0.1.4 悬浮贴图" width="460" />
+  <img src="./docs/assets/smart-pin.png" alt="Apus v0.2.0 悬浮贴图" width="460" />
 </div>
 
 ### ⚙️ macOS 原生偏好设置
 双语（简体中文 / English）原生偏好设置窗口，支持深浅色主题、全局快捷键热切换、工具栏自定义、sRGB / Display P3 色彩配置、保存目录选择、**登录时启动**、**应用内检查更新**与渐进式权限管理。
 
 <div align="center">
-  <img src="./docs/assets/preferences-general.png" alt="Apus v0.1.4 偏好设置" width="520" />
+  <img src="./docs/assets/preferences-general.png" alt="Apus v0.2.0 偏好设置" width="520" />
 </div>
 
 ### ⚡ 轻量克制的内存设计
@@ -149,11 +151,13 @@ Apus 内置 4 层内存回收闭环，避免重操作后常驻内存虚高：
 | **录屏预览** | 步进 ±100ms / ±1s | `←` / `→`（按住 `Shift` 为 ±1s） |
 | **录屏预览** | 设置裁剪起 / 止点 | `[` / `]` |
 | **录屏预览** | 保存 / 复制录屏 | `⌘S` / `⌘C` |
-| **录屏预览** | 放弃并关闭 | `Esc` |
+| **录屏预览** | 放弃录制（需确认） | `Esc` / 关闭窗口 |
 | **悬浮贴图** | 光标锚定缩放 | 双指捏合 / 滚轮 / 拖拽边角 |
 | **悬浮贴图** | 调节透明度 | `⌘ + 滚轮` 或 `[` / `]` |
 | **悬浮贴图** | 恢复 100% 大小与不透明 | `0` |
 | **悬浮贴图** | 展开快捷菜单 | 右键点击 |
+| **悬浮贴图** | 切换点击穿透 | `C` |
+| **悬浮贴图** | 贴出剪贴板图片或文字 | 菜单栏 · 贴出剪贴板 |
 
 </details>
 
@@ -195,11 +199,11 @@ cargo run -p apus-app
 Apus 保持严格的单向 Crate 依赖边界，确保核心领域逻辑零 OS/UI 依赖：
 
 ```text
-nsh.json        # NSH v0.10.0 应用清单（overlay/screenSaver 窗口层级、菜单栏 Accessory 策略与 TSX 扩展入口）
+nsh.json        # NSH v0.11.0 应用清单（overlay/screenSaver 窗口层级、菜单栏 Accessory 策略与 TSX 扩展入口）
 crates/
 ├── core/       # 纯 Rust 领域逻辑（坐标换算、智能吸附、标注与模糊、滚动拼接、GIF 量化、fMP4 box 工具）
 ├── platform/   # 跨平台 Trait 与 macOS 15+ 后端（ScreenCaptureKit、AVAssetWriter fMP4、AVPlayer 预览、Vision 子进程、objc2）
-└── app/        # NSH v0.10.0 纯 Rust 视图（overlay / pin / scroll / recording/preview / settings）、AppBridge 与 nsh-testing 测试
+└── app/        # NSH v0.11.0 纯 Rust 视图（overlay / pin / scroll / recording/preview / settings）、AppBridge 与 nsh-testing 测试
 scripts/        # macOS 打包、签名、图标生成与 E2E 验证脚本
 ```
 

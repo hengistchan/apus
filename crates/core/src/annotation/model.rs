@@ -380,7 +380,7 @@ impl AnnotationShape {
             | Self::Ellipse { rect, .. }
             | Self::Mosaic { rect, .. }
             | Self::BlurRect { rect, .. }
-            | Self::Spotlight { rect, .. } => Some(*rect),
+            | Self::Spotlight { rect, .. } => Some(normalize_logical_rect(*rect)),
             Self::Freehand {
                 points,
                 stroke_width,
@@ -509,6 +509,7 @@ impl AnnotationShape {
                 fill_mode,
                 ..
             } => {
+                let rect = normalize_logical_rect(*rect);
                 let edge_tol = (*stroke_width * 0.5 + tolerance).max(6.0);
                 let expanded = LogicalRect::new(
                     rect.x - edge_tol,
@@ -539,6 +540,7 @@ impl AnnotationShape {
                 fill_mode,
                 ..
             } => {
+                let rect = normalize_logical_rect(*rect);
                 let rx = rect.width * 0.5;
                 let ry = rect.height * 0.5;
                 if rx < 0.5 || ry < 0.5 {
@@ -620,6 +622,7 @@ impl AnnotationShape {
             Self::Mosaic { rect, .. }
             | Self::BlurRect { rect, .. }
             | Self::Spotlight { rect, .. } => {
+                let rect = normalize_logical_rect(*rect);
                 let pad = tolerance.min(4.0);
                 let hit = LogicalRect::new(
                     rect.x - pad,
@@ -963,6 +966,80 @@ fn min_distance_to_logical_polyline(p: LogicalPoint, points: &[LogicalPoint]) ->
         }
     }
     best_sq.sqrt()
+}
+
+/// Constrains a shape drag endpoint when `Shift` is held:
+/// - `Rectangle`, `Ellipse`, `Mosaic`, `Spotlight`: locks width and height to
+///   a square/circle bounding box using the larger axis delta.
+/// - `Line`, `Arrow`: snaps the vector angle to the nearest 45-degree increment
+///   while preserving length.
+/// - All other tools return `end` unchanged.
+#[must_use]
+pub fn constrain_shape_end(
+    tool: AnnotationTool,
+    start: LogicalPoint,
+    end: LogicalPoint,
+) -> LogicalPoint {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    if !dx.is_finite() || !dy.is_finite() {
+        return start;
+    }
+
+    match tool {
+        AnnotationTool::Rectangle
+        | AnnotationTool::Ellipse
+        | AnnotationTool::Mosaic
+        | AnnotationTool::Spotlight => {
+            let side = dx.abs().max(dy.abs());
+            let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+            let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+            LogicalPoint::new(start.x + side * sx, start.y + side * sy)
+        }
+        AnnotationTool::Line | AnnotationTool::Arrow => {
+            let dist = dx.hypot(dy);
+            if dist <= 1e-9 {
+                return start;
+            }
+            let angle = dy.atan2(dx);
+            let step = std::f64::consts::FRAC_PI_4;
+            let snapped = (angle / step).round() * step;
+            LogicalPoint::new(
+                start.x + dist * snapped.cos(),
+                start.y + dist * snapped.sin(),
+            )
+        }
+        AnnotationTool::Select
+        | AnnotationTool::Pen
+        | AnnotationTool::Highlighter
+        | AnnotationTool::Numbered
+        | AnnotationTool::Text => end,
+    }
+}
+
+/// Returns a rectangle with non-negative `width` and `height` so live draft
+/// shapes dragged leftward or upward still produce valid bounding boxes.
+#[must_use]
+pub const fn normalize_logical_rect(rect: LogicalRect) -> LogicalRect {
+    let x = if rect.width < 0.0 {
+        rect.x + rect.width
+    } else {
+        rect.x
+    };
+    let y = if rect.height < 0.0 {
+        rect.y + rect.height
+    } else {
+        rect.y
+    };
+    LogicalRect::new(x, y, rect.width.abs(), rect.height.abs())
+}
+
+/// Nudges a committed annotation by `(dx, dy)` logical points (ignoring
+/// non-finite offsets).
+pub fn nudge_shape(shape: &mut AnnotationShape, dx: f64, dy: f64) {
+    if dx.is_finite() && dy.is_finite() {
+        shape.translate(dx, dy);
+    }
 }
 
 /// Computes the two wing points of an arrowhead at `end` pointing away from `start`.

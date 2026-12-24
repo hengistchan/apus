@@ -1,6 +1,6 @@
 //! Cross-window reactive session DTOs owned by [`super::AppBridge`].
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use apus_core::coords::{DisplayInfo, LogicalPoint, LogicalRect, PhysicalSize};
 use apus_core::image::RgbaImageData;
@@ -26,10 +26,50 @@ pub struct CaptureSession {
     pub id: u64,
     /// Screenshot vs. Recording region selection mode.
     pub mode: OverlayMode,
-    /// Captured native frames (one per active display).
-    pub frames: Arc<Vec<CapturedFrame>>,
+    /// Total number of captured displays in this session.
+    pub display_count: usize,
+    /// Index of the primary display within `frames` (defaults to `0`).
+    pub primary_index: usize,
+    /// Captured native frames (one slot per active display), drained via
+    /// [`Self::take_frame`] when each display's `OverlayController` is created
+    /// so `Bgra8` source buffers are released immediately after RGBA swizzle.
+    pub frames: Arc<Mutex<Vec<Option<CapturedFrame>>>>,
     /// Z-order window snapshot captured before showing any overlay window.
     pub windows: Arc<WindowSnapshot>,
+}
+
+impl CaptureSession {
+    /// Wraps captured display frames into a drainable [`CaptureSession`].
+    #[must_use]
+    pub fn from_frames(
+        id: u64,
+        mode: OverlayMode,
+        frames: Vec<CapturedFrame>,
+        windows: Arc<WindowSnapshot>,
+    ) -> Self {
+        let display_count = frames.len();
+        let primary_index = frames
+            .iter()
+            .position(|f| f.display.is_primary)
+            .unwrap_or(0);
+        let slots = frames.into_iter().map(Some).collect();
+        Self {
+            id,
+            mode,
+            display_count,
+            primary_index,
+            frames: Arc::new(Mutex::new(slots)),
+            windows,
+        }
+    }
+
+    /// Takes ownership of the captured frame at `idx`, leaving `None` behind so
+    /// the original buffer drops as soon as the caller finishes converting it.
+    #[must_use]
+    pub fn take_frame(&self, idx: usize) -> Option<CapturedFrame> {
+        let mut guard = self.frames.lock().ok()?;
+        guard.get_mut(idx)?.take()
+    }
 }
 
 impl PartialEq for CaptureSession {

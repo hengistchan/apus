@@ -15,9 +15,10 @@ pub use layout::{
 };
 pub use model::{
     AnnotationHandle, AnnotationShape, AnnotationStyle, AnnotationTool, MosaicDrawMode,
-    MosaicStyle, ShapeFillMode, arrow_head_wings, contrasting_ink, simplify_polyline,
+    MosaicStyle, ShapeFillMode, arrow_head_wings, constrain_shape_end, contrasting_ink,
+    normalize_logical_rect, nudge_shape, simplify_polyline,
 };
-pub use raster::composite_annotations;
+pub use raster::{composite_annotations, physical_blur_radius};
 
 #[cfg(test)]
 mod tests {
@@ -241,6 +242,95 @@ mod tests {
     }
 
     #[test]
+    fn physical_blur_radius_scales_the_retina_cap_with_backing_factor() {
+        assert_eq!(physical_blur_radius(20, 1.0), 20);
+        assert_eq!(
+            physical_blur_radius(20, 2.0),
+            40,
+            "Retina L-blur must keep the same logical strength as 1x"
+        );
+        assert_eq!(physical_blur_radius(4, 1.0), 10);
+        assert_eq!(physical_blur_radius(40, 2.0), 56);
+    }
+
+    #[test]
+    fn reverse_drag_negative_mosaic_and_blur_rects_still_redact_pixels() {
+        let size = PhysicalSize::new(40, 40);
+        let mut rgba = Vec::with_capacity(40 * 40 * 4);
+        for y in 0..40u32 {
+            for x in 0..40u32 {
+                let v = if (x + y) % 2 == 0 { 200u8 } else { 40u8 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let original = rgba.clone();
+
+        let mut mosaic_img = RgbaImageData {
+            size,
+            rgba: original.clone(),
+        };
+        composite_annotations(
+            &mut mosaic_img,
+            LogicalPoint::new(0.0, 0.0),
+            1.0,
+            &[AnnotationShape::Mosaic {
+                rect: LogicalRect::new(18.0, 18.0, -12.0, -12.0),
+                block_size: 6,
+            }],
+        );
+        assert_ne!(
+            sample_pixel(
+                &mosaic_img.rgba,
+                mosaic_img.size,
+                PhysicalPoint::new(10, 10)
+            ),
+            sample_pixel(&original, size, PhysicalPoint::new(10, 10)),
+            "reverse-drag Mosaic must pixelate the normalized box"
+        );
+        assert_eq!(
+            sample_pixel(
+                &mosaic_img.rgba,
+                mosaic_img.size,
+                PhysicalPoint::new(30, 30)
+            ),
+            sample_pixel(&original, size, PhysicalPoint::new(30, 30)),
+            "pixels outside the reverse-drag Mosaic must stay untouched"
+        );
+
+        let mut blur_img = RgbaImageData {
+            size,
+            rgba: original.clone(),
+        };
+        composite_annotations(
+            &mut blur_img,
+            LogicalPoint::new(0.0, 0.0),
+            1.0,
+            &[AnnotationShape::BlurRect {
+                rect: LogicalRect::new(22.0, 20.0, -14.0, -10.0),
+                blur_radius: 12,
+            }],
+        );
+        assert_ne!(
+            sample_pixel(&blur_img.rgba, blur_img.size, PhysicalPoint::new(12, 14)),
+            sample_pixel(&original, size, PhysicalPoint::new(12, 14)),
+            "reverse-drag BlurRect must blur the normalized box"
+        );
+    }
+
+    #[test]
+    fn reverse_drag_negative_mosaic_hit_test_covers_visible_box() {
+        let shape = AnnotationShape::Mosaic {
+            rect: LogicalRect::new(40.0, 30.0, -20.0, -10.0),
+            block_size: 8,
+        };
+        assert_eq!(
+            shape.hit_test(LogicalPoint::new(30.0, 25.0), 2.0),
+            Some(crate::annotation::AnnotationHandle::Body)
+        );
+        assert_eq!(shape.hit_test(LogicalPoint::new(10.0, 10.0), 2.0), None);
+    }
+
+    #[test]
     fn composite_new_p0_shapes_ellipse_line_pen_highlighter_and_numbered() {
         let size = PhysicalSize::new(80, 80);
         let rgba = vec![255u8; 80 * 80 * 4];
@@ -452,5 +542,78 @@ mod tests {
         // Outside both spotlights -> dimmed by 0.5 (~100).
         let idx_out = (2 * 80 + 2) * 4;
         assert!((98..=102).contains(&img.rgba[idx_out]));
+    }
+
+    #[test]
+    fn constrain_shape_end_locks_square_circle_and_45deg_angles() {
+        let start = LogicalPoint::new(100.0, 100.0);
+
+        // Square / circle locks to larger delta and preserves quadrant signs.
+        let sq = constrain_shape_end(
+            AnnotationTool::Rectangle,
+            start,
+            LogicalPoint::new(180.0, 130.0),
+        );
+        assert_eq!(sq, LogicalPoint::new(180.0, 180.0));
+
+        let neg_circle = constrain_shape_end(
+            AnnotationTool::Ellipse,
+            start,
+            LogicalPoint::new(60.0, 20.0),
+        );
+        assert_eq!(neg_circle, LogicalPoint::new(20.0, 20.0));
+
+        let mosaic_sq = constrain_shape_end(
+            AnnotationTool::Mosaic,
+            start,
+            LogicalPoint::new(120.0, 50.0),
+        );
+        assert_eq!(mosaic_sq, LogicalPoint::new(150.0, 50.0));
+
+        let spotlight_sq = constrain_shape_end(
+            AnnotationTool::Spotlight,
+            start,
+            LogicalPoint::new(40.0, 120.0),
+        );
+        assert_eq!(spotlight_sq, LogicalPoint::new(40.0, 160.0));
+
+        // Line / arrow snaps to nearest 45-degree angle preserving length.
+        let horiz =
+            constrain_shape_end(AnnotationTool::Line, start, LogicalPoint::new(200.0, 105.0));
+        assert!((horiz.y - 100.0).abs() < 1e-6);
+        assert!(horiz.x > 200.0);
+
+        let diag = constrain_shape_end(
+            AnnotationTool::Arrow,
+            start,
+            LogicalPoint::new(150.0, 145.0),
+        );
+        let dx = diag.x - start.x;
+        let dy = diag.y - start.y;
+        assert!((dx - dy).abs() < 1e-6);
+
+        // Non-geometric tools pass through unchanged.
+        let free = LogicalPoint::new(123.0, 456.0);
+        assert_eq!(constrain_shape_end(AnnotationTool::Pen, start, free), free);
+    }
+
+    #[test]
+    fn nudge_shape_translates_and_ignores_non_finite_deltas() {
+        let mut rect = AnnotationShape::Rectangle {
+            rect: LogicalRect::new(10.0, 20.0, 30.0, 40.0),
+            color: RgbaColor::new(255, 0, 0, 255),
+            stroke_width: 2.0,
+            fill_mode: ShapeFillMode::None,
+        };
+        nudge_shape(&mut rect, -5.0, 12.0);
+        assert_eq!(
+            rect.bounding_box(),
+            Some(LogicalRect::new(5.0, 32.0, 30.0, 40.0))
+        );
+        nudge_shape(&mut rect, f64::NAN, 10.0);
+        assert_eq!(
+            rect.bounding_box(),
+            Some(LogicalRect::new(5.0, 32.0, 30.0, 40.0))
+        );
     }
 }

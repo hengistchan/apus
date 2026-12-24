@@ -132,6 +132,7 @@ pub struct Strings {
     pub pin_copied_image: &'static str,
     pub pin_reset_transform: &'static str,
     pub tray_fix_pins: &'static str,
+    pub tray_pin_clipboard: &'static str,
     pub toast_pins_recovered: &'static str,
 
     // Screen Recording
@@ -151,6 +152,9 @@ pub struct Strings {
     pub rec_pause: &'static str,
     pub rec_open_player: &'static str,
     pub rec_discard: &'static str,
+    pub rec_discard_confirm_title: &'static str,
+    pub rec_discard_confirm_body: &'static str,
+    pub rec_discard_confirm_cancel: &'static str,
     pub rec_copy_file: &'static str,
     pub rec_save_local: &'static str,
     pub rec_click_highlight: &'static str,
@@ -204,10 +208,48 @@ pub struct Strings {
     pub color_profile_desc: &'static str,
     pub color_profile_srgb: &'static str,
     pub color_profile_p3: &'static str,
+    pub save_format_label: &'static str,
+    pub save_format_desc: &'static str,
+    pub image_quality_label: &'static str,
+    pub image_quality_lossless: &'static str,
+    pub filename_template_label: &'static str,
+    pub filename_template_desc: &'static str,
+    pub filename_preview_label: &'static str,
+    pub filename_preset_datetime: &'static str,
+    pub filename_preset_compact: &'static str,
+    pub filename_preset_unix: &'static str,
+    pub save_notifications_label: &'static str,
+    pub save_notifications_desc: &'static str,
+    pub rec_countdown_label: &'static str,
+    pub rec_countdown_desc: &'static str,
+    pub rec_countdown_off: &'static str,
+    pub rec_countdown_3s: &'static str,
+    pub rec_defaults_label: &'static str,
+    pub rec_defaults_desc: &'static str,
+    pub pin_click_through_tip: &'static str,
+    pub pin_click_through_on: &'static str,
+    pub pin_click_through_off: &'static str,
+    pub pin_click_through_unlock: &'static str,
+    pub pin_qr_copy: &'static str,
+    pub pin_qr_open: &'static str,
+    pub pin_qr_copied: &'static str,
+    pub pin_qr_open_failed: &'static str,
+    pub barcode_dismiss_tip: &'static str,
+
+    // Notifications
+    pub notify_title: &'static str,
+    pub notify_pin_clipboard_image_unsupported: &'static str,
+    pub notify_pin_clipboard_text_unsupported: &'static str,
+    pub notify_clipboard_empty: &'static str,
+    pub notify_recent_missing: &'static str,
+    pub notify_capture_failed: &'static str,
+    pub notify_settings_persist_failed: &'static str,
+    pub notify_webp_saved_as_png: &'static str,
 
     // Tray menu
     pub tray_capture_area: &'static str,
     pub tray_record_screen: &'static str,
+    pub tray_recent_captures: &'static str,
     pub tray_preferences: &'static str,
     pub tray_check_updates: &'static str,
     pub tray_quit: &'static str,
@@ -339,6 +381,7 @@ const EN: Strings = Strings {
     pin_copied_image: "Copied image",
     pin_reset_transform: "Reset 100%",
     tray_fix_pins: "Fix Unresponsive Pins",
+    tray_pin_clipboard: "Pin Clipboard",
     toast_pins_recovered: "Recovered unresponsive pins",
 
     record_shortcut: "Record shortcut",
@@ -357,6 +400,9 @@ const EN: Strings = Strings {
     rec_pause: "Pause",
     rec_open_player: "Open in player",
     rec_discard: "Discard",
+    rec_discard_confirm_title: "Discard this recording?",
+    rec_discard_confirm_body: "The unsaved recording will be deleted.",
+    rec_discard_confirm_cancel: "Keep",
     rec_copy_file: "Copy to clipboard",
     rec_save_local: "Save to disk",
     rec_click_highlight: "Clicks",
@@ -409,9 +455,46 @@ const EN: Strings = Strings {
     color_profile_desc: "Display P3 preserves wide-gamut colors with an embedded ICC profile",
     color_profile_srgb: "sRGB",
     color_profile_p3: "Display P3",
+    save_format_label: "Image format",
+    save_format_desc: "Default format for saved screenshots and pins",
+    image_quality_label: "Quality",
+    image_quality_lossless: "Lossless",
+    filename_template_label: "Filename",
+    filename_template_desc: "Template used for auto-saved screenshots",
+    filename_preview_label: "Preview",
+    filename_preset_datetime: "Date & time",
+    filename_preset_compact: "Underscore",
+    filename_preset_unix: "Timestamp",
+    save_notifications_label: "Notifications",
+    save_notifications_desc: "Show a notification after saving a screenshot",
+    rec_countdown_label: "Countdown",
+    rec_countdown_desc: "Optional delay before screen recording begins",
+    rec_countdown_off: "Off",
+    rec_countdown_3s: "3s",
+    rec_defaults_label: "Recording",
+    rec_defaults_desc: "Default format, codec, and overlay indicators for new recordings",
+    pin_click_through_tip: "Toggle click-through",
+    pin_click_through_on: "Click-through on",
+    pin_click_through_off: "Click-through off",
+    pin_click_through_unlock: "Interactive",
+    pin_qr_copy: "Copy QR",
+    pin_qr_open: "Open URL",
+    pin_qr_copied: "Copied barcode",
+    pin_qr_open_failed: "Could not open URL",
+    barcode_dismiss_tip: "Dismiss barcode",
+
+    notify_title: "Apus",
+    notify_pin_clipboard_image_unsupported: "Pinning images directly from the clipboard is not available yet.",
+    notify_pin_clipboard_text_unsupported: "Pinning text directly from the clipboard is not available yet.",
+    notify_clipboard_empty: "Clipboard is empty.",
+    notify_recent_missing: "File no longer exists and was removed from Recent Captures.",
+    notify_capture_failed: "Could not capture the screen. Try again.",
+    notify_settings_persist_failed: "Could not save preferences to disk.",
+    notify_webp_saved_as_png: "This image is too tall for WebP, so it was saved as PNG.",
 
     tray_capture_area: "Capture Area",
     tray_record_screen: "Record Screen",
+    tray_recent_captures: "Recent Captures",
     tray_preferences: "Preferences…",
     tray_check_updates: "Check for Updates…",
     tray_quit: "Quit Apus",
@@ -541,6 +624,7 @@ const ZH_CN: Strings = Strings {
     pin_copied_image: "已复制图片",
     pin_reset_transform: "重置 100%",
     tray_fix_pins: "修复无响应贴图",
+    tray_pin_clipboard: "贴出剪贴板",
     toast_pins_recovered: "已修复无响应贴图",
 
     record_shortcut: "录屏快捷键",
@@ -559,6 +643,9 @@ const ZH_CN: Strings = Strings {
     rec_pause: "暂停",
     rec_open_player: "用播放器打开",
     rec_discard: "丢弃",
+    rec_discard_confirm_title: "要丢弃这段录制吗？",
+    rec_discard_confirm_body: "未保存的录制将被删除。",
+    rec_discard_confirm_cancel: "保留",
     rec_copy_file: "复制到剪贴板",
     rec_save_local: "保存到本地",
     rec_click_highlight: "点击高亮",
@@ -611,9 +698,46 @@ const ZH_CN: Strings = Strings {
     color_profile_desc: "Display P3 会嵌入广色域 ICC 配置文件（sRGB 跨设备兼容性最好）",
     color_profile_srgb: "sRGB",
     color_profile_p3: "Display P3",
+    save_format_label: "保存格式",
+    save_format_desc: "保存截图与贴图时的默认文件格式",
+    image_quality_label: "画质",
+    image_quality_lossless: "无损",
+    filename_template_label: "文件命名",
+    filename_template_desc: "自动保存截图时的文件名模板",
+    filename_preview_label: "预览",
+    filename_preset_datetime: "日期与时间",
+    filename_preset_compact: "下划线分隔",
+    filename_preset_unix: "时间戳",
+    save_notifications_label: "保存通知",
+    save_notifications_desc: "保存截图后显示系统通知",
+    rec_countdown_label: "录制倒计时",
+    rec_countdown_desc: "开始录屏前的倒计时缓冲",
+    rec_countdown_off: "关闭",
+    rec_countdown_3s: "3 秒",
+    rec_defaults_label: "录屏默认项",
+    rec_defaults_desc: "新录屏的默认格式、编码与画面指示器",
+    pin_click_through_tip: "切换鼠标穿透",
+    pin_click_through_on: "已开启鼠标穿透",
+    pin_click_through_off: "已关闭鼠标穿透",
+    pin_click_through_unlock: "恢复交互",
+    pin_qr_copy: "复制二维码",
+    pin_qr_open: "打开链接",
+    pin_qr_copied: "已复制码内容",
+    pin_qr_open_failed: "无法打开链接",
+    barcode_dismiss_tip: "关闭二维码",
+
+    notify_title: "Apus",
+    notify_pin_clipboard_image_unsupported: "暂不支持直接从剪贴板贴图。",
+    notify_pin_clipboard_text_unsupported: "暂不支持直接从剪贴板贴入文字。",
+    notify_clipboard_empty: "剪贴板为空。",
+    notify_recent_missing: "文件已不存在，已从最近截图中移除。",
+    notify_capture_failed: "无法截取屏幕，请重试。",
+    notify_settings_persist_failed: "无法将偏好设置写入磁盘。",
+    notify_webp_saved_as_png: "图片高度超出 WebP 上限，已改存为 PNG。",
 
     tray_capture_area: "截取区域",
     tray_record_screen: "录制屏幕",
+    tray_recent_captures: "最近截图",
     tray_preferences: "偏好设置…",
     tray_check_updates: "检查更新…",
     tray_quit: "退出 Apus",
@@ -794,6 +918,42 @@ pub fn fmt_update_available(lang: ResolvedLanguage, tag: &str) -> String {
     }
 }
 
+/// Formats localized notification body when an image save succeeds.
+#[must_use]
+pub fn fmt_notify_saved(lang: ResolvedLanguage, name: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Saved {name}"),
+        ResolvedLanguage::ZhCn => format!("已保存 {name}"),
+    }
+}
+
+/// Formats localized notification body when an image save fails.
+#[must_use]
+pub fn fmt_notify_save_failed(lang: ResolvedLanguage, name: &str, err: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Failed to save {name}: {err}"),
+        ResolvedLanguage::ZhCn => format!("保存 {name} 失败：{err}"),
+    }
+}
+
+/// Formats localized notification body when copying an image to the clipboard fails.
+#[must_use]
+pub fn fmt_notify_copy_failed(lang: ResolvedLanguage, err: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Failed to copy image: {err}"),
+        ResolvedLanguage::ZhCn => format!("复制图片失败：{err}"),
+    }
+}
+
+/// Formats localized notification body when opening a recent capture fails.
+#[must_use]
+pub fn fmt_notify_open_recent_failed(lang: ResolvedLanguage, name: &str) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("Could not open {name}"),
+        ResolvedLanguage::ZhCn => format!("无法打开 {name}"),
+    }
+}
+
 impl Strings {
     /// Returns the localized tool name (with shortcut) for a [`ToolbarToolId`].
     #[must_use]
@@ -817,7 +977,7 @@ impl Strings {
 mod tests {
     use super::*;
 
-    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 155] {
+    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 159] {
         [
             ("prefs_window_title", s.prefs_window_title),
             ("prefs_subtitle", s.prefs_subtitle),
@@ -925,6 +1085,7 @@ mod tests {
             ("pin_copied_image", s.pin_copied_image),
             ("pin_reset_transform", s.pin_reset_transform),
             ("tray_fix_pins", s.tray_fix_pins),
+            ("tray_pin_clipboard", s.tray_pin_clipboard),
             ("toast_pins_recovered", s.toast_pins_recovered),
             ("record_shortcut", s.record_shortcut),
             ("record_shortcut_desc", s.record_shortcut_desc),
@@ -942,6 +1103,9 @@ mod tests {
             ("rec_pause", s.rec_pause),
             ("rec_open_player", s.rec_open_player),
             ("rec_discard", s.rec_discard),
+            ("rec_discard_confirm_title", s.rec_discard_confirm_title),
+            ("rec_discard_confirm_body", s.rec_discard_confirm_body),
+            ("rec_discard_confirm_cancel", s.rec_discard_confirm_cancel),
             ("rec_copy_file", s.rec_copy_file),
             ("rec_save_local", s.rec_save_local),
             ("rec_click_highlight", s.rec_click_highlight),
@@ -1005,8 +1169,53 @@ mod tests {
                 ("color_profile_desc", catalog.color_profile_desc),
                 ("color_profile_srgb", catalog.color_profile_srgb),
                 ("color_profile_p3", catalog.color_profile_p3),
+                ("save_format_label", catalog.save_format_label),
+                ("save_format_desc", catalog.save_format_desc),
+                ("image_quality_label", catalog.image_quality_label),
+                ("image_quality_lossless", catalog.image_quality_lossless),
+                ("filename_template_label", catalog.filename_template_label),
+                ("filename_template_desc", catalog.filename_template_desc),
+                ("filename_preview_label", catalog.filename_preview_label),
+                ("filename_preset_datetime", catalog.filename_preset_datetime),
+                ("filename_preset_compact", catalog.filename_preset_compact),
+                ("filename_preset_unix", catalog.filename_preset_unix),
+                ("save_notifications_label", catalog.save_notifications_label),
+                ("save_notifications_desc", catalog.save_notifications_desc),
+                ("rec_countdown_label", catalog.rec_countdown_label),
+                ("rec_countdown_desc", catalog.rec_countdown_desc),
+                ("rec_countdown_off", catalog.rec_countdown_off),
+                ("rec_countdown_3s", catalog.rec_countdown_3s),
+                ("rec_defaults_label", catalog.rec_defaults_label),
+                ("rec_defaults_desc", catalog.rec_defaults_desc),
+                ("pin_click_through_tip", catalog.pin_click_through_tip),
+                ("pin_click_through_on", catalog.pin_click_through_on),
+                ("pin_click_through_off", catalog.pin_click_through_off),
+                ("pin_click_through_unlock", catalog.pin_click_through_unlock),
+                ("pin_qr_copy", catalog.pin_qr_copy),
+                ("pin_qr_open", catalog.pin_qr_open),
+                ("pin_qr_copied", catalog.pin_qr_copied),
+                ("pin_qr_open_failed", catalog.pin_qr_open_failed),
+                ("barcode_dismiss_tip", catalog.barcode_dismiss_tip),
+                ("notify_title", catalog.notify_title),
+                (
+                    "notify_pin_clipboard_image_unsupported",
+                    catalog.notify_pin_clipboard_image_unsupported,
+                ),
+                (
+                    "notify_pin_clipboard_text_unsupported",
+                    catalog.notify_pin_clipboard_text_unsupported,
+                ),
+                ("notify_clipboard_empty", catalog.notify_clipboard_empty),
+                ("notify_recent_missing", catalog.notify_recent_missing),
+                ("notify_capture_failed", catalog.notify_capture_failed),
+                (
+                    "notify_settings_persist_failed",
+                    catalog.notify_settings_persist_failed,
+                ),
+                ("notify_webp_saved_as_png", catalog.notify_webp_saved_as_png),
                 ("tray_capture_area", catalog.tray_capture_area),
                 ("tray_record_screen", catalog.tray_record_screen),
+                ("tray_recent_captures", catalog.tray_recent_captures),
                 ("tray_preferences", catalog.tray_preferences),
                 ("tray_check_updates", catalog.tray_check_updates),
                 ("tray_quit", catalog.tray_quit),

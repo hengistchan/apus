@@ -4,7 +4,7 @@
 //! 1. **Dynamic-region masking** (`align.rs`): excludes static sidebars and
 //!    sticky headers/footers detected at `dy = 0`.
 //! 2. **Coarse-to-fine alignment + ZNCC verification** (`align.rs`): fast 1D
-//!    row-signature search followed by 2D RGB MAD, exact ±2px refinement, and
+//!    row-signature search followed by 2D RGB MAD, exact candidate re-score, and
 //!    Zero-Mean Normalized Cross-Correlation (`ZNCC >= 0.85`).
 //! 3. **Viewport tracking & invariant-safe splicing** (`mod.rs`): maintains
 //!    `cursor_y` inside `[min_y, max_y]` so bounce-back or reverse scrolling
@@ -16,6 +16,7 @@ mod align;
 mod tests;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::coords::PhysicalSize;
 use crate::image::RgbaImageData;
@@ -69,6 +70,11 @@ pub struct ScrollStitcher {
     frame_height: u32,
     total_height: u32,
     strips: VecDeque<Vec<u8>>,
+    /// Optional sticky header held separately so it is emitted once at the very
+    /// top instead of being stamped repeatedly on every upward strip.
+    leading_header: Vec<u8>,
+    /// Exact height (in physical rows) of `leading_header` (`0` when empty).
+    leading_header_rows: u32,
     /// Optional sticky footer held separately so it is emitted once at the very
     /// bottom instead of being stamped repeatedly on every downward strip.
     trailing_footer: Vec<u8>,
@@ -81,11 +87,11 @@ pub struct ScrollStitcher {
     /// Bottommost covered viewport coordinate (`>= 0`).
     max_y: i64,
     /// Most recently aligned frame at `cursor_y`.
-    last_frame: Vec<u8>,
+    last_frame: Arc<Vec<u8>>,
     /// Frame at `min_y`.
-    top_frame: Vec<u8>,
+    top_frame: Arc<Vec<u8>>,
     /// Frame at `max_y`.
-    bottom_frame: Vec<u8>,
+    bottom_frame: Arc<Vec<u8>>,
     frame_count: usize,
     mismatch_count: usize,
     last_stitch_edge: StitchEdge,
@@ -97,19 +103,22 @@ impl ScrollStitcher {
     pub fn new(first_frame: &RgbaImageData) -> Self {
         let mut strips = VecDeque::with_capacity(64);
         strips.push_back(first_frame.rgba.clone());
+        let initial_frame = Arc::new(first_frame.rgba.clone());
         Self {
             width: first_frame.size.width,
             frame_height: first_frame.size.height,
             total_height: first_frame.size.height,
             strips,
+            leading_header: Vec::new(),
+            leading_header_rows: 0,
             trailing_footer: Vec::new(),
             trailing_footer_rows: 0,
             cursor_y: 0,
             min_y: 0,
             max_y: 0,
-            last_frame: first_frame.rgba.clone(),
-            top_frame: first_frame.rgba.clone(),
-            bottom_frame: first_frame.rgba.clone(),
+            last_frame: Arc::clone(&initial_frame),
+            top_frame: Arc::clone(&initial_frame),
+            bottom_frame: initial_frame,
             frame_count: 1,
             mismatch_count: 0,
             last_stitch_edge: StitchEdge::Bottom,
@@ -126,6 +135,13 @@ impl ScrollStitcher {
     #[must_use]
     pub const fn mismatch_count(&self) -> usize {
         self.mismatch_count
+    }
+
+    /// Returns `true` if the most recent stitched extension was at the top edge
+    /// (upward scroll).
+    #[must_use]
+    pub const fn is_last_edge_top(&self) -> bool {
+        matches!(self.last_stitch_edge, StitchEdge::Top)
     }
 
     /// Returns the current total stitched dimensions in physical pixels.
@@ -194,38 +210,189 @@ impl ScrollStitcher {
             };
         }
 
-        let mut crop_rgba = vec![0_u8; row_bytes * crop_h as usize];
-        for dy in 0..crop_h {
-            let src_y = start_y + dy;
-            let Some((span_start, bytes)) = span_at(&spans, src_y) else {
-                continue;
-            };
-            let local = (src_y - span_start) as usize;
-            let rows = bytes.len() / row_bytes;
-            if local >= rows {
-                continue;
-            }
-            let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
-            let dst_off = dy as usize * row_bytes;
-            crop_rgba[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
-        }
-
         if dst_w == src_w && dst_h == crop_h {
+            let mut crop_rgba = vec![0_u8; row_bytes * crop_h as usize];
+            for dy in 0..crop_h {
+                let src_y = start_y + dy;
+                let Some((span_start, bytes)) = span_at(&spans, src_y) else {
+                    continue;
+                };
+                let local = (src_y - span_start) as usize;
+                let rows = bytes.len() / row_bytes;
+                if local >= rows {
+                    continue;
+                }
+                let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
+                let dst_off = dy as usize * row_bytes;
+                crop_rgba[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
+            }
             return RgbaImageData {
                 size: PhysicalSize::new(dst_w, dst_h),
                 rgba: crop_rgba,
             };
         }
 
-        crate::image::downsample_rgba_lanczos3(
-            &crop_rgba,
-            PhysicalSize::new(src_w, crop_h),
-            PhysicalSize::new(dst_w, dst_h),
-        )
-        .unwrap_or(RgbaImageData {
-            size: PhysicalSize::new(src_w, crop_h),
-            rgba: crop_rgba,
-        })
+        // Downsample the live tail directly from stitch spans so a 5K-wide
+        // capture never materializes a full-resolution O(width²) crop.
+        self.preview_with_filter_window(start_y, crop_h, dst_w, dst_h)
+    }
+
+    fn preview_with_filter_window(
+        &self,
+        start_y: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> RgbaImageData {
+        let src_w = self.width;
+        let spans = self.strip_spans();
+        let row_bytes = src_w as usize * 4;
+        let mut rgba = vec![0_u8; dst_w as usize * dst_h as usize * 4];
+        if src_w == 0 || src_h == 0 || spans.is_empty() || row_bytes == 0 {
+            return RgbaImageData {
+                size: PhysicalSize::new(dst_w, dst_h),
+                rgba,
+            };
+        }
+
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+
+        let lanczos3 = |x: f64| -> f64 {
+            let ax = x.abs();
+            if ax < 1e-9 {
+                1.0
+            } else if ax >= 3.0 {
+                0.0
+            } else {
+                let pi_x = std::f64::consts::PI * ax;
+                let pi_x3 = pi_x / 3.0;
+                (pi_x.sin() / pi_x) * (pi_x3.sin() / pi_x3)
+            }
+        };
+
+        let scale_x = sw as f64 / dw as f64;
+        let support_x = 3.0 * scale_x.max(1.0);
+        let mut x_taps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dw);
+        for dx in 0..dw {
+            let center = (dx as f64 + 0.5) * scale_x - 0.5;
+            let left = (center - support_x).floor().max(0.0) as usize;
+            let right = (center + support_x).ceil().min((sw - 1) as f64) as usize;
+            let mut weights = Vec::with_capacity(right - left + 1);
+            let mut sum = 0.0;
+            for sx in left..=right {
+                let w = lanczos3((sx as f64 - center) / scale_x.max(1.0));
+                if w.abs() > 1e-6 {
+                    weights.push((sx, w as f32));
+                    sum += w;
+                }
+            }
+            let inv = if sum.abs() > 1e-9 {
+                (1.0 / sum) as f32
+            } else {
+                1.0
+            };
+            for (_, w) in &mut weights {
+                *w *= inv;
+            }
+            x_taps.push(weights);
+        }
+
+        let scale_y = sh as f64 / dh as f64;
+        let support_y = 3.0 * scale_y.max(1.0);
+        let mut horiz_ring: VecDeque<(usize, Vec<f32>)> = VecDeque::new();
+        let mut spare_rows: Vec<Vec<f32>> = Vec::new();
+        let mut next_sy_to_fill = 0_usize;
+
+        for dy in 0..dh {
+            let center = (dy as f64 + 0.5) * scale_y - 0.5;
+            let top = (center - support_y).floor().max(0.0) as usize;
+            let bottom = (center + support_y).ceil().min((sh - 1) as f64) as usize;
+
+            while let Some(&(front_sy, _)) = horiz_ring.front() {
+                if front_sy < top {
+                    if let Some((_, buf)) = horiz_ring.pop_front() {
+                        spare_rows.push(buf);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if next_sy_to_fill < top {
+                next_sy_to_fill = top;
+            }
+            while next_sy_to_fill <= bottom {
+                let sy = next_sy_to_fill;
+                next_sy_to_fill += 1;
+                let mut hrow = spare_rows.pop().unwrap_or_else(|| vec![0.0_f32; dw * 4]);
+                if let Some((span_start, bytes)) = span_at(&spans, start_y + sy as u32) {
+                    let local = (start_y + sy as u32 - span_start) as usize;
+                    let rows = bytes.len() / row_bytes;
+                    if local < rows {
+                        let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
+                        for (dx, weights) in x_taps.iter().enumerate() {
+                            let mut acc = [0.0_f32; 4];
+                            for &(sx, w) in weights {
+                                let off = sx * 4;
+                                acc[0] += f32::from(src_row[off]) * w;
+                                acc[1] += f32::from(src_row[off + 1]) * w;
+                                acc[2] += f32::from(src_row[off + 2]) * w;
+                                acc[3] += f32::from(src_row[off + 3]) * w;
+                            }
+                            let out_off = dx * 4;
+                            hrow[out_off..out_off + 4].copy_from_slice(&acc);
+                        }
+                    } else {
+                        hrow.fill(0.0);
+                    }
+                } else {
+                    hrow.fill(0.0);
+                }
+                horiz_ring.push_back((sy, hrow));
+            }
+
+            let mut y_weights = Vec::with_capacity(bottom - top + 1);
+            let mut y_sum = 0.0;
+            for sy in top..=bottom {
+                let w = lanczos3((sy as f64 - center) / scale_y.max(1.0));
+                if w.abs() > 1e-6 {
+                    y_weights.push((sy - top, w as f32));
+                    y_sum += w;
+                }
+            }
+            let y_inv = if y_sum.abs() > 1e-9 {
+                (1.0 / y_sum) as f32
+            } else {
+                1.0
+            };
+
+            let dst_row = dy * dw * 4;
+            for dx in 0..dw {
+                let mut acc = [0.0_f32; 4];
+                for &(ring_idx, w) in &y_weights {
+                    if let Some((_, hrow)) = horiz_ring.get(ring_idx) {
+                        let off = dx * 4;
+                        let nw = w * y_inv;
+                        acc[0] += hrow[off] * nw;
+                        acc[1] += hrow[off + 1] * nw;
+                        acc[2] += hrow[off + 2] * nw;
+                        acc[3] += hrow[off + 3] * nw;
+                    }
+                }
+                let out_off = dst_row + dx * 4;
+                rgba[out_off] = acc[0].round().clamp(0.0, 255.0) as u8;
+                rgba[out_off + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
+                rgba[out_off + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
+                rgba[out_off + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        RgbaImageData {
+            size: PhysicalSize::new(dst_w, dst_h),
+            rgba,
+        }
     }
 
     fn preview_with_filter(
@@ -425,15 +592,21 @@ impl ScrollStitcher {
         }
     }
 
-    /// `(start_row, tightly packed RGBA)` for each non-empty body strip, then
-    /// the sticky footer if present. Ordered top to bottom.
+    /// `(start_row, tightly packed RGBA)` for the sticky header (if present),
+    /// each non-empty body strip, then the sticky footer if present. Ordered
+    /// top to bottom.
     fn strip_spans(&self) -> Vec<(u32, &[u8])> {
         let row_bytes = self.width as usize * 4;
-        let mut spans = Vec::with_capacity(self.strips.len() + 1);
+        let mut spans = Vec::with_capacity(self.strips.len() + 2);
         if row_bytes == 0 {
             return spans;
         }
         let mut row = 0_u32;
+        let header_rows = (self.leading_header.len() / row_bytes) as u32;
+        if header_rows > 0 {
+            spans.push((row, self.leading_header.as_slice()));
+            row = row.saturating_add(header_rows);
+        }
         for strip in &self.strips {
             let rows = (strip.len() / row_bytes) as u32;
             if rows == 0 {
@@ -454,6 +627,9 @@ impl ScrollStitcher {
     pub fn to_image(&self) -> RgbaImageData {
         let total_bytes = (self.width as usize) * (self.total_height as usize) * 4;
         let mut rgba = Vec::with_capacity(total_bytes);
+        if !self.leading_header.is_empty() {
+            rgba.extend_from_slice(&self.leading_header);
+        }
         for strip in &self.strips {
             rgba.extend_from_slice(strip);
         }
@@ -476,14 +652,19 @@ impl ScrollStitcher {
         drop(std::mem::take(&mut self.top_frame));
         drop(std::mem::take(&mut self.bottom_frame));
 
-        if self.strips.len() == 1
+        if self.leading_header.is_empty()
+            && self.strips.len() == 1
             && self.trailing_footer.is_empty()
             && let Some(only) = self.strips.pop_front()
         {
             return RgbaImageData { size, rgba: only };
         }
         let total_bytes = (self.width as usize) * (self.total_height as usize) * 4;
-        let mut rgba = self.strips.pop_front().unwrap_or_default();
+        let mut rgba = if !self.leading_header.is_empty() {
+            std::mem::take(&mut self.leading_header)
+        } else {
+            self.strips.pop_front().unwrap_or_default()
+        };
         if let Some(extra) = total_bytes.checked_sub(rgba.len()) {
             rgba.reserve_exact(extra);
         }
@@ -513,8 +694,10 @@ impl ScrollStitcher {
         }
 
         let (w, h) = (self.width, self.frame_height);
-        let max_dy = (h * 4) / 5;
-        let min_dy = MIN_STITCH_DY_PX.min(max_dy).max(4.min(max_dy));
+        let fallback_max_dy = (h * 4) / 5;
+        let min_dy = MIN_STITCH_DY_PX
+            .min(fallback_max_dy)
+            .max(4.min(fallback_max_dy));
 
         // 1. Fast stationary check against current viewport `last_frame`.
         let region_last = detect_dynamic_region(&self.last_frame, &next.rgba, w, h);
@@ -526,6 +709,16 @@ impl ScrollStitcher {
         if zero_mad_last < ZERO_SCROLL_MAD {
             return ScrollAppendOutcome::NoScroll;
         }
+
+        // Bound `max_dy` by actual usable alignment height so fast upward or
+        // downward scrolls use the full non-sticky region instead of stopping
+        // artificially at 75% (or failing with 0 overlap on sticky-header pages).
+        let max_dy_last = region_last
+            .y_end
+            .saturating_sub(region_last.y_start)
+            .saturating_sub(12)
+            .min((h * 9) / 10)
+            .max(min_dy);
 
         let ctx_last = AlignCtx {
             prev: &self.last_frame,
@@ -539,10 +732,10 @@ impl ScrollStitcher {
         // 2. Primary alignment: track continuous motion relative to `last_frame`
         //    in both directions so bounce-back / reverse scrolling updates
         //    `cursor_y` smoothly without ever duplicating strips.
-        if let Some((delta_y, _mad)) = align_bidirectional(&ctx_last, min_dy, max_dy) {
+        if let Some((delta_y, _mad)) = align_bidirectional(&ctx_last, min_dy, max_dy_last) {
             let new_y = self.cursor_y + delta_y;
             self.cursor_y = new_y;
-            copy_slice_into(&mut self.last_frame, &next.rgba);
+            copy_arc_into(&mut self.last_frame, &next.rgba);
 
             if new_y > self.max_y {
                 let add = (new_y - self.max_y) as u32;
@@ -551,7 +744,8 @@ impl ScrollStitcher {
             }
             if new_y < self.min_y {
                 let add = (self.min_y - new_y) as u32;
-                return self.commit_upward(&next.rgba, add, new_y);
+                let header_h = region_last.sticky_header_h;
+                return self.commit_upward(&next.rgba, add, new_y, header_h);
             }
             return ScrollAppendOutcome::NoScroll;
         }
@@ -572,9 +766,15 @@ impl ScrollStitcher {
             let zero_mad_bot = zero_shift_mad(&self.bottom_frame, &next.rgba, w, &region_bot);
             if zero_mad_bot < ZERO_SCROLL_MAD {
                 self.cursor_y = self.max_y;
-                copy_slice_into(&mut self.last_frame, &next.rgba);
+                self.last_frame = Arc::clone(&self.bottom_frame);
                 return ScrollAppendOutcome::NoScroll;
             }
+            let max_dy_bot = region_bot
+                .y_end
+                .saturating_sub(region_bot.y_start)
+                .saturating_sub(12)
+                .min((h * 9) / 10)
+                .max(min_dy);
             let ctx_bot = AlignCtx {
                 prev: &self.bottom_frame,
                 next: &next.rgba,
@@ -583,7 +783,7 @@ impl ScrollStitcher {
                 region: &region_bot,
                 zero_mad: zero_mad_bot,
             };
-            if let Some((dy, mad)) = align_one_way(&ctx_bot, min_dy, max_dy) {
+            if let Some((dy, mad)) = align_one_way(&ctx_bot, min_dy, max_dy_bot) {
                 best_boundary = Some((true, dy, mad, region_bot.sticky_footer_h));
             }
         }
@@ -593,9 +793,15 @@ impl ScrollStitcher {
             let zero_mad_top = zero_shift_mad(&self.top_frame, &next.rgba, w, &region_top);
             if zero_mad_top < ZERO_SCROLL_MAD {
                 self.cursor_y = self.min_y;
-                copy_slice_into(&mut self.last_frame, &next.rgba);
+                self.last_frame = Arc::clone(&self.top_frame);
                 return ScrollAppendOutcome::NoScroll;
             }
+            let max_dy_top = region_top
+                .y_end
+                .saturating_sub(region_top.y_start)
+                .saturating_sub(12)
+                .min((h * 9) / 10)
+                .max(min_dy);
             let ctx_top = AlignCtx {
                 prev: &next.rgba,
                 next: &self.top_frame,
@@ -604,23 +810,23 @@ impl ScrollStitcher {
                 region: &region_top,
                 zero_mad: zero_mad_top,
             };
-            if let Some((dy, mad)) = align_one_way(&ctx_top, min_dy, max_dy)
+            if let Some((dy, mad)) = align_one_way(&ctx_top, min_dy, max_dy_top)
                 && best_boundary.is_none_or(|(_, _, prev_mad, _)| mad < prev_mad)
             {
-                best_boundary = Some((false, dy, mad, 0));
+                best_boundary = Some((false, dy, mad, region_top.sticky_header_h));
             }
         }
 
-        if let Some((is_down, dy, _mad, footer_h)) = best_boundary {
-            copy_slice_into(&mut self.last_frame, &next.rgba);
+        if let Some((is_down, dy, _mad, sticky_h)) = best_boundary {
+            copy_arc_into(&mut self.last_frame, &next.rgba);
             if is_down {
                 let new_y = self.max_y + i64::from(dy);
                 self.cursor_y = new_y;
-                return self.commit_downward(&next.rgba, dy, new_y, footer_h);
+                return self.commit_downward(&next.rgba, dy, new_y, sticky_h);
             }
             let new_y = self.min_y - i64::from(dy);
             self.cursor_y = new_y;
-            return self.commit_upward(&next.rgba, dy, new_y);
+            return self.commit_upward(&next.rgba, dy, new_y, sticky_h);
         }
 
         self.mismatch_count += 1;
@@ -694,11 +900,13 @@ impl ScrollStitcher {
         self.total_height += add_rows;
         self.max_y = new_max_y;
         self.last_stitch_edge = StitchEdge::Bottom;
-        copy_slice_into(&mut self.bottom_frame, next_rgba);
+        self.bottom_frame = Arc::clone(&self.last_frame);
         self.frame_count += 1;
 
         debug_assert_eq!(
-            self.strips.iter().map(Vec::len).sum::<usize>() + self.trailing_footer.len(),
+            self.leading_header.len()
+                + self.strips.iter().map(Vec::len).sum::<usize>()
+                + self.trailing_footer.len(),
             self.total_height as usize * row_bytes
         );
 
@@ -713,6 +921,7 @@ impl ScrollStitcher {
         next_rgba: &[u8],
         requested_rows: u32,
         new_min_y: i64,
+        detected_header_h: u32,
     ) -> ScrollAppendOutcome {
         let remaining = MAX_SCROLL_HEIGHT_PX.saturating_sub(self.total_height);
         if remaining == 0 {
@@ -720,16 +929,56 @@ impl ScrollStitcher {
         }
         let add_rows = requested_rows.min(remaining);
         let row_bytes = self.width as usize * 4;
-        let new_top_bytes = add_rows as usize * row_bytes;
-        self.strips.push_front(next_rgba[..new_top_bytes].to_vec());
+
+        // Mirror `commit_downward`'s sticky-footer invariant for sticky headers:
+        // `leading_header + sum(strips) + trailing_footer == total_height`.
+        if self.leading_header_rows > 0 {
+            let locked_header = self.leading_header_rows;
+            if add_rows + locked_header <= self.frame_height {
+                let body_start = locked_header as usize * row_bytes;
+                let body_end = (locked_header + add_rows) as usize * row_bytes;
+                copy_slice_into(&mut self.leading_header, &next_rgba[..body_start]);
+                self.strips
+                    .push_front(next_rgba[body_start..body_end].to_vec());
+            } else {
+                self.strips
+                    .push_front(std::mem::take(&mut self.leading_header));
+                self.leading_header_rows = 0;
+                let add_bytes = add_rows as usize * row_bytes;
+                self.strips.push_front(next_rgba[..add_bytes].to_vec());
+            }
+        } else if detected_header_h >= 8
+            && detected_header_h <= self.frame_height / 3
+            && add_rows + detected_header_h <= self.frame_height
+            && self
+                .strips
+                .front()
+                .is_some_and(|s| s.len() >= detected_header_h as usize * row_bytes)
+        {
+            let header_bytes = detected_header_h as usize * row_bytes;
+            if let Some(first_strip) = self.strips.front_mut() {
+                first_strip.drain(..header_bytes);
+            }
+            let body_end = (detected_header_h + add_rows) as usize * row_bytes;
+            copy_slice_into(&mut self.leading_header, &next_rgba[..header_bytes]);
+            self.strips
+                .push_front(next_rgba[header_bytes..body_end].to_vec());
+            self.leading_header_rows = detected_header_h;
+        } else {
+            let new_top_bytes = add_rows as usize * row_bytes;
+            self.strips.push_front(next_rgba[..new_top_bytes].to_vec());
+        }
+
         self.total_height += add_rows;
         self.min_y = new_min_y;
         self.last_stitch_edge = StitchEdge::Top;
-        copy_slice_into(&mut self.top_frame, next_rgba);
+        self.top_frame = Arc::clone(&self.last_frame);
         self.frame_count += 1;
 
         debug_assert_eq!(
-            self.strips.iter().map(Vec::len).sum::<usize>() + self.trailing_footer.len(),
+            self.leading_header.len()
+                + self.strips.iter().map(Vec::len).sum::<usize>()
+                + self.trailing_footer.len(),
             self.total_height as usize * row_bytes
         );
 
@@ -745,6 +994,15 @@ impl ScrollStitcher {
 fn copy_slice_into(dst: &mut Vec<u8>, src: &[u8]) {
     dst.clear();
     dst.extend_from_slice(src);
+}
+
+/// Copies `src` into an `Arc<Vec<u8>>`, reusing the allocation in place when
+/// uniquely owned and cloning-on-write only when shared with a boundary frame.
+#[inline]
+fn copy_arc_into(dst: &mut Arc<Vec<u8>>, src: &[u8]) {
+    let vec = Arc::make_mut(dst);
+    vec.clear();
+    vec.extend_from_slice(src);
 }
 
 /// Maps destination pixel `dst` onto a source pixel in `[0, src)`.

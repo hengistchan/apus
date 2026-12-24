@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Apus — 开源原生 macOS 15+ 截屏与录屏工具</title>
-  <meta name="description" content="用 Rust 与 GPUI 打造的开源、GPU 加速 macOS 15+ 截屏与录屏工具。14 MB 闲置内存、74 ms 双屏抓取、120fps 智能吸附、硬件加速 MP4/GIF 录屏、离线 OCR 与原生贴图。" />
+  <meta name="description" content="用 Rust 与 Native Shell (NSH) 打造的开源、GPU 加速 macOS 15+ 截屏与录屏工具。14 MB 闲置内存、74 ms 双屏抓取、120fps 智能吸附、硬件加速 MP4/GIF 录屏、离线 OCR 与原生贴图。" />
   <meta property="og:title" content="Apus — Open-Source Native macOS 15+ Screenshot &amp; Screen Recording" />
-  <meta property="og:description" content="Snap, record, annotate, extract text, and pin — in a blink. Built with Rust &amp; GPUI for macOS 15+." />
+  <meta property="og:description" content="Snap, record, annotate, extract text, and pin — in a blink. Built with Rust &amp; Native Shell (NSH) for macOS 15+." />
   <meta property="og:image" content="./assets/hero.jpg" />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
@@ -93,7 +93,7 @@
         <div class="eyebrow" id="hero-eyebrow" data-i18n="hero.eyebrowFallback">macOS 15+ · 开源原生</div>
         <h1 class="hero-title" data-i18n="hero.title">截取、录屏、标注、识字、贴图 —— 一气呵成。</h1>
         <p class="hero-subtitle" data-i18n="hero.subtitle">
-          用 Rust 与 GPUI 打造的开源原生 macOS 15+ 截屏录屏工具。常驻菜单栏无 Dock 图标，14 MB 闲置内存，120fps 丝滑响应，全程不打断你的心流。
+          用 Rust 与 Native Shell (NSH) 打造的开源原生 macOS 15+ 截屏录屏工具。常驻菜单栏无 Dock 图标，14 MB 闲置内存，120fps 丝滑响应，全程不打断你的心流。
         </p>
 
         <!-- Non-macOS Gentle Notice -->
@@ -160,7 +160,7 @@ brew install --cask apus</pre>
           <div class="eyebrow" data-i18n="benchmarks.eyebrow">Release 构建实测</div>
           <h2 class="section-title" data-i18n="benchmarks.title">原生性能，克制到每一毫秒与每一兆内存</h2>
           <p class="section-subtitle" data-i18n="benchmarks.subtitle">
-            基于 Rust、GPUI 与 Apple 原生框架（ScreenCaptureKit、Core Image、NSPanel + CALayer），告别 Electron 内存膨胀与卡顿。
+            基于 Rust、Native Shell (NSH) 与 Apple 原生框架（ScreenCaptureKit、Core Image、NSPanel + CALayer），告别 Electron 内存膨胀与卡顿。
           </p>
         </div>
 
@@ -301,12 +301,12 @@ brew install --cask apus</pre>
             <article class="bento-card">
               <div class="feature-badge" data-i18n="features.scrollBadge">双向滚动长截图</div>
               <h3 class="feature-title" data-i18n="features.scrollTitle">流式无缝拼接长网页与代码</h3>
-              <p class="feature-desc" data-i18n="features.scrollDesc">基于 SCStream 后台采集与独立线程 ScrollStitcher（ZNCC + 动态遮罩 + 视口追踪），约 1.57 ms/帧自动完成向上与向下双向拼接，完成后直接保存、复制或贴图。</p>
+              <p class="feature-desc" data-i18n="features.scrollDesc">截图选区完成后按 G 或点击工具栏即可开始滚动长截图。基于 SCStream 后台采集与独立线程 ScrollStitcher（ZNCC + 动态遮罩 + 视口追踪），约 1.57 ms/帧自动完成向上与向下双向拼接，完成后直接保存、复制或贴图。</p>
             </article>
             <article class="bento-card">
               <div class="feature-badge" data-i18n="features.pinBadge">纯原生浮窗贴图</div>
               <h3 class="feature-title" data-i18n="features.pinTitle">按 P 钉在桌面，0.10 ms 丝滑缩放</h3>
-              <p class="feature-desc" data-i18n="features.pinDesc">采用纯原生 NSPanel + CALayer 无边框置顶浮窗，单张仅占 ~4–6 MB 内存。支持双指捏合与滚轮锚定光标 120fps 缩放、⌘+滚轮调透明度，以及贴图内直接按 O 识字。</p>
+              <p class="feature-desc" data-i18n="features.pinDesc">采用纯原生 NSPanel + CALayer 无边框置顶浮窗，单张仅占 ~4–6 MB 内存。支持双指捏合与滚轮锚定光标 120fps 缩放、⌘+滚轮调透明度，以及贴图内直接按 O 识字。菜单栏「贴图剪贴板」和 apus://pin-clipboard 会贴上当前剪贴板图片或文本卡片。</p>
             </article>
           </div>
 
@@ -534,8 +534,8 @@ cargo run -p apus-app</pre>
         <div class="arch-layers">
           <div class="arch-card">
             <div class="arch-crate" data-i18n="architecture.layer1Name">apus-app</div>
-            <div class="arch-role" data-i18n="architecture.layer1Role">GPUI 视图与编排层</div>
-            <p class="arch-desc" data-i18n="architecture.layer1Desc">基于 gpui-kit 构建毛玻璃标注栏、选区交互、录屏预览与双语原生偏好设置。</p>
+            <div class="arch-role" data-i18n="architecture.layer1Role">NSH 视图与编排层</div>
+            <p class="arch-desc" data-i18n="architecture.layer1Desc">基于 Native Shell (NSH v0.11.0) 构建毛玻璃标注栏、选区交互、录屏预览与双语原生偏好设置。</p>
           </div>
           <div class="arch-card">
             <div class="arch-crate" data-i18n="architecture.layer2Name">apus-platform</div>

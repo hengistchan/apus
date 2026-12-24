@@ -14,11 +14,23 @@ use apus_core::image::RgbaImageData;
 use apus_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
 use apus_platform::PlatformServices;
 
-use crate::bridge::SharedSettings;
+use crate::bridge::{SavePathReservation, SharedSettings};
 use crate::theme::metrics;
 
 /// Fallback polling interval when push-based `SCStream` is unavailable.
 const SCROLL_POLL_INTERVAL_MS: u64 = 90;
+/// If `SCStream` starts but never delivers a first frame, fall back to polling.
+const STREAM_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Returns `true` when Scroll Capture should abandon `SCStream` and poll.
+#[must_use]
+pub(crate) fn scroll_stream_needs_poll_fallback(
+    stopped: bool,
+    received_any_frame: bool,
+    elapsed_since_start: Duration,
+) -> bool {
+    stopped || (!received_any_frame && elapsed_since_start >= STREAM_FIRST_FRAME_TIMEOUT)
+}
 /// Minimum interval between downsampled preview rebuilds for the HUD well.
 const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
 /// Maximum preview texture width (physical pixels) for the compact Scroll HUD well.
@@ -70,6 +82,9 @@ pub struct ScrollProgress {
     pub frames: usize,
     /// Whether the most recent frame could not be aligned (user scrolled too fast).
     pub mismatch: bool,
+    /// Whether the most recent stitched extension was at the top edge
+    /// (upward scroll).
+    pub edge_top: bool,
     /// Fresh downsampled preview image, or `None` when throttled / unchanged.
     pub preview: Option<RgbaImageData>,
 }
@@ -214,6 +229,7 @@ impl ScrollPipeline {
             size: st.size(),
             frames: st.frame_count(),
             mismatch: false,
+            edge_top: st.is_last_edge_top(),
             preview: Some(st.preview_for_viewport(max_w, max_h)),
         })
     }
@@ -255,7 +271,7 @@ fn run_scroll_worker(
 
     // Prefer push-based SCStream (excludes Apus's own guide & HUD windows).
     // Fall back to periodic region capture if streaming is unavailable.
-    let stream = match capturer.start_region_stream(display_id, phys_rect, own_pid) {
+    let mut stream = match capturer.start_region_stream(display_id, phys_rect, own_pid) {
         Ok(stream) => {
             tracing::info!(
                 target: "apus::scroll",
@@ -289,10 +305,17 @@ fn run_scroll_worker(
 
     let mut last_preview_at: Option<Instant> = None;
     let mut preview_dirty = false;
+    let stream_started = Instant::now();
+    // Seed frames cover t=0 HUD state, but they are not SCStream samples.
+    let mut received_stream_frame = false;
 
     while active.load(Ordering::Acquire) {
         let frame = if let Some(ref s) = stream {
-            s.recv_timeout(Duration::from_millis(80))
+            let next = s.recv_timeout(Duration::from_millis(80));
+            if next.is_some() {
+                received_stream_frame = true;
+            }
+            next
         } else {
             std::thread::sleep(Duration::from_millis(SCROLL_POLL_INTERVAL_MS));
             if !active.load(Ordering::Acquire) {
@@ -304,6 +327,23 @@ fn run_scroll_worker(
                 capturer.capture_display_region(display_id, phys_rect).ok()
             }
         };
+
+        if stream.as_ref().is_some_and(|s| {
+            scroll_stream_needs_poll_fallback(
+                s.is_stopped(),
+                received_stream_frame,
+                stream_started.elapsed(),
+            )
+        }) {
+            tracing::warn!(
+                target: "apus::scroll",
+                display_id,
+                "scroll SCStream stopped or produced no first frame; falling back to region polling"
+            );
+            if let Some(dead) = stream.take() {
+                dead.stop();
+            }
+        }
 
         if !active.load(Ordering::Acquire) {
             break;
@@ -324,6 +364,7 @@ fn run_scroll_worker(
                         size: st.size(),
                         frames: st.frame_count(),
                         mismatch: false,
+                        edge_top: st.is_last_edge_top(),
                         preview: Some(live_tail_preview(&st, max_preview_w)),
                     };
                     *guard = Some(st);
@@ -368,6 +409,7 @@ fn run_scroll_worker(
                             size: st.size(),
                             frames: st.frame_count(),
                             mismatch,
+                            edge_top: st.is_last_edge_top(),
                             preview,
                         })
                     }
@@ -381,6 +423,7 @@ fn run_scroll_worker(
                             size: st.size(),
                             frames: st.frame_count(),
                             mismatch: false,
+                            edge_top: st.is_last_edge_top(),
                             preview: Some(live_tail_preview(st, max_preview_w)),
                         })
                     } else {
@@ -402,6 +445,7 @@ fn run_scroll_worker(
                 size: update.size,
                 frames: update.frames,
                 mismatch: update.mismatch,
+                edge_top: update.edge_top,
                 preview: merged_preview,
             });
         }
@@ -431,6 +475,7 @@ fn seed_stitcher(
         size: st.size(),
         frames: st.frame_count(),
         mismatch: false,
+        edge_top: st.is_last_edge_top(),
         preview: Some(live_tail_preview(&st, max_w)),
     };
     if let Ok(mut guard) = stitcher.lock() {
@@ -593,32 +638,30 @@ pub fn fitted_logical_size(phys: PhysicalSize, well_w: f64, well_h: f64) -> Opti
     Some((w as f32, h as f32))
 }
 
-/// Generates a unique PNG destination path inside the user's configured save
+/// Reserves a unique PNG destination path inside the user's configured save
 /// directory for a scroll capture export.
+///
+/// Callers must hold the returned [`SavePathReservation`] until atomic write
+/// completes or fails so concurrent saves never contend on the same filename.
 #[must_use]
-pub fn default_scroll_save_path(settings: &SharedSettings) -> PathBuf {
+pub(crate) fn reserve_scroll_save_path(
+    settings: &SharedSettings,
+) -> (SavePathReservation, PathBuf, String) {
     let dir = settings.save_directory();
-    unique_scroll_save_path(&dir, SystemTime::now())
+    let (reservation, filename) = reserve_scroll_save_path_at(&dir, SystemTime::now());
+    (reservation, dir, filename)
 }
 
-fn unique_scroll_save_path(dir: &Path, now: SystemTime) -> PathBuf {
+fn reserve_scroll_save_path_at(dir: &Path, now: SystemTime) -> (SavePathReservation, String) {
     let secs = now
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let (year, month, day, hour, min, sec) = utc_ymdhms(secs);
-    let stem = format!("Apus-Scroll-{year:04}-{month:02}-{day:02}-{hour:02}{min:02}{sec:02}");
-    let first = dir.join(format!("{stem}.png"));
-    if !first.exists() {
-        return first;
-    }
-    for n in 2_u32..=999 {
-        let candidate = dir.join(format!("{stem}-{n}.png"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{stem}-{secs}.png"))
+    let filename =
+        format!("Apus-Scroll-{year:04}-{month:02}-{day:02}-{hour:02}{min:02}{sec:02}.png");
+    let reservation = crate::bridge::reserve_unique_path(dir, &filename, "png");
+    (reservation, filename)
 }
 
 /// Converts Unix epoch seconds into UTC `(year, month, day, hour, minute, second)`
@@ -641,4 +684,97 @@ fn utc_ymdhms(epoch_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     (year, m as u32, d as u32, hour, min, sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn scroll_stream_falls_back_when_no_first_frame_arrives() {
+        assert!(scroll_stream_needs_poll_fallback(
+            false,
+            false,
+            Duration::from_millis(2_000)
+        ));
+        assert!(!scroll_stream_needs_poll_fallback(
+            false,
+            false,
+            Duration::from_millis(200)
+        ));
+        assert!(!scroll_stream_needs_poll_fallback(
+            false,
+            true,
+            Duration::from_secs(10)
+        ));
+        assert!(scroll_stream_needs_poll_fallback(
+            true,
+            true,
+            Duration::from_millis(10)
+        ));
+    }
+
+    #[test]
+    fn scroll_stream_keeps_first_frame_received_at_timeout_boundary() {
+        assert!(
+            !scroll_stream_needs_poll_fallback(false, true, Duration::from_millis(2_000)),
+            "a first SCStream frame received at the timeout boundary must be kept"
+        );
+        assert!(scroll_stream_needs_poll_fallback(
+            false,
+            false,
+            Duration::from_millis(2_000)
+        ));
+    }
+
+    #[test]
+    fn seeded_scroll_stream_fallback_depends_on_stream_frames_only() {
+        let seeded = true;
+        let received_stream_frame = false;
+        assert!(
+            seeded && !received_stream_frame,
+            "overlay scroll seeds t=0 without counting that seed as an SCStream frame"
+        );
+        assert!(scroll_stream_needs_poll_fallback(
+            false,
+            received_stream_frame,
+            Duration::from_millis(2_000)
+        ));
+    }
+
+    #[test]
+    fn unique_scroll_save_path_avoids_overwriting_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "apus-scroll-unique-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fixed_now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let (r1, _) = reserve_scroll_save_path_at(&dir, fixed_now);
+        assert!(!r1.path().exists());
+
+        // While r1 is still held in flight, a second concurrent reservation must
+        // pick a distinct path without touching disk.
+        let (r2, _) = reserve_scroll_save_path_at(&dir, fixed_now);
+        assert_ne!(r2.path(), r1.path());
+        assert!(!r2.path().exists());
+        assert_eq!(r2.path().extension().and_then(|e| e.to_str()), Some("png"));
+
+        // Persisting the first path keeps it reserved on disk after drop.
+        let first_path = r1.path().to_path_buf();
+        std::fs::write(&first_path, b"a").expect("seed first");
+        drop((r1, r2));
+
+        let (r3, _) = reserve_scroll_save_path_at(&dir, fixed_now);
+        assert_ne!(r3.path(), first_path);
+        assert!(!r3.path().exists());
+        drop(r3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

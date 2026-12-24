@@ -354,7 +354,7 @@ pub(super) fn start_preview_playback(
                     && !ctrl_decode.exporting.get_untracked()
                     && ctrl_decode.format.get_untracked() == RecordingFormat::Gif
                 {
-                    ctrl_decode.schedule_speculative_prebake(super::PREBAKE_DEBOUNCE);
+                    ctrl_decode.invalidate_gif_export();
                 }
             }
         });
@@ -446,7 +446,7 @@ pub(super) fn start_preview_playback(
         alive_cleanup.store(false, Ordering::SeqCst);
         tick_task.cancel();
         ctrl_cleanup.audio.close();
-        ctrl_cleanup.cancel_prebake_background_only();
+        ctrl_cleanup.cancel_gif_export_background_only();
         if let Ok(mut buf) = queue_cleanup.lock() {
             buf.clear();
             buf.shrink_to_fit();
@@ -676,7 +676,7 @@ mod tests {
         use nsh_core::prelude::{Component, IntoElement, NoEvent, Owner, Scope, view};
         use nsh_engine::{EngineConfig, Root};
 
-        use super::super::export::{PrebakedGifState, TempFileRegistry};
+        use super::super::export::{GifExportState, TempFileRegistry};
         use super::super::timeline::build_timeline_section;
         use crate::bridge::AppBridge;
 
@@ -713,7 +713,7 @@ mod tests {
                 let format = signal(RecordingFormat::Mp4);
                 let gif_fps = signal(15u32);
                 let gif_quality = signal(super::super::GifQualityPreset::default());
-                let prebaked_gif = signal(PrebakedGifState::Idle);
+                let gif_export_state = signal(GifExportState::Idle);
                 let pending_gif_action = signal(None);
                 let saved_output_path = signal(None);
                 let alive = Arc::new(AtomicBool::new(true));
@@ -737,13 +737,15 @@ mod tests {
                     decoding,
                     exporting,
                     status_note,
-                    prebaked_gif,
+                    gif_export_state,
                     pending_gif_action,
-                    prebake_seq: Arc::new(AtomicU64::new(0)),
-                    prebake_cancel: Arc::new(Mutex::new(None)),
+                    gif_export_seq: Arc::new(AtomicU64::new(0)),
+                    gif_export_cancel: Arc::new(Mutex::new(None)),
+                    share_export_cancels: Arc::new(Mutex::new(Vec::new())),
                     alive,
                     temp_files: TempFileRegistry::default(),
                     saved_output_path,
+                    discard_confirm: signal(false),
                 };
 
                 let sample_frames = vec![

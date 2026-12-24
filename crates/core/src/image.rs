@@ -1,6 +1,7 @@
 //! Pure Rust RGBA8 pixel buffer operations: cropping, sampling, loupe grid, and
 //! color formatting.
 
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use crate::coords::{PhysicalPoint, PhysicalRect, PhysicalSize};
@@ -141,13 +142,18 @@ pub fn crop_to_rgba(
     let src_stride = (size.width as usize) * 4;
     let row_bytes = (out_w as usize) * 4;
 
-    for row in y1..y2 {
-        let start = (row as usize) * src_stride + (x1 as usize) * 4;
-        out.extend_from_slice(&pixels[start..start + row_bytes]);
-    }
-
     if format == PixelFormat::Bgra8 {
-        swap_red_blue_in_place(&mut out);
+        for row in y1..y2 {
+            let start = (row as usize) * src_stride + (x1 as usize) * 4;
+            for px in pixels[start..start + row_bytes].as_chunks::<4>().0 {
+                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+    } else {
+        for row in y1..y2 {
+            let start = (row as usize) * src_stride + (x1 as usize) * 4;
+            out.extend_from_slice(&pixels[start..start + row_bytes]);
+        }
     }
 
     Some(RgbaImageData {
@@ -197,13 +203,18 @@ pub fn crop_to_bgra(
     let src_stride = (size.width as usize) * 4;
     let row_bytes = (out_w as usize) * 4;
 
-    for row in y1..y2 {
-        let start = (row as usize) * src_stride + (x1 as usize) * 4;
-        out.extend_from_slice(&pixels[start..start + row_bytes]);
-    }
-
     if format == PixelFormat::Rgba8 {
-        swap_red_blue_in_place(&mut out);
+        for row in y1..y2 {
+            let start = (row as usize) * src_stride + (x1 as usize) * 4;
+            for px in pixels[start..start + row_bytes].as_chunks::<4>().0 {
+                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+    } else {
+        for row in y1..y2 {
+            let start = (row as usize) * src_stride + (x1 as usize) * 4;
+            out.extend_from_slice(&pixels[start..start + row_bytes]);
+        }
     }
 
     Some(RgbaImageData {
@@ -641,65 +652,80 @@ pub fn downsample_rgba_lanczos3(
         x_taps.push((dx, weights));
     }
 
-    // Horizontal pass: sw x sh -> dw x sh (f32 intermediate).
-    let mut horiz = vec![0.0_f32; dw * sh * 4];
-    for sy in 0..sh {
-        let src_row = sy * sw * 4;
-        let dst_row = sy * dw * 4;
-        for (dx, weights) in &x_taps {
-            let mut acc = [0.0_f32; 4];
-            for &(sx, w) in weights {
-                let off = src_row + sx * 4;
-                acc[0] += f32::from(rgba[off]) * w;
-                acc[1] += f32::from(rgba[off + 1]) * w;
-                acc[2] += f32::from(rgba[off + 2]) * w;
-                acc[3] += f32::from(rgba[off + 3]) * w;
-            }
-            let out_off = dst_row + *dx * 4;
-            horiz[out_off..out_off + 4].copy_from_slice(&acc);
-        }
-    }
-
-    // Precompute vertical tap tables.
+    // Streaming separable Lanczos-3 using a bounded row ring-buffer so large
+    // Retina/5K downscales keep only `~ceil(6 * scale_y)` horizontal rows in
+    // memory instead of allocating a full-height `dw * sh * 4` f32 buffer.
     let scale_y = sh as f64 / dh as f64;
     let support_y = 3.0 * scale_y.max(1.0);
-    let mut y_taps: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(dh);
+    let mut horiz_ring: VecDeque<(usize, Vec<f32>)> = VecDeque::new();
+    let mut spare_rows: Vec<Vec<f32>> = Vec::new();
+    let mut next_sy_to_fill = 0_usize;
+
+    let mut out = vec![0u8; dw * dh * 4];
     for dy in 0..dh {
         let center = (dy as f64 + 0.5) * scale_y - 0.5;
         let top = (center - support_y).floor().max(0.0) as usize;
         let bottom = (center + support_y).ceil().min((sh - 1) as f64) as usize;
-        let mut weights = Vec::with_capacity(bottom - top + 1);
-        let mut sum = 0.0;
+
+        while let Some(&(front_sy, _)) = horiz_ring.front() {
+            if front_sy < top {
+                if let Some((_, buf)) = horiz_ring.pop_front() {
+                    spare_rows.push(buf);
+                }
+            } else {
+                break;
+            }
+        }
+        if next_sy_to_fill < top {
+            next_sy_to_fill = top;
+        }
+        while next_sy_to_fill <= bottom {
+            let sy = next_sy_to_fill;
+            next_sy_to_fill += 1;
+            let mut hrow = spare_rows.pop().unwrap_or_else(|| vec![0.0_f32; dw * 4]);
+            let src_row = sy * sw * 4;
+            for (dx, weights) in &x_taps {
+                let mut acc = [0.0_f32; 4];
+                for &(sx, w) in weights {
+                    let off = src_row + sx * 4;
+                    acc[0] += f32::from(rgba[off]) * w;
+                    acc[1] += f32::from(rgba[off + 1]) * w;
+                    acc[2] += f32::from(rgba[off + 2]) * w;
+                    acc[3] += f32::from(rgba[off + 3]) * w;
+                }
+                let out_off = *dx * 4;
+                hrow[out_off..out_off + 4].copy_from_slice(&acc);
+            }
+            horiz_ring.push_back((sy, hrow));
+        }
+
+        let mut y_weights: Vec<(usize, f32)> = Vec::with_capacity(bottom - top + 1);
+        let mut y_sum = 0.0;
         for sy in top..=bottom {
             let w = lanczos3((sy as f64 - center) / scale_y.max(1.0));
             if w.abs() > 1e-6 {
-                weights.push((sy, w as f32));
-                sum += w;
+                y_weights.push((sy - top, w as f32));
+                y_sum += w;
             }
         }
-        let inv = if sum.abs() > 1e-9 {
-            (1.0 / sum) as f32
+        let y_inv = if y_sum.abs() > 1e-9 {
+            (1.0 / y_sum) as f32
         } else {
             1.0
         };
-        for (_, w) in &mut weights {
-            *w *= inv;
-        }
-        y_taps.push((dy, weights));
-    }
 
-    // Vertical pass: dw x sh -> dw x dh (u8 output).
-    let mut out = vec![0u8; dw * dh * 4];
-    for (dy, weights) in &y_taps {
-        let dst_row = *dy * dw * 4;
+        let dst_row = dy * dw * 4;
         for dx in 0..dw {
             let mut acc = [0.0_f32; 4];
-            for &(sy, w) in weights {
-                let off = (sy * dw + dx) * 4;
-                acc[0] += horiz[off] * w;
-                acc[1] += horiz[off + 1] * w;
-                acc[2] += horiz[off + 2] * w;
-                acc[3] += horiz[off + 3] * w;
+            for &(ring_idx, w) in &y_weights {
+                if let Some((_, hrow)) = horiz_ring.get(ring_idx) {
+                    let off = dx * 4;
+                    let nw = w * y_inv;
+                    acc[0] += hrow[off] * nw;
+                    acc[1] += hrow[off + 1] * nw;
+                    acc[2] += hrow[off + 2] * nw;
+                    acc[3] += hrow[off + 3] * nw;
+                }
             }
             let out_off = dst_row + dx * 4;
             out[out_off] = acc[0].round().clamp(0.0, 255.0) as u8;

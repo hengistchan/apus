@@ -1,23 +1,24 @@
-//! Background GIF prebake pipeline, MP4/GIF trimming & export, clipboard copy,
+//! On-demand GIF export pipeline, MP4/GIF trimming & export, clipboard copy,
 //! file dialogs, and temp-file ownership tracking for the Preview modal.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apus_core::recording::{RecordingFormat, TrimRange, default_recording_filename};
 use apus_platform::{
-    GifExportOptions, export_mp4_to_gif, open_file_in_default_app, trim_recording,
+    GifExportOptions, PlatformError, export_mp4_to_gif, open_file_in_default_app,
+    trim_recording_with_gif_options,
 };
 use nsh_core::prelude::{blocking, open_path, reveal_path, timer};
 
-use super::{GifQualityPreset, PREBAKE_DEBOUNCE, PreviewController};
+use super::{GifQualityPreset, PreviewController};
 use crate::i18n::strings;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum PrebakedGifState {
+pub(super) enum GifExportState {
     Idle,
     Running {
         seq: u64,
@@ -34,6 +35,161 @@ pub(super) enum PrebakedGifState {
         file_size_bytes: u64,
     },
     Failed(String),
+}
+
+/// Builds [`GifExportOptions`] from the active preview trim range, selected
+/// GIF frame rate, quality max width, and originating display scale factor.
+#[must_use]
+pub(super) fn build_gif_export_options(
+    range: TrimRange,
+    fps: u32,
+    max_width: u32,
+    scale_factor: f64,
+) -> GifExportOptions {
+    GifExportOptions {
+        start_ms: range.start_ms,
+        end_ms: range.end_ms,
+        fps,
+        max_width,
+        scale_factor: scale_factor.max(1.0),
+    }
+}
+
+/// Engine-thread snapshot of preview share state for background Open/Reveal.
+#[derive(Clone)]
+struct PreviewShareSnapshot {
+    temp_path: PathBuf,
+    scale_factor: f64,
+    target: PreviewShareTarget,
+    trim: TrimRange,
+    fps: u32,
+    max_width: u32,
+    expected_gif_seq: u64,
+    share_seq: u64,
+}
+
+/// File chosen for Open / Reveal in Finder from the Preview modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviewShareTarget {
+    Saved(PathBuf),
+    ReadyGif(PathBuf),
+    OriginalMp4,
+    ExportTrimmedMp4,
+    ExportGif,
+}
+
+/// Decides which file Open / Reveal should present for the current preview.
+#[must_use]
+fn plan_preview_share_target(
+    format: RecordingFormat,
+    trim: TrimRange,
+    total_ms: u64,
+    ready_gif: Option<(PathBuf, TrimRange, u32, u32)>,
+    fps: u32,
+    max_width: u32,
+    saved: Option<PathBuf>,
+) -> PreviewShareTarget {
+    if let Some(saved) = saved {
+        return PreviewShareTarget::Saved(saved);
+    }
+    if format == RecordingFormat::Gif {
+        if let Some((path, range, ready_fps, ready_width)) = ready_gif
+            && range == trim
+            && ready_fps == fps
+            && ready_width == max_width
+        {
+            return PreviewShareTarget::ReadyGif(path);
+        }
+        return PreviewShareTarget::ExportGif;
+    }
+    if trim.is_trimmed(total_ms) {
+        PreviewShareTarget::ExportTrimmedMp4
+    } else {
+        PreviewShareTarget::OriginalMp4
+    }
+}
+
+/// Resolves the optional [`GifExportOptions`] forwarded to
+/// [`trim_recording_with_gif_options`].
+#[must_use]
+fn resolve_forwarded_gif_options(
+    format: RecordingFormat,
+    gif_options: GifExportOptions,
+) -> Option<GifExportOptions> {
+    (format == RecordingFormat::Gif).then_some(gif_options)
+}
+
+static TRIM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static SHARE_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Unique Open/Reveal temp-file sequence that does not cancel GIF exports.
+#[must_use]
+fn next_preview_share_seq() -> u64 {
+    SHARE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Cancelled GIF exports must clear Save/Copy wait state while Preview is open.
+#[must_use]
+fn cancelled_gif_export_should_reset_ui(alive: bool) -> bool {
+    alive
+}
+
+/// Guards against a background Open/Reveal GIF export clobbering `gif_export_state`
+/// after the user changed preview parameters, started another export, or closed.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+fn should_publish_share_gif_ready(
+    alive: bool,
+    cancelled: bool,
+    current_format: RecordingFormat,
+    current_trim: TrimRange,
+    current_fps: u32,
+    current_max_width: u32,
+    current_gif_seq: u64,
+    current_state: &GifExportState,
+    snapshot_trim: TrimRange,
+    snapshot_fps: u32,
+    snapshot_max_width: u32,
+    expected_gif_seq: u64,
+) -> bool {
+    alive
+        && !cancelled
+        && current_format == RecordingFormat::Gif
+        && current_trim == snapshot_trim
+        && current_fps == snapshot_fps
+        && current_max_width == snapshot_max_width
+        && current_gif_seq == expected_gif_seq
+        && !matches!(current_state, GifExportState::Running { .. })
+}
+
+#[must_use]
+fn trimmed_temp_path(ts: u64) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TRIM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("apus-trimmed-{pid}-{ts}-{seq}.mp4"))
+}
+
+/// Trims a recorded file via [`trim_recording_with_gif_options`].
+///
+/// Production export flows currently pass [`RecordingFormat::Mp4`] here
+/// (because GIF export runs through [`export_mp4_to_gif`]); the
+/// [`RecordingFormat::Gif`] branch is intentionally preserved so direct callers
+/// and tests forward GIF FPS, `max_width`, and `scale_factor` consistently.
+pub(super) fn trim_recording_with_options(
+    src: &Path,
+    dst: &Path,
+    format: RecordingFormat,
+    range: TrimRange,
+    gif_options: GifExportOptions,
+) -> Result<(), PlatformError> {
+    trim_recording_with_gif_options(
+        src,
+        dst,
+        format,
+        range.start_ms,
+        range.end_ms,
+        resolve_forwarded_gif_options(format, gif_options),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,45 +302,53 @@ impl TempFileRegistry {
 }
 
 impl PreviewController {
-    pub(super) fn cancel_prebake_background_only(&self) {
-        self.prebake_seq.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut slot) = self.prebake_cancel.lock()
+    pub(super) fn cancel_gif_export_background_only(&self) {
+        self.gif_export_seq.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.gif_export_cancel.lock()
             && let Some(flag) = slot.take()
         {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
-    pub(super) fn cancel_and_cleanup_prebaked_gif(&self) {
-        self.cancel_prebake_background_only();
+    pub(super) fn cancel_share_gif_exports(&self) {
+        if let Ok(mut list) = self.share_export_cancels.lock() {
+            for flag in list.drain(..) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub(super) fn cancel_and_cleanup_gif_export(&self) {
+        self.cancel_gif_export_background_only();
+        self.cancel_share_gif_exports();
         if !self.alive.load(Ordering::Acquire) {
             return;
         }
         self.pending_gif_action.set(None);
-        let prev = self.prebaked_gif.get_untracked();
-        self.prebaked_gif.set(PrebakedGifState::Idle);
-        if let PrebakedGifState::Ready { path, .. } = prev {
+        let prev = self.gif_export_state.get_untracked();
+        self.gif_export_state.set(GifExportState::Idle);
+        if let GifExportState::Ready { path, .. } = prev {
             self.temp_files.remove_unretained(&path);
         }
     }
 
-    pub(super) fn schedule_speculative_prebake(&self, _delay: Duration) {
-        // Defer GIF encoding until the user explicitly clicks Save or Copy so
-        // previewing a recording does not allocate the 24+ MiB Pass-1 palette
-        // cache speculatively. Still invalidate any stale prebaked GIF on
-        // trim/FPS/quality changes.
-        self.cancel_and_cleanup_prebaked_gif();
+    pub(super) fn invalidate_gif_export(&self) {
+        // On-demand GIF export defers encoding until Save or Copy so previewing
+        // a recording never allocates Pass-1 palette memory speculatively, while
+        // still clearing stale exports on trim/FPS/quality changes.
+        self.cancel_and_cleanup_gif_export();
     }
 
-    pub(super) fn start_prebake_gif(&self) {
-        self.cancel_and_cleanup_prebaked_gif();
-        let seq = self.prebake_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    pub(super) fn start_gif_export(&self) {
+        self.cancel_and_cleanup_gif_export();
+        let seq = self.gif_export_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let range = self.trim.get_untracked();
         let fps = self.gif_fps.get_untracked();
         let max_width = self.gif_quality.get_untracked().max_width();
 
         let cancel = Arc::new(AtomicBool::new(false));
-        if let Ok(mut slot) = self.prebake_cancel.lock() {
+        if let Ok(mut slot) = self.gif_export_cancel.lock() {
             *slot = Some(Arc::clone(&cancel));
         }
 
@@ -192,9 +356,9 @@ impl PreviewController {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let pid = std::process::id();
-        let dst = std::env::temp_dir().join(format!("apus-prebaked-{pid}-{ts}-{seq}.gif"));
+        let dst = std::env::temp_dir().join(format!("apus-gif-export-{pid}-{ts}-{seq}.gif"));
 
-        self.prebaked_gif.set(PrebakedGifState::Running {
+        self.gif_export_state.set(GifExportState::Running {
             seq,
             range,
             fps,
@@ -210,13 +374,7 @@ impl PreviewController {
         let src = self.temp_path.clone();
         let dst_bg = dst.clone();
         let cancel_bg = Arc::clone(&cancel);
-        let opts = GifExportOptions {
-            start_ms: range.start_ms,
-            end_ms: range.end_ms,
-            fps,
-            max_width,
-            scale_factor: self.scale_factor,
-        };
+        let opts = build_gif_export_options(range, fps, max_width, self.scale_factor);
 
         let ctrl_poll = self.clone();
         self.spawn_in_window(async move {
@@ -224,13 +382,13 @@ impl PreviewController {
             {
                 timer(Duration::from_millis(80)).await;
                 if !ctrl_poll.alive.load(Ordering::Acquire)
-                    || ctrl_poll.prebake_seq.load(Ordering::SeqCst) != seq
+                    || ctrl_poll.gif_export_seq.load(Ordering::SeqCst) != seq
                 {
                     break;
                 }
                 let p = progress_shared.lock().map(|g| *g).unwrap_or(0.0);
-                ctrl_poll.prebaked_gif.update(|state| {
-                    if let PrebakedGifState::Running {
+                ctrl_poll.gif_export_state.update(|state| {
+                    if let GifExportState::Running {
                         seq: cur_seq,
                         progress,
                         ..
@@ -259,16 +417,26 @@ impl PreviewController {
 
             if cancel.load(Ordering::Acquire)
                 || !ctrl.alive.load(Ordering::Acquire)
-                || ctrl.prebake_seq.load(Ordering::SeqCst) != seq
+                || ctrl.gif_export_seq.load(Ordering::SeqCst) != seq
             {
                 let _ = std::fs::remove_file(&dst_bg);
+                if cancelled_gif_export_should_reset_ui(ctrl.alive.load(Ordering::Acquire)) {
+                    ctrl.exporting.set(false);
+                    ctrl.pending_gif_action.set(None);
+                    if matches!(
+                        ctrl.gif_export_state.get_untracked(),
+                        GifExportState::Running { seq: cur, .. } if cur == seq
+                    ) {
+                        ctrl.gif_export_state.set(GifExportState::Idle);
+                    }
+                }
                 return;
             }
 
             match res {
                 Ok(Ok(file_size_bytes)) => {
                     ctrl.temp_files.track(dst_bg.clone());
-                    ctrl.prebaked_gif.set(PrebakedGifState::Ready {
+                    ctrl.gif_export_state.set(GifExportState::Ready {
                         range,
                         fps,
                         max_width,
@@ -280,7 +448,7 @@ impl PreviewController {
                         ctrl.exporting.set(false);
                         match action {
                             PendingGifAction::Save(dest) => {
-                                ctrl.finalize_save_prebaked_gif(dst_bg, dest);
+                                ctrl.finalize_save_exported_gif(dst_bg, dest);
                             }
                             PendingGifAction::Copy => {
                                 ctrl.finalize_copy_file(&dst_bg);
@@ -294,7 +462,7 @@ impl PreviewController {
                     ctrl.pending_gif_action.set(None);
                     let msg = err.to_string();
                     ctrl.status_note.set(Some(msg.clone()));
-                    ctrl.prebaked_gif.set(PrebakedGifState::Failed(msg));
+                    ctrl.gif_export_state.set(GifExportState::Failed(msg));
                 }
                 Err(join_err) => {
                     let _ = std::fs::remove_file(&dst_bg);
@@ -302,7 +470,7 @@ impl PreviewController {
                     ctrl.pending_gif_action.set(None);
                     let msg = join_err.to_string();
                     ctrl.status_note.set(Some(msg.clone()));
-                    ctrl.prebaked_gif.set(PrebakedGifState::Failed(msg));
+                    ctrl.gif_export_state.set(GifExportState::Failed(msg));
                 }
             }
         });
@@ -316,8 +484,8 @@ impl PreviewController {
         self.status_note.set(None);
         self.sync_audio_mute();
         match next {
-            RecordingFormat::Mp4 => self.cancel_and_cleanup_prebaked_gif(),
-            RecordingFormat::Gif => self.schedule_speculative_prebake(PREBAKE_DEBOUNCE),
+            RecordingFormat::Mp4 => self.cancel_and_cleanup_gif_export(),
+            RecordingFormat::Gif => self.invalidate_gif_export(),
         }
     }
 
@@ -327,7 +495,7 @@ impl PreviewController {
         }
         self.gif_fps.set(fps);
         if self.format.get_untracked() == RecordingFormat::Gif {
-            self.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
+            self.invalidate_gif_export();
         }
     }
 
@@ -337,14 +505,14 @@ impl PreviewController {
         }
         self.gif_quality.set(quality);
         if self.format.get_untracked() == RecordingFormat::Gif {
-            self.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
+            self.invalidate_gif_export();
         }
     }
 
-    fn finalize_save_prebaked_gif(&self, gif_path: PathBuf, dest: PathBuf) {
-        self.audio.close();
+    fn finalize_save_exported_gif(&self, gif_path: PathBuf, dest: PathBuf) {
         if std::fs::rename(&gif_path, &dest).is_ok() {
-            tracing::info!(path = %dest.display(), "saved prebaked GIF to disk");
+            tracing::info!(path = %dest.display(), "saved exported GIF to disk");
+            self.audio.close();
             self.temp_files.retain(&gif_path);
             self.saved_output_path.set(Some(dest));
             self.bridge.close_recording();
@@ -367,7 +535,8 @@ impl PreviewController {
             }
             match res {
                 Ok(Ok(())) => {
-                    tracing::info!(path = %dest.display(), "saved prebaked GIF across volumes");
+                    tracing::info!(path = %dest.display(), "saved exported GIF across volumes");
+                    ctrl.audio.close();
                     ctrl.exporting.set(false);
                     ctrl.saved_output_path.set(Some(dest));
                     ctrl.bridge.close_recording();
@@ -427,18 +596,18 @@ impl PreviewController {
         let max_width = self.gif_quality.get_untracked().max_width();
 
         if format == RecordingFormat::Gif {
-            match self.prebaked_gif.get_untracked() {
-                PrebakedGifState::Ready {
+            match self.gif_export_state.get_untracked() {
+                GifExportState::Ready {
                     range,
                     fps: p_fps,
                     max_width: p_w,
                     path,
                     ..
                 } if range == trim && p_fps == fps && p_w == max_width => {
-                    self.finalize_save_prebaked_gif(path, dest);
+                    self.finalize_save_exported_gif(path, dest);
                     return;
                 }
-                PrebakedGifState::Running {
+                GifExportState::Running {
                     range,
                     fps: p_fps,
                     max_width: p_w,
@@ -451,7 +620,7 @@ impl PreviewController {
                 }
                 _ => {
                     self.exporting.set(true);
-                    self.start_prebake_gif();
+                    self.start_gif_export();
                     self.pending_gif_action
                         .set(Some(PendingGifAction::Save(dest)));
                     return;
@@ -510,17 +679,12 @@ impl PreviewController {
         self.status_note
             .set(Some(strings(lang).rec_trimming.to_string()));
         let src = self.temp_path.clone();
+        let gif_opts = build_gif_export_options(trim, fps, max_width, self.scale_factor);
         let ctrl = self.clone();
         self.spawn_in_window(async move {
             let dst_bg = dest.clone();
             let res = blocking(move || {
-                trim_recording(
-                    &src,
-                    &dst_bg,
-                    RecordingFormat::Mp4,
-                    trim.start_ms,
-                    trim.end_ms,
-                )
+                trim_recording_with_options(&src, &dst_bg, RecordingFormat::Mp4, trim, gif_opts)
             })
             .await;
             if !ctrl.alive.load(Ordering::Acquire) {
@@ -594,8 +758,8 @@ impl PreviewController {
         let max_width = self.gif_quality.get_untracked().max_width();
 
         if format == RecordingFormat::Gif {
-            match self.prebaked_gif.get_untracked() {
-                PrebakedGifState::Ready {
+            match self.gif_export_state.get_untracked() {
+                GifExportState::Ready {
                     range,
                     fps: p_fps,
                     max_width: p_w,
@@ -605,7 +769,7 @@ impl PreviewController {
                     self.finalize_copy_file(&path);
                     return;
                 }
-                PrebakedGifState::Running {
+                GifExportState::Running {
                     range,
                     fps: p_fps,
                     max_width: p_w,
@@ -617,7 +781,7 @@ impl PreviewController {
                 }
                 _ => {
                     self.exporting.set(true);
-                    self.start_prebake_gif();
+                    self.start_gif_export();
                     self.pending_gif_action.set(Some(PendingGifAction::Copy));
                     return;
                 }
@@ -634,21 +798,16 @@ impl PreviewController {
         self.status_note
             .set(Some(strings(lang).rec_trimming.to_string()));
         let src = self.temp_path.clone();
+        let gif_opts = build_gif_export_options(trim, fps, max_width, self.scale_factor);
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let trimmed_path = std::env::temp_dir().join(format!("apus-trimmed-{ts}.mp4"));
+        let trimmed_path = trimmed_temp_path(ts);
         let ctrl = self.clone();
         self.spawn_in_window(async move {
             let trimmed_bg = trimmed_path.clone();
             let res = blocking(move || {
-                trim_recording(
-                    &src,
-                    &trimmed_bg,
-                    RecordingFormat::Mp4,
-                    trim.start_ms,
-                    trim.end_ms,
-                )
+                trim_recording_with_options(&src, &trimmed_bg, RecordingFormat::Mp4, trim, gif_opts)
             })
             .await;
             if !ctrl.alive.load(Ordering::Acquire) {
@@ -675,39 +834,213 @@ impl PreviewController {
         });
     }
 
-    pub(super) fn current_preview_file(&self) -> PathBuf {
-        if let Some(saved) = self.saved_output_path.get_untracked() {
-            return saved;
+    fn snapshot_preview_share(&self) -> PreviewShareSnapshot {
+        let trim = self.trim.get_untracked();
+        let fps = self.gif_fps.get_untracked();
+        let max_width = self.gif_quality.get_untracked().max_width();
+        let ready_gif = match self.gif_export_state.get_untracked() {
+            GifExportState::Ready {
+                path,
+                range,
+                fps: ready_fps,
+                max_width: ready_width,
+                ..
+            } => Some((path, range, ready_fps, ready_width)),
+            _ => None,
+        };
+        PreviewShareSnapshot {
+            temp_path: self.temp_path.clone(),
+            scale_factor: self.scale_factor,
+            target: plan_preview_share_target(
+                self.format.get_untracked(),
+                trim,
+                self.total_ms.get_untracked(),
+                ready_gif,
+                fps,
+                max_width,
+                self.saved_output_path.get_untracked(),
+            ),
+            trim,
+            fps,
+            max_width,
+            expected_gif_seq: self.gif_export_seq.load(Ordering::SeqCst),
+            share_seq: next_preview_share_seq(),
         }
-        let current_trim = self.trim.get_untracked();
-        if self.format.get_untracked() == RecordingFormat::Gif
-            && let PrebakedGifState::Ready { path, range, .. } = self.prebaked_gif.get_untracked()
-            && range == current_trim
-        {
-            return path;
-        }
-        self.temp_path.clone()
     }
 
-    pub(super) fn open_in_player(&self) {
-        let target = self.current_preview_file();
+    fn export_trimmed_preview_file(
+        snapshot: &PreviewShareSnapshot,
+        cancel: &AtomicBool,
+    ) -> Result<(PathBuf, Option<(u64, PathBuf)>), String> {
+        match &snapshot.target {
+            PreviewShareTarget::Saved(path) | PreviewShareTarget::ReadyGif(path) => {
+                Ok((path.clone(), None))
+            }
+            PreviewShareTarget::OriginalMp4 => Ok((snapshot.temp_path.clone(), None)),
+            PreviewShareTarget::ExportTrimmedMp4 => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let trimmed_path = trimmed_temp_path(ts);
+                let gif_opts = build_gif_export_options(
+                    snapshot.trim,
+                    snapshot.fps,
+                    snapshot.max_width,
+                    snapshot.scale_factor,
+                );
+                trim_recording_with_options(
+                    &snapshot.temp_path,
+                    &trimmed_path,
+                    RecordingFormat::Mp4,
+                    snapshot.trim,
+                    gif_opts,
+                )
+                .map_err(|err| err.to_string())?;
+                Ok((trimmed_path, None))
+            }
+            PreviewShareTarget::ExportGif => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let pid = std::process::id();
+                let dst = std::env::temp_dir().join(format!(
+                    "apus-gif-export-{pid}-{ts}-{}.gif",
+                    snapshot.share_seq
+                ));
+                let opts = build_gif_export_options(
+                    snapshot.trim,
+                    snapshot.fps,
+                    snapshot.max_width,
+                    snapshot.scale_factor,
+                );
+                export_mp4_to_gif(&snapshot.temp_path, &dst, opts, cancel, |_| {})
+                    .map_err(|err| err.to_string())?;
+                let size = std::fs::metadata(&dst).map_or(0, |m| m.len());
+                Ok((dst.clone(), Some((size, dst))))
+            }
+        }
+    }
+
+    fn share_preview_file(&self, reveal: bool) {
+        let snapshot = self.snapshot_preview_share();
+        let cancel = Arc::new(AtomicBool::new(false));
+        if matches!(snapshot.target, PreviewShareTarget::ExportGif)
+            && let Ok(mut list) = self.share_export_cancels.lock()
+        {
+            list.push(Arc::clone(&cancel));
+        }
+        let ctrl = self.clone();
         self.spawn_in_window(async move {
-            if open_path(target.clone()).await.is_err() {
-                let _ = open_file_in_default_app(&target);
+            let exported = blocking({
+                let snapshot = snapshot.clone();
+                let cancel = Arc::clone(&cancel);
+                move || Self::export_trimmed_preview_file(&snapshot, &cancel)
+            })
+            .await;
+            if let Ok(mut list) = ctrl.share_export_cancels.lock() {
+                list.retain(|entry| !Arc::ptr_eq(entry, &cancel));
+            }
+            let was_cancelled = cancel.load(Ordering::Acquire);
+            if was_cancelled || !ctrl.alive.load(Ordering::Acquire) {
+                if let Ok(Ok((target, gif_ready))) = exported {
+                    if matches!(
+                        snapshot.target,
+                        PreviewShareTarget::ExportTrimmedMp4 | PreviewShareTarget::ExportGif
+                    ) {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    if let Some((_, path)) = gif_ready {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                return;
+            }
+            match exported {
+                Ok(Ok((target, gif_ready))) => {
+                    if let PreviewShareTarget::ExportTrimmedMp4 = snapshot.target {
+                        ctrl.temp_files.track(target.clone());
+                    }
+                    if let Some((file_size_bytes, path)) = gif_ready {
+                        ctrl.temp_files.track(path.clone());
+                        let current_state = ctrl.gif_export_state.get_untracked();
+                        if should_publish_share_gif_ready(
+                            ctrl.alive.load(Ordering::Acquire),
+                            was_cancelled,
+                            ctrl.format.get_untracked(),
+                            ctrl.trim.get_untracked(),
+                            ctrl.gif_fps.get_untracked(),
+                            ctrl.gif_quality.get_untracked().max_width(),
+                            ctrl.gif_export_seq.load(Ordering::SeqCst),
+                            &current_state,
+                            snapshot.trim,
+                            snapshot.fps,
+                            snapshot.max_width,
+                            snapshot.expected_gif_seq,
+                        ) {
+                            ctrl.gif_export_state.set(GifExportState::Ready {
+                                range: snapshot.trim,
+                                fps: snapshot.fps,
+                                max_width: snapshot.max_width,
+                                path,
+                                file_size_bytes,
+                            });
+                        }
+                    }
+                    if reveal {
+                        let _ = reveal_path(target).await;
+                    } else if open_path(target.clone()).await.is_err() {
+                        let _ = open_file_in_default_app(&target);
+                    }
+                }
+                Ok(Err(err)) => {
+                    ctrl.status_note.set(Some(err));
+                }
+                Err(err) => {
+                    ctrl.status_note.set(Some(err.to_string()));
+                }
             }
         });
     }
 
-    pub(super) fn reveal_in_finder(&self) {
-        let target = self.current_preview_file();
-        self.spawn_in_window(async move {
-            let _ = reveal_path(target).await;
-        });
+    pub(super) fn open_in_player(&self) {
+        self.share_preview_file(false);
     }
 
-    pub(super) fn discard_and_close(&self) {
+    pub(super) fn reveal_in_finder(&self) {
+        self.share_preview_file(true);
+    }
+
+    pub(super) fn request_discard_confirm(&self) {
+        if self.discard_confirm.get_untracked() {
+            self.confirm_discard();
+            return;
+        }
+        self.discard_confirm.set(true);
+    }
+
+    /// Handles the preview window close button / close shortcut.
+    ///
+    /// Unsaved recordings stay open and ask for confirmation. A recording
+    /// that was already saved closes immediately.
+    pub(super) fn request_preview_close(&self) {
+        if self.saved_output_path.get_untracked().is_some() {
+            self.audio.close();
+            self.cancel_and_cleanup_gif_export();
+            self.alive.store(false, Ordering::SeqCst);
+            self.bridge.close_recording();
+            return;
+        }
+        self.request_discard_confirm();
+    }
+
+    pub(super) fn cancel_discard_confirm(&self) {
+        self.discard_confirm.set(false);
+    }
+
+    pub(super) fn confirm_discard(&self) {
+        self.discard_confirm.set(false);
         self.audio.close();
-        self.cancel_and_cleanup_prebaked_gif();
+        self.cancel_and_cleanup_gif_export();
         self.alive.store(false, Ordering::SeqCst);
         self.temp_files.discard_all();
         self.bridge.close_recording();
@@ -750,5 +1083,277 @@ mod tests {
         );
         let _ = std::fs::remove_file(&trimmed);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn gif_export_options_preserve_user_fps_width_scale_and_range() {
+        let range = TrimRange {
+            start_ms: 500,
+            end_ms: 3_250,
+        };
+        let opts = build_gif_export_options(range, 24, 1_280, 1.5);
+        assert_eq!(opts.start_ms, 500);
+        assert_eq!(opts.end_ms, 3_250);
+        assert_eq!(opts.fps, 24);
+        assert_eq!(opts.max_width, 1_280);
+        assert!((opts.scale_factor - 1.5).abs() < f64::EPSILON);
+
+        let clamped = build_gif_export_options(range, 10, 2_560, 0.5);
+        assert!((clamped.scale_factor - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn trim_options_forwarding_sends_gif_options_only_for_gif_format() {
+        let range = TrimRange {
+            start_ms: 200,
+            end_ms: 1_800,
+        };
+        let opts = build_gif_export_options(range, 24, 1_280, 1.0);
+        assert!(resolve_forwarded_gif_options(RecordingFormat::Mp4, opts).is_none());
+        let forwarded = resolve_forwarded_gif_options(RecordingFormat::Gif, opts);
+        assert_eq!(forwarded, Some(opts));
+    }
+
+    #[test]
+    fn trim_recording_with_options_delegates_validation_to_platform() {
+        let bad_range = TrimRange {
+            start_ms: 1_000,
+            end_ms: 500,
+        };
+        let opts = build_gif_export_options(bad_range, 24, 1_280, 1.0);
+        let res = trim_recording_with_options(
+            Path::new("/tmp/apus-nonexistent-src.mp4"),
+            Path::new("/tmp/apus-nonexistent-dst.gif"),
+            RecordingFormat::Gif,
+            bad_range,
+            opts,
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn trimmed_temp_path_includes_pid_and_monotonic_seq() {
+        let p1 = trimmed_temp_path(1_700_000_000);
+        let p2 = trimmed_temp_path(1_700_000_000);
+        assert_ne!(p1, p2);
+        let pid_prefix = format!("apus-trimmed-{}-1700000000-", std::process::id());
+        let name1 = p1.file_name().and_then(|n| n.to_str()).expect("file name");
+        let name2 = p2.file_name().and_then(|n| n.to_str()).expect("file name");
+        assert!(name1.starts_with(&pid_prefix) && name1.ends_with(".mp4"));
+        assert!(name2.starts_with(&pid_prefix) && name2.ends_with(".mp4"));
+    }
+
+    #[test]
+    fn gif_open_reveal_exports_when_trimmed_gif_is_not_ready() {
+        let trim = TrimRange {
+            start_ms: 400,
+            end_ms: 1_800,
+        };
+        let plan =
+            plan_preview_share_target(RecordingFormat::Gif, trim, 3_000, None, 15, 1_920, None);
+        assert_eq!(plan, PreviewShareTarget::ExportGif);
+    }
+
+    #[test]
+    fn gif_open_reveal_exports_gif_even_when_untrimmed() {
+        let plan = plan_preview_share_target(
+            RecordingFormat::Gif,
+            TrimRange::full(3_000),
+            3_000,
+            None,
+            15,
+            1_920,
+            None,
+        );
+        assert_eq!(plan, PreviewShareTarget::ExportGif);
+    }
+
+    #[test]
+    fn open_reveal_share_seq_does_not_advance_gif_export_generation() {
+        let gif_export_seq = AtomicU64::new(4);
+        let before = gif_export_seq.load(Ordering::SeqCst);
+        let share_seq = next_preview_share_seq();
+        assert_ne!(share_seq, 0);
+        assert_eq!(
+            gif_export_seq.load(Ordering::SeqCst),
+            before,
+            "Open/Reveal must not bump the GIF export cancellation generation"
+        );
+    }
+
+    #[test]
+    fn cancelled_gif_export_resets_pending_save_when_preview_is_alive() {
+        assert!(cancelled_gif_export_should_reset_ui(true));
+        assert!(!cancelled_gif_export_should_reset_ui(false));
+    }
+
+    #[test]
+    fn gif_open_reveal_reuses_ready_gif_for_matching_trim() {
+        let trim = TrimRange {
+            start_ms: 400,
+            end_ms: 1_800,
+        };
+        let ready = PathBuf::from("/tmp/ready.gif");
+        let plan = plan_preview_share_target(
+            RecordingFormat::Gif,
+            trim,
+            3_000,
+            Some((ready.clone(), trim, 15, 1_920)),
+            15,
+            1_920,
+            None,
+        );
+        assert_eq!(plan, PreviewShareTarget::ReadyGif(ready));
+    }
+
+    #[test]
+    fn share_gif_ready_guard_rejects_stale_or_conflicting_state() {
+        let trim = TrimRange {
+            start_ms: 200,
+            end_ms: 2_000,
+        };
+        let other_trim = TrimRange {
+            start_ms: 0,
+            end_ms: 2_000,
+        };
+        let idle = GifExportState::Idle;
+        let running = GifExportState::Running {
+            seq: 8,
+            range: trim,
+            fps: 15,
+            max_width: 1_920,
+            progress: 0.4,
+        };
+
+        assert!(should_publish_share_gif_ready(
+            true,
+            false,
+            RecordingFormat::Gif,
+            trim,
+            15,
+            1_920,
+            7,
+            &idle,
+            trim,
+            15,
+            1_920,
+            7,
+        ));
+        // Dead preview or cancelled export.
+        assert!(!should_publish_share_gif_ready(
+            false,
+            false,
+            RecordingFormat::Gif,
+            trim,
+            15,
+            1_920,
+            7,
+            &idle,
+            trim,
+            15,
+            1_920,
+            7,
+        ));
+        assert!(!should_publish_share_gif_ready(
+            true,
+            true,
+            RecordingFormat::Gif,
+            trim,
+            15,
+            1_920,
+            7,
+            &idle,
+            trim,
+            15,
+            1_920,
+            7,
+        ));
+        // Format switched to MP4.
+        assert!(!should_publish_share_gif_ready(
+            true,
+            false,
+            RecordingFormat::Mp4,
+            trim,
+            15,
+            1_920,
+            7,
+            &idle,
+            trim,
+            15,
+            1_920,
+            7,
+        ));
+        // Trim, FPS, width, or seq changed.
+        assert!(!should_publish_share_gif_ready(
+            true,
+            false,
+            RecordingFormat::Gif,
+            other_trim,
+            15,
+            1_920,
+            7,
+            &idle,
+            trim,
+            15,
+            1_920,
+            7,
+        ));
+        assert!(!should_publish_share_gif_ready(
+            true,
+            false,
+            RecordingFormat::Gif,
+            trim,
+            24,
+            1_920,
+            7,
+            &idle,
+            trim,
+            15,
+            1_920,
+            7,
+        ));
+        assert!(!should_publish_share_gif_ready(
+            true,
+            false,
+            RecordingFormat::Gif,
+            trim,
+            15,
+            1_280,
+            7,
+            &idle,
+            trim,
+            15,
+            1_920,
+            7,
+        ));
+        assert!(!should_publish_share_gif_ready(
+            true,
+            false,
+            RecordingFormat::Gif,
+            trim,
+            15,
+            1_920,
+            8,
+            &idle,
+            trim,
+            15,
+            1_920,
+            7,
+        ));
+        // Another Save/Copy GIF export is currently running.
+        assert!(!should_publish_share_gif_ready(
+            true,
+            false,
+            RecordingFormat::Gif,
+            trim,
+            15,
+            1_920,
+            7,
+            &running,
+            trim,
+            15,
+            1_920,
+            7,
+        ));
     }
 }

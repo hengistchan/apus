@@ -79,21 +79,20 @@ pub(super) fn build_quantized_gif_frame(
     frame
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_mp4_frames_in_range(
     src_mp4: &Path,
-    start_ms: u64,
-    end_ms: u64,
-    target_fps: u32,
-    max_width: u32,
-    scale_factor: f64,
+    options: GifExportOptions,
     cancel: &AtomicBool,
     mut on_frame: impl FnMut(Vec<u8>, PhysicalSize, u64, f32) -> Result<(), PlatformError>,
 ) -> Result<Option<PhysicalSize>, PlatformError> {
     objc2::rc::autoreleasepool(|_| {
+        let start_ms = options.start_ms;
+        let end_ms = options.end_ms;
+        let max_width = options.max_width.max(64);
+        let scale_factor = options.scale_factor;
         let ns_path = NSString::from_str(&src_mp4.to_string_lossy());
         let url = NSURL::fileURLWithPath(&ns_path);
-        let fps = target_fps.clamp(4, 30);
+        let fps = options.fps.clamp(4, 30);
         let step_ms = (1_000.0 / f64::from(fps)).max(16.0);
         let span_ms = end_ms.saturating_sub(start_ms).max(1) as f64;
 
@@ -360,15 +359,13 @@ pub fn export_mp4_to_gif(
     let mut cached_bytes = 0_usize;
     let mut frame_count = 0_usize;
 
-    let out_size_opt = read_mp4_frames_in_range(
-        src_mp4,
-        options.start_ms,
-        options.end_ms,
+    let clamped_opts = GifExportOptions {
         fps,
         max_width,
-        options.scale_factor,
-        cancel,
-        |rgba, _size, pts_ms, rel| {
+        ..options
+    };
+    let out_size_opt =
+        read_mp4_frames_in_range(src_mp4, clamped_opts, cancel, |rgba, _size, pts_ms, rel| {
             acc.add_frame_sampled(&rgba, 4);
             frame_count += 1;
             if let Some(buf) = cached.as_mut() {
@@ -383,8 +380,7 @@ pub fn export_mp4_to_gif(
             }
             on_progress((rel * 0.35).clamp(0.0, 0.35));
             Ok(())
-        },
-    )?;
+        })?;
 
     if cancel.load(Ordering::Relaxed) {
         return Err(PlatformError::Backend("GIF export cancelled".into()));
@@ -472,16 +468,9 @@ pub fn export_mp4_to_gif(
                 push_frame(rgba, pts_ms, (idx + 1) as f32 / total)?;
             }
         } else {
-            read_mp4_frames_in_range(
-                src_mp4,
-                options.start_ms,
-                options.end_ms,
-                fps,
-                max_width,
-                options.scale_factor,
-                cancel,
-                |rgba, _size, pts_ms, rel| push_frame(rgba, pts_ms, rel),
-            )?;
+            read_mp4_frames_in_range(src_mp4, clamped_opts, cancel, |rgba, _size, pts_ms, rel| {
+                push_frame(rgba, pts_ms, rel)
+            })?;
         }
 
         if let Some((mut last_frame, last_pts)) = pending.take() {

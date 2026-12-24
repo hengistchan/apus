@@ -446,6 +446,15 @@ struct WuBox {
     vol: usize,
 }
 
+/// Aggregate RGB moment totals and pixel weight for a [`WuBox`].
+#[derive(Debug, Clone, Copy)]
+struct WuBoxTotals {
+    r: i64,
+    g: i64,
+    b: i64,
+    w: i64,
+}
+
 struct WuMoments<'a> {
     wt: &'a [i64],
     mr: &'a [i64],
@@ -529,17 +538,12 @@ impl WuMoments<'_> {
         (xx - (dr * dr + dg * dg + db * db) / (w as f64)).max(0.0)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn maximize(
         &self,
         c: &WuBox,
         dir: u8,
-        first: usize,
-        last: usize,
-        whole_r: i64,
-        whole_g: i64,
-        whole_b: i64,
-        whole_w: i64,
+        range: std::ops::Range<usize>,
+        whole: WuBoxTotals,
     ) -> (f64, Option<usize>) {
         let base_r = Self::bottom_i64(c, dir, self.mr);
         let base_g = Self::bottom_i64(c, dir, self.mg);
@@ -549,12 +553,12 @@ impl WuMoments<'_> {
         let mut max_val = 0.0_f64;
         let mut cut = None;
 
-        for pos in first..last {
+        for pos in range {
             let half_w = base_w + Self::top_i64(c, dir, pos, self.wt);
             if half_w <= 0 {
                 continue;
             }
-            let rem_w = whole_w - half_w;
+            let rem_w = whole.w - half_w;
             if rem_w <= 0 {
                 continue;
             }
@@ -564,9 +568,9 @@ impl WuMoments<'_> {
 
             let mut temp = (half_r * half_r + half_g * half_g + half_b * half_b) / (half_w as f64);
 
-            let rem_r = whole_r as f64 - half_r;
-            let rem_g = whole_g as f64 - half_g;
-            let rem_b = whole_b as f64 - half_b;
+            let rem_r = whole.r as f64 - half_r;
+            let rem_g = whole.g as f64 - half_g;
+            let rem_b = whole.b as f64 - half_b;
             temp += (rem_r * rem_r + rem_g * rem_g + rem_b * rem_b) / (rem_w as f64);
 
             if temp > max_val {
@@ -578,41 +582,16 @@ impl WuMoments<'_> {
     }
 
     fn cut(&self, set1: &mut WuBox, set2: &mut WuBox) -> bool {
-        let whole_r = Self::vol_i64(set1, self.mr);
-        let whole_g = Self::vol_i64(set1, self.mg);
-        let whole_b = Self::vol_i64(set1, self.mb);
-        let whole_w = Self::vol_i64(set1, self.wt);
+        let whole = WuBoxTotals {
+            r: Self::vol_i64(set1, self.mr),
+            g: Self::vol_i64(set1, self.mg),
+            b: Self::vol_i64(set1, self.mb),
+            w: Self::vol_i64(set1, self.wt),
+        };
 
-        let (max_r, cut_r) = self.maximize(
-            set1,
-            0,
-            set1.r0 + 1,
-            set1.r1,
-            whole_r,
-            whole_g,
-            whole_b,
-            whole_w,
-        );
-        let (max_g, cut_g) = self.maximize(
-            set1,
-            1,
-            set1.g0 + 1,
-            set1.g1,
-            whole_r,
-            whole_g,
-            whole_b,
-            whole_w,
-        );
-        let (max_b, cut_b) = self.maximize(
-            set1,
-            2,
-            set1.b0 + 1,
-            set1.b1,
-            whole_r,
-            whole_g,
-            whole_b,
-            whole_w,
-        );
+        let (max_r, cut_r) = self.maximize(set1, 0, (set1.r0 + 1)..set1.r1, whole);
+        let (max_g, cut_g) = self.maximize(set1, 1, (set1.g0 + 1)..set1.g1, whole);
+        let (max_b, cut_b) = self.maximize(set1, 2, (set1.b0 + 1)..set1.b1, whole);
 
         let dir = if max_r >= max_g && max_r >= max_b {
             if cut_r.is_none() {

@@ -1,11 +1,11 @@
-//! Post-recording Preview modal window on NSH v0.10.0.
+//! Post-recording Preview modal window on NSH v0.11.0.
 //!
 //! Decodes preview frames off-thread via `apus_platform::load_recording_preview_stream`
 //! into NSH `ImageSrc::rgba` and synchronizes audio playback with
 //! [`apus_platform::PreviewAudioPlayer`] (zero direct `objc2` calls in
 //! `apus-app`). Provides interactive Play/Pause, Mute, Playback Speed,
 //! scrubbing, and `TrimRange` timeline handles, supports live MP4 / GIF
-//! switching with FPS & quality presets, runs background 2-pass MP4-to-GIF export
+//! switching with FPS & quality presets, runs on-demand 2-pass MP4-to-GIF export
 //! with live progress, and offers Save, Save As, Copy, Open, Reveal, and Discard
 //! actions.
 
@@ -16,7 +16,6 @@ pub mod timeline;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use apus_core::recording::{
     DEFAULT_GIF_MAX_WIDTH, RecordingFormat, TrimRange, format_recording_duration,
@@ -28,11 +27,11 @@ use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::keymap::OverFocused;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, Owner, ParentElement,
-    ReadSignal, Signal, Styled, on_key, on_key_with, px, relative, rgba, signal, size, spawn, text,
-    view, when,
+    ReadSignal, Signal, Styled, effect, on_key, on_key_with, px, relative, rgba, signal, size,
+    spawn, text, view, when,
 };
 
-use self::export::{PendingGifAction, PrebakedGifState, TempFileRegistry, format_file_size};
+use self::export::{GifExportState, PendingGifAction, TempFileRegistry, format_file_size};
 use self::player::{
     AudioSyncController, DecodedPreviewFrame, build_video_stage, start_preview_playback,
 };
@@ -45,8 +44,6 @@ const PREVIEW_W: f32 = 740.0;
 const PREVIEW_H: f32 = 540.0;
 const PREVIEW_MIN_W: f32 = 580.0;
 const PREVIEW_MIN_H: f32 = 440.0;
-pub(super) const PREBAKE_INITIAL_DELAY: Duration = Duration::from_millis(1_500);
-pub(super) const PREBAKE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// Supported GIF export frame rates.
 const GIF_FPS_OPTIONS: [u32; 3] = [10, 15, 24];
@@ -76,7 +73,7 @@ pub enum GifQualityPreset {
     /// Balanced 1080p cap (`1920px` max width, default).
     #[default]
     Standard,
-    /// High-resolution cap (`2560px` max width).
+    /// Original recording width with no downscale cap.
     High,
 }
 
@@ -93,7 +90,7 @@ impl GifQualityPreset {
         match self {
             Self::Compact => 1_280,
             Self::Standard => DEFAULT_GIF_MAX_WIDTH,
-            Self::High => 2_560,
+            Self::High => u32::MAX,
         }
     }
 
@@ -126,12 +123,15 @@ pub fn recording_preview_window(
     finalizing_error: Signal<Option<String>>,
 ) -> AnyElement {
     let settings_sig = bridge.settings_signal();
+    let bridge_on_close_press = bridge.clone();
     let bridge_close = bridge.clone();
     let bridge_content = bridge.clone();
+    let close_seq = signal(0u64);
 
     let mut attrs = WindowAttributes::default();
     attrs.min_size = Some(Some(size(px(PREVIEW_MIN_W), px(PREVIEW_MIN_H))));
     attrs.resizable = Some(true);
+    attrs.close_on_press = Some(false);
 
     desktop_window()
         .id(format!("apus-recording-preview-{session_id}"))
@@ -143,6 +143,13 @@ pub fn recording_preview_window(
         .default_position(WindowPosition::Center)
         .default_size(size(px(PREVIEW_W), px(PREVIEW_H)))
         .attributes(attrs)
+        .on_close_press(move |_| {
+            handle_preview_close_press(
+                completed.get_untracked().is_some(),
+                close_seq,
+                &bridge_on_close_press,
+            );
+        })
         .on_open_change(move |e| {
             if !e.open {
                 bridge_close.close_recording();
@@ -162,7 +169,7 @@ pub fn recording_preview_window(
                         let Some(rec) = completed.get_untracked() else {
                             return view().into_element();
                         };
-                        recording_preview_content(rec, bridge_inner.clone())
+                        recording_preview_content_with_close(rec, bridge_inner.clone(), close_seq)
                     },
                 ))
                 .child(when(
@@ -171,6 +178,16 @@ pub fn recording_preview_window(
                 ))
         })
         .into_element()
+}
+
+fn handle_preview_close_press(completed_ready: bool, close_seq: Signal<u64>, bridge: &AppBridge) {
+    if completed_ready {
+        close_seq.update(|seq| *seq = seq.wrapping_add(1));
+    } else {
+        // While finalizing (or showing a finalization error), the preview
+        // content mounting the `close_seq` effect is not active yet.
+        bridge.close_recording();
+    }
 }
 
 fn finalizing_placeholder(
@@ -230,7 +247,7 @@ fn finalizing_placeholder(
 
 #[derive(Clone)]
 struct PreviewController {
-    /// Window-root NSH [`Owner`] so prebake/export tasks survive `when`/`dynamic` reruns.
+    /// Window-root NSH [`Owner`] so on-demand GIF export tasks survive `when`/`dynamic` reruns.
     owner: Owner,
     bridge: AppBridge,
     temp_path: PathBuf,
@@ -249,13 +266,15 @@ struct PreviewController {
     decoding: Signal<bool>,
     exporting: Signal<bool>,
     status_note: Signal<Option<String>>,
-    prebaked_gif: Signal<PrebakedGifState>,
+    gif_export_state: Signal<GifExportState>,
     pending_gif_action: Signal<Option<PendingGifAction>>,
-    prebake_seq: Arc<AtomicU64>,
-    prebake_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    gif_export_seq: Arc<AtomicU64>,
+    gif_export_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    share_export_cancels: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
     alive: Arc<AtomicBool>,
     temp_files: TempFileRegistry,
     saved_output_path: Signal<Option<PathBuf>>,
+    discard_confirm: Signal<bool>,
 }
 
 impl PreviewController {
@@ -341,7 +360,7 @@ impl PreviewController {
         if next != prev {
             self.trim.set(next);
             if self.format.get_untracked() == RecordingFormat::Gif {
-                self.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
+                self.invalidate_gif_export();
             }
         }
     }
@@ -356,7 +375,7 @@ impl PreviewController {
         self.trim.set(full);
         self.seek_playhead_ms(0);
         if changed && self.format.get_untracked() == RecordingFormat::Gif {
-            self.schedule_speculative_prebake(PREBAKE_DEBOUNCE);
+            self.invalidate_gif_export();
         }
     }
 }
@@ -364,6 +383,23 @@ impl PreviewController {
 /// Inner content of the post-recording Preview modal (directly mountable in headless tests).
 #[must_use]
 pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> AnyElement {
+    recording_preview_content_with_close(rec, bridge, signal(0))
+}
+
+fn recording_preview_content_with_close(
+    rec: CompletedRecording,
+    bridge: AppBridge,
+    close_seq: Signal<u64>,
+) -> AnyElement {
+    recording_preview_content_inner(rec, bridge, close_seq, None)
+}
+
+fn recording_preview_content_inner(
+    rec: CompletedRecording,
+    bridge: AppBridge,
+    close_seq: Signal<u64>,
+    initial_saved_path: Option<PathBuf>,
+) -> AnyElement {
     let mp4_size_bytes = std::fs::metadata(&rec.temp_path).map_or(0, |m| m.len());
     let fallback_ms = (rec.duration_secs.max(1) * 1_000).max(200);
 
@@ -379,15 +415,16 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
     let format = signal(rec.format);
     let gif_fps = signal(15u32);
     let gif_quality = signal(GifQualityPreset::default());
-    let prebaked_gif = signal(PrebakedGifState::Idle);
+    let gif_export_state = signal(GifExportState::Idle);
     let pending_gif_action: Signal<Option<PendingGifAction>> = signal(None);
-    let saved_output_path: Signal<Option<PathBuf>> = signal(None);
+    let saved_output_path: Signal<Option<PathBuf>> = signal(initial_saved_path);
 
     let alive = Arc::new(AtomicBool::new(true));
     let temp_files = TempFileRegistry::default();
     temp_files.track(rec.temp_path.clone());
-    let prebake_seq = Arc::new(AtomicU64::new(0));
-    let prebake_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let gif_export_seq = Arc::new(AtomicU64::new(0));
+    let gif_export_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let share_export_cancels: Arc<Mutex<Vec<Arc<AtomicBool>>>> = Arc::new(Mutex::new(Vec::new()));
 
     let ctrl = PreviewController {
         owner: Owner::current(),
@@ -408,13 +445,15 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
         decoding,
         exporting,
         status_note,
-        prebaked_gif,
+        gif_export_state,
         pending_gif_action,
-        prebake_seq,
-        prebake_cancel,
+        gif_export_seq,
+        gif_export_cancel,
+        share_export_cancels,
         alive,
         temp_files,
         saved_output_path,
+        discard_confirm: signal(false),
     };
 
     let frames: Signal<Vec<DecodedPreviewFrame>> = signal(Vec::new());
@@ -425,15 +464,29 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
 
     start_preview_playback(&ctrl, frames, frame_timestamps, drag_target);
 
-    // Speculative GIF prebake if initially in GIF mode.
+    // Clear any stale GIF export state if opened in GIF mode; encoding itself
+    // runs on demand when Save or Copy is triggered.
     if rec.format == RecordingFormat::Gif {
-        ctrl.schedule_speculative_prebake(PREBAKE_INITIAL_DELAY);
+        ctrl.invalidate_gif_export();
     }
 
     // Window-scoped keyboard shortcuts.
     {
         let c = ctrl.clone();
-        on_key("escape", move |_| c.discard_and_close());
+        on_key("escape", move |_| c.request_preview_close());
+    }
+    {
+        let c = ctrl.clone();
+        let handled = signal(0u64);
+        effect(move || {
+            let seq = close_seq.get();
+            if seq != handled.get_untracked() {
+                handled.set(seq);
+                if seq > 0 {
+                    c.request_preview_close();
+                }
+            }
+        });
     }
     {
         let c = ctrl.clone();
@@ -523,18 +576,18 @@ pub fn recording_preview_content(rec: CompletedRecording, bridge: AppBridge) -> 
 
     // 5. GIF transcode / export progress bar (shown while running).
     let progress_bar = when(
-        move || matches!(prebaked_gif.get(), PrebakedGifState::Running { .. }) || exporting.get(),
+        move || matches!(gif_export_state.get(), GifExportState::Running { .. }) || exporting.get(),
         {
             let b = bridge.clone();
             move || {
                 let b_track = b.clone();
                 let b_ind = b.clone();
-                let pct_sig = move || match prebaked_gif.get() {
-                    PrebakedGifState::Running { progress: p, .. } => (p * 100.0).clamp(0.0, 100.0),
+                let pct_sig = move || match gif_export_state.get() {
+                    GifExportState::Running { progress: p, .. } => (p * 100.0).clamp(0.0, 100.0),
                     _ => 50.0,
                 };
                 let is_indet =
-                    move || !matches!(prebaked_gif.get(), PrebakedGifState::Running { .. });
+                    move || !matches!(gif_export_state.get(), GifExportState::Running { .. });
 
                 view().w_full().px(px(16.0)).pb(px(6.0)).child(
                     progress()
@@ -602,7 +655,7 @@ fn build_header(
     let format = ctrl.format;
     let trim = ctrl.trim;
     let total_ms = ctrl.total_ms;
-    let prebaked_gif = ctrl.prebaked_gif;
+    let gif_export_state = ctrl.gif_export_state;
     let mp4_size = ctrl.mp4_size_bytes;
 
     let c_mp4 = ctrl.clone();
@@ -731,18 +784,18 @@ fn build_header(
                                 };
                                 format!("MP4 · {dur_label} · {size_label}")
                             }
-                            RecordingFormat::Gif => match prebaked_gif.get() {
-                                PrebakedGifState::Ready {
+                            RecordingFormat::Gif => match gif_export_state.get() {
+                                GifExportState::Ready {
                                     file_size_bytes, ..
                                 } => format!(
                                     "GIF · {dur_label} · {}",
                                     format_file_size(file_size_bytes)
                                 ),
-                                PrebakedGifState::Running { progress: p, .. } => {
+                                GifExportState::Running { progress: p, .. } => {
                                     let pct = (p * 100.0).round().clamp(0.0, 99.0) as u32;
                                     format!("GIF · {dur_label} · {pct}%")
                                 }
-                                PrebakedGifState::Idle | PrebakedGifState::Failed(_) => {
+                                GifExportState::Idle | GifExportState::Failed(_) => {
                                     format!("GIF · {dur_label}")
                                 }
                             },
@@ -947,10 +1000,13 @@ fn build_footer(
     let status_note = ctrl.status_note;
 
     let c_discard = ctrl.clone();
+    let c_keep = ctrl.clone();
+    let c_confirm = ctrl.clone();
     let c_copy = ctrl.clone();
     let c_save_as = ctrl.clone();
     let c_save = ctrl.clone();
     let theme_pref = ctrl.bridge.theme_pref_signal();
+    let discard_confirm = ctrl.discard_confirm;
 
     view()
         .w_full()
@@ -963,29 +1019,78 @@ fn build_footer(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .child(
-            button()
-                .test_id("preview-discard-btn")
-                .on_press(move || c_discard.discard_and_close())
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(6.0))
-                .bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).bg_subtle))
-                .border_1()
-                .border_color(move || {
-                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hairline)
-                })
-                .child(
-                    text(move || {
-                        let lang = resolve_language(settings_sig.get().language);
-                        format!("{} (Esc)", strings(lang).rec_discard)
+        .child(when(move || discard_confirm.get(), {
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(move || {
+                            let lang = resolve_language(settings_sig.get().language);
+                            strings(lang).rec_discard_confirm_title
+                        })
+                        .text_xs(),
+                    )
+                    .child(
+                        button()
+                            .test_id("preview-discard-keep-btn")
+                            .on_press({
+                                let c_keep = c_keep.clone();
+                                move || c_keep.cancel_discard_confirm()
+                            })
+                            .child(text(move || {
+                                let lang = resolve_language(settings_sig.get().language);
+                                strings(lang).rec_discard_confirm_cancel
+                            })),
+                    )
+                    .child(
+                        button()
+                            .test_id("preview-discard-confirm-btn")
+                            .on_press({
+                                let c_confirm = c_confirm.clone();
+                                move || c_confirm.confirm_discard()
+                            })
+                            .child(text(move || {
+                                let lang = resolve_language(settings_sig.get().language);
+                                strings(lang).rec_discard
+                            })),
+                    )
+                    .into_element()
+            }
+        }))
+        .child(when(
+            move || !discard_confirm.get(),
+            move || {
+                button()
+                    .test_id("preview-discard-btn")
+                    .on_press({
+                        let c_discard = c_discard.clone();
+                        move || c_discard.request_discard_confirm()
                     })
-                    .text_xs()
-                    .text_color(move || {
-                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
-                    }),
-                ),
-        )
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(move || {
+                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).bg_subtle)
+                    })
+                    .border_1()
+                    .border_color(move || {
+                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).hairline)
+                    })
+                    .child(
+                        text(move || {
+                            let lang = resolve_language(settings_sig.get().language);
+                            format!("{} (Esc)", strings(lang).rec_discard)
+                        })
+                        .text_xs()
+                        .text_color(move || {
+                            SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref.get()).ink_primary)
+                        }),
+                    )
+                    .into_element()
+            },
+        ))
         .child(when(
             move || status_note.get().is_some(),
             move || {
@@ -1090,6 +1195,54 @@ mod tests {
     use apus_core::settings::ResolvedLanguage;
 
     #[test]
+    fn preview_close_press_closes_during_finalizing_and_signals_when_ready()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::coords::{DisplayInfo, LogicalRect};
+        use apus_core::settings::AppSettings;
+        use nsh_core::prelude::{Component, NoEvent, Scope};
+        use nsh_engine::EngineConfig;
+
+        struct ClosePressHarness;
+        impl Component for ClosePressHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let _rec_id = bridge.start_recording(
+                    DisplayInfo {
+                        id: 1,
+                        bounds: LogicalRect::new(0.0, 0.0, 1280.0, 720.0),
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    },
+                    LogicalRect::new(0.0, 0.0, 640.0, 360.0),
+                );
+                let close_seq = signal(0u64);
+
+                // Once preview content is mounted, close press delegates to `close_seq`.
+                handle_preview_close_press(true, close_seq, &bridge);
+                assert_eq!(close_seq.get_untracked(), 1);
+                assert!(bridge.recording_session_signal().get_untracked().is_some());
+
+                // While finalizing (or showing a finalization error), close press closes directly.
+                handle_preview_close_press(false, close_seq, &bridge);
+                assert_eq!(close_seq.get_untracked(), 1);
+                assert!(bridge.recording_session_signal().get_untracked().is_none());
+
+                view().test_id("close-press-ok").child(text("ok"))
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                ClosePressHarness,
+            >()))?;
+        app.wait_for("id:close-press-ok")?;
+        Ok(())
+    }
+
+    #[test]
     fn gif_quality_presets_have_ordered_widths_and_localized_labels() {
         assert!(GifQualityPreset::Compact.max_width() < GifQualityPreset::Standard.max_width());
         assert!(GifQualityPreset::Standard.max_width() < GifQualityPreset::High.max_width());
@@ -1101,5 +1254,114 @@ mod tests {
             GifQualityPreset::High.localized_label(strings(ResolvedLanguage::ZhCn)),
             "原画"
         );
+    }
+
+    #[test]
+    fn escape_confirms_unsaved_recording_and_closes_saved_immediately()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::coords::{DisplayInfo, LogicalRect};
+        use apus_core::settings::AppSettings;
+        use nsh_core::prelude::{Component, NoEvent, Scope};
+        use nsh_engine::EngineConfig;
+
+        struct UnsavedHarness;
+        impl Component for UnsavedHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: apus_core::settings::LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let rec = CompletedRecording {
+                    session_id: 1,
+                    temp_path: PathBuf::from("/tmp/apus-esc-unsaved-nonexistent.mp4"),
+                    format: RecordingFormat::Mp4,
+                    duration_secs: 2,
+                    scale_factor: 1.0,
+                    warning: None,
+                };
+                recording_preview_content_inner(rec, bridge, signal(0), None)
+            }
+        }
+
+        let mut unsaved_cfg = EngineConfig::new(nsh_testing::windowed_root::<UnsavedHarness>());
+        unsaved_cfg.viewport = size(px(PREVIEW_W), px(PREVIEW_H));
+        let mut unsaved_app = nsh_testing::Headless::start(unsaved_cfg)?;
+        unsaved_app.wait_for("id:preview-save-btn")?;
+        unsaved_app.press_key("escape")?;
+        unsaved_app.wait_for("id:preview-discard-confirm-btn")?;
+
+        struct SavedHarness;
+        impl Component for SavedHarness {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings::default());
+                let rec_id = bridge.start_recording(
+                    DisplayInfo {
+                        id: 1,
+                        bounds: LogicalRect::new(0.0, 0.0, 1280.0, 720.0),
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    },
+                    LogicalRect::new(0.0, 0.0, 640.0, 360.0),
+                );
+                let rec_sig = bridge.recording_session_signal();
+                let closed = signal(false);
+                effect(move || {
+                    if rec_sig.get().is_none() {
+                        closed.set(true);
+                    }
+                });
+                let rec = CompletedRecording {
+                    session_id: rec_id,
+                    temp_path: PathBuf::from("/tmp/apus-esc-saved-nonexistent.mp4"),
+                    format: RecordingFormat::Mp4,
+                    duration_secs: 2,
+                    scale_factor: 1.0,
+                    warning: None,
+                };
+                view()
+                    .relative()
+                    .size_full()
+                    .child(recording_preview_content_inner(
+                        rec,
+                        bridge,
+                        signal(0),
+                        Some(PathBuf::from("/tmp/apus-already-saved.mp4")),
+                    ))
+                    .child(when(
+                        move || closed.get(),
+                        || {
+                            view()
+                                .absolute()
+                                .top(px(0.0))
+                                .left(px(0.0))
+                                .w(px(40.0))
+                                .h(px(24.0))
+                                .test_id("preview-saved-closed")
+                                .child(text("Closed"))
+                        },
+                    ))
+            }
+        }
+
+        let mut saved_cfg = EngineConfig::new(nsh_testing::windowed_root::<SavedHarness>());
+        saved_cfg.viewport = size(px(PREVIEW_W), px(PREVIEW_H));
+        let mut saved_app = nsh_testing::Headless::start(saved_cfg)?;
+        saved_app.wait_for("id:preview-save-btn")?;
+        saved_app.press_key("escape")?;
+        saved_app.wait_for("id:preview-saved-closed")?;
+        assert!(
+            saved_app
+                .screen()
+                .id("id:preview-discard-confirm-btn")
+                .is_err(),
+            "saved recording Escape must not open discard confirmation"
+        );
+        Ok(())
     }
 }

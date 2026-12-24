@@ -3,9 +3,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use apus_core::recording::{RecordingFormat, VideoCodec};
 use apus_core::settings::{
-    AppSettings, Hotkey, HotkeyKey, HotkeyModifiers, LanguagePreference, SaveLocation,
-    ThemePreference, ToolbarToolId,
+    AppSettings, Hotkey, HotkeyKey, HotkeyModifiers, ImageExportFormat, LanguagePreference,
+    MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, SaveLocation, ThemePreference, ToolbarToolId,
 };
 use apus_platform::{
     PermissionStatus, ReleaseUpdateInfo, UpdateProgress, check_for_update, download_update,
@@ -400,7 +401,7 @@ impl PrefsState {
         self.status_note.set(Some(fmt_save_updated(lang, &display)));
     }
 
-    /// Opens the native folder picker via `AppBridge::prompt_pick_folder` (`pick_paths`).
+    /// Opens the native folder picker via `AppBridge::prompt_pick_folder` (`FileDialog::open_folder`).
     pub(crate) fn choose_custom_save_dir(&self) {
         let state = self.clone();
         self.spawn_in_window(async move {
@@ -432,7 +433,67 @@ impl PrefsState {
 
     /// Updates the screenshot color profile (`sRGB` vs `Display P3`).
     pub(crate) fn select_color_profile(&self, profile: apus_core::settings::CaptureColorProfile) {
-        self.bridge.update_settings(|s| s.color_profile = profile);
+        self.bridge
+            .update_settings_without_shortcut_resync(|s| s.color_profile = profile);
+    }
+
+    /// Updates the default screenshot export format (`PNG` / `JPEG` / `WebP`).
+    pub(crate) fn select_save_format(&self, format: ImageExportFormat) {
+        self.bridge
+            .update_settings_without_shortcut_resync(|s| s.save_format = format);
+    }
+
+    /// Updates the JPEG/WebP export quality (`40..=100`).
+    pub(crate) fn select_jpeg_quality(&self, quality: u8) {
+        let clamped = quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+        self.bridge
+            .update_settings_without_shortcut_resync(|s| s.jpeg_quality = clamped);
+    }
+
+    /// Updates the screenshot filename template preset.
+    pub(crate) fn select_filename_template(&self, template: &str) {
+        let template = template.to_string();
+        self.bridge
+            .update_settings_without_shortcut_resync(|s| s.filename_template = template);
+    }
+
+    /// Toggles save-completion notifications.
+    pub(crate) fn toggle_save_notifications(&self, enabled: bool) {
+        self.bridge
+            .update_settings_without_shortcut_resync(|s| s.save_notifications = enabled);
+    }
+
+    /// Updates the pre-recording countdown duration (`0` = Off, `3` = 3s).
+    pub(crate) fn select_recording_countdown(&self, secs: u8) {
+        let normalized = if secs >= 3 { 3 } else { 0 };
+        self.bridge
+            .update_settings_without_shortcut_resync(|s| s.recording_countdown_secs = normalized);
+    }
+
+    /// Updates the default recording container format (`MP4` / `GIF`).
+    pub(crate) fn select_recording_default_format(&self, format: RecordingFormat) {
+        self.bridge
+            .update_settings_without_shortcut_resync(|s| s.recording_options.set_format(format));
+    }
+
+    /// Updates the default MP4 video codec (`H.264` / `HEVC`).
+    pub(crate) fn select_recording_default_codec(&self, codec: VideoCodec) {
+        self.bridge
+            .update_settings_without_shortcut_resync(|s| s.recording_options.codec = codec);
+    }
+
+    /// Toggles the default click highlight indicator for new recordings.
+    pub(crate) fn toggle_recording_default_clicks(&self, enabled: bool) {
+        self.bridge.update_settings_without_shortcut_resync(|s| {
+            s.recording_options.show_click_highlight = enabled;
+        });
+    }
+
+    /// Toggles the default keystroke HUD indicator for new recordings.
+    pub(crate) fn toggle_recording_default_keystrokes(&self, enabled: bool) {
+        self.bridge.update_settings_without_shortcut_resync(|s| {
+            s.recording_options.show_keystrokes = enabled;
+        });
     }
 
     /// Toggles Launch at Login using NSH's `set_launch_at_login` API (falling back

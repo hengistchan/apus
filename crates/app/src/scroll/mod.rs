@@ -23,9 +23,10 @@ use apus_core::coords::{
     LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, display_local_to_physical,
 };
 use apus_core::settings::ResolvedLanguage;
+use nsh_base::button;
 use nsh_core::desktop::{WindowKind, WindowLevel, WindowPosition};
-use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, window as desktop_window};
+use nsh_core::element::{ComponentBuilder, ImageSrc};
 use nsh_core::prelude::{
     AnyElement, Cursor, Element, Interactive, IntoElement, KeyEvent, MacOsBackdrop,
     MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, ParentElement, ReadSignal,
@@ -235,6 +236,7 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
     let size_sig = state.stitched_size;
     let frames_sig = state.frame_count;
     let mismatch_sig = state.last_mismatch;
+    let edge_top_sig = state.last_edge_top;
     let preview_src_sig = state.preview_src;
     let preview_size_sig = state.preview_size;
     let exporting_sig = state.exporting;
@@ -260,7 +262,11 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
         let _sz = preview_size_sig.get();
         let phase = phase_sig.get_untracked();
         if phase == ScrollPhase::Capturing && is_scrollable_sig.get_untracked() {
-            preview_scroll_ref.scroll_to_end(false);
+            if edge_top_sig.get_untracked() {
+                preview_scroll_ref.scroll_to_offset(px(0.0), false);
+            } else {
+                preview_scroll_ref.scroll_to_end(false);
+            }
         }
     });
 
@@ -528,49 +534,67 @@ fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElem
         .gap(px(4.0))
         // Pause / Resume icon button
         .child(
-            view()
-                .flex_shrink_0()
-                .window_drag(false)
-                .cursor(Cursor::Pointer)
-                .w(px(metrics::CAPSULE_BTN_SIZE))
-                .h(px(metrics::CAPSULE_BTN_SIZE))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(metrics::CAPSULE_INNER_RADIUS))
-                .hover(move |s| {
-                    s.bg(move || {
-                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hover_bg)
+            view().window_drag(false).child(
+                button()
+                    .test_id("scroll-hud-pause-btn")
+                    .cursor(Cursor::Pointer)
+                    .w(px(metrics::CAPSULE_BTN_SIZE))
+                    .h(px(metrics::CAPSULE_BTN_SIZE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+                    .accessibility_label(move || {
+                        let lang = resolve_language(settings_sig.get().language);
+                        Some(nsh_core::prelude::SharedString::from(
+                            if phase_sig.get() == ScrollPhase::Paused {
+                                resume_label(lang)
+                            } else {
+                                pause_label(lang)
+                            },
+                        ))
                     })
-                })
-                .active(move |s| {
-                    s.bg(move || {
-                        SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).press_bg)
+                    .hover(move |s| {
+                        s.bg(move || {
+                            SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hover_bg)
+                        })
                     })
-                })
-                .tooltip(text(move || {
-                    let lang = resolve_language(settings_sig.get().language);
-                    if phase_sig.get() == ScrollPhase::Paused {
-                        resume_label(lang)
-                    } else {
-                        pause_label(lang)
-                    }
-                }))
-                .on_press(move || {
-                    state_pause.toggle_pause();
-                })
-                .child(
-                    image(move || {
-                        let theme = SurfaceTheme::resolve(theme_pref_sig.get());
+                    .active(move |s| {
+                        s.bg(move || {
+                            SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).press_bg)
+                        })
+                    })
+                    .focus_visible(|s| {
+                        s.border_1().border_color(move || {
+                            SurfaceTheme::hsla(
+                                SurfaceTheme::resolve(theme_pref_sig.get()).hairline_active,
+                            )
+                        })
+                    })
+                    .tooltip(text(move || {
+                        let lang = resolve_language(settings_sig.get().language);
                         if phase_sig.get() == ScrollPhase::Paused {
-                            stroke_icon(ICON_PLAY, theme.ink_primary, 14)
+                            resume_label(lang)
                         } else {
-                            stroke_icon(ICON_PAUSE, theme.ink_primary, 14)
+                            pause_label(lang)
                         }
+                    }))
+                    .on_press(move |_: &()| {
+                        state_pause.toggle_pause();
                     })
-                    .w(px(14.0))
-                    .h(px(14.0)),
-                ),
+                    .child(
+                        image(move || {
+                            let theme = SurfaceTheme::resolve(theme_pref_sig.get());
+                            if phase_sig.get() == ScrollPhase::Paused {
+                                stroke_icon(ICON_PLAY, theme.ink_primary, 14)
+                            } else {
+                                stroke_icon(ICON_PAUSE, theme.ink_primary, 14)
+                            }
+                        })
+                        .w(px(14.0))
+                        .h(px(14.0)),
+                    ),
+            ),
         )
         // Cancel button (Esc)
         .child(hud_icon_btn(
@@ -657,12 +681,12 @@ fn build_review_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElement
 fn hud_icon_btn(
     icon: IconMask,
     theme_pref_sig: ReadSignal<apus_core::settings::ThemePreference>,
-    tip: impl Fn() -> &'static str + 'static,
+    tip: impl Fn() -> &'static str + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    view()
+    button()
+        .accessibility_label(move || Some(nsh_core::prelude::SharedString::from(tip())))
         .flex_shrink_0()
-        .window_drag(false)
         .cursor(Cursor::Pointer)
         .w(px(metrics::CAPSULE_BTN_SIZE))
         .h(px(metrics::CAPSULE_BTN_SIZE))
@@ -676,8 +700,13 @@ fn hud_icon_btn(
         .active(move |s| {
             s.bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).press_bg))
         })
+        .focus_visible(|s| {
+            s.border_1().border_color(move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hairline_active)
+            })
+        })
         .tooltip(text(tip))
-        .on_press(on_press)
+        .on_press(move |_: &()| on_press())
         .child(
             image(move || {
                 let theme = SurfaceTheme::resolve(theme_pref_sig.get());
@@ -691,12 +720,12 @@ fn hud_icon_btn(
 
 fn hud_primary_btn(
     theme_pref_sig: ReadSignal<apus_core::settings::ThemePreference>,
-    label: impl Fn() -> &'static str + 'static,
+    label: impl Fn() -> &'static str + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    view()
+    button()
+        .accessibility_label(move || Some(nsh_core::prelude::SharedString::from(label())))
         .flex_shrink_0()
-        .window_drag(false)
         .cursor(Cursor::Pointer)
         .h(px(metrics::CAPSULE_BTN_SIZE))
         .px(px(10.0))
@@ -712,10 +741,15 @@ fn hud_primary_btn(
                 SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).cta_press_bg)
             })
         })
+        .focus_visible(|s| {
+            s.border_1().border_color(move || {
+                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hairline_active)
+            })
+        })
         .flex()
         .items_center()
         .justify_center()
-        .on_press(on_press)
+        .on_press(move |_: &()| on_press())
         .child(
             text(label)
                 .text_xs()
@@ -953,6 +987,7 @@ mod tests {
                 size: seed.size,
                 frames: 3,
                 mismatch: false,
+                edge_top: false,
                 preview: Some(seed),
             });
             scroll_hud_content(bridge, state)
@@ -997,6 +1032,7 @@ mod tests {
                 size: PhysicalSize::new(1280, 24500),
                 frames: 42,
                 mismatch: true,
+                edge_top: false,
                 preview: Some(tall),
             });
             scroll_hud_content(bridge, state)
@@ -1045,6 +1081,7 @@ mod tests {
                     size: f1.size,
                     frames: 1,
                     mismatch: false,
+                    edge_top: false,
                     preview: Some(f1),
                 });
 
@@ -1079,6 +1116,7 @@ mod tests {
                                     size: frame.size,
                                     frames,
                                     mismatch: false,
+                                    edge_top: false,
                                     preview: Some(frame),
                                 });
                             })
@@ -1141,6 +1179,83 @@ mod tests {
                 && seen.iter().filter(|(id, _)| *id == scroll_img_id).count() >= 1,
             "expected distinct image URI updates on both non-scrollable and scrollable nodes, got {seen:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_hud_pause_button_has_reactive_accessibility_label()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use apus_core::settings::LanguagePreference;
+
+        struct A11yFixture;
+        impl Component for A11yFixture {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+                let bridge = AppBridge::headless(AppSettings {
+                    language: LanguagePreference::English,
+                    ..AppSettings::default()
+                });
+                let bridge_switch = bridge.clone();
+                let frame = RgbaImageData {
+                    size: PhysicalSize::new(160, 120),
+                    rgba: vec![80_u8; 160 * 120 * 4],
+                };
+                let state = ScrollHudState::new(
+                    ScrollPipeline::with_seed_frame(frame),
+                    1.0,
+                    LogicalPoint::new(100.0, 100.0),
+                );
+                view()
+                    .relative()
+                    .size_full()
+                    .child(scroll_hud_content(bridge, state))
+                    .child(
+                        button()
+                            .test_id("scroll-test-switch-zh")
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .w(px(40.0))
+                            .h(px(24.0))
+                            .on_press(move || {
+                                bridge_switch.update_settings(|s| {
+                                    s.language = LanguagePreference::SimplifiedChinese;
+                                });
+                            })
+                            .child(text("ZH")),
+                    )
+            }
+        }
+
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                A11yFixture,
+            >()))?;
+        app.wait_for("id:scroll-hud-pause-btn")?;
+
+        let en_node = app
+            .screen()
+            .accessibility(Some("id:scroll-hud-pause-btn"))?
+            .expect("pause button accessibility node");
+        assert_eq!(
+            en_node.label.as_deref(),
+            Some(pause_label(ResolvedLanguage::En))
+        );
+
+        app.press("id:scroll-test-switch-zh")?;
+        let zh_label = pause_label(ResolvedLanguage::ZhCn);
+        app.wait_for(&format!("label:{zh_label}"))?;
+        let zh_node = app
+            .screen()
+            .accessibility(Some("id:scroll-hud-pause-btn"))?
+            .expect("pause button accessibility node after language switch");
+        assert_eq!(zh_node.label.as_deref(), Some(zh_label));
+
+        app.press("id:scroll-hud-pause-btn")?;
+        let zh_resume = resume_label(ResolvedLanguage::ZhCn);
+        app.wait_for(&format!("label:{zh_resume}"))?;
         Ok(())
     }
 }

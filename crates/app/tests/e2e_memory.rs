@@ -1139,6 +1139,8 @@ fn e2e_memory_flow_d_recording_preview_decode_scrub_prebake_export_close()
 
     // Close preview via Discard button
     app.press("id:preview-discard-btn")?;
+    app.wait_for("Discard this recording?")?;
+    app.press("id:preview-discard-confirm-btn")?;
     app.wait_for("id:flow-d-preview-closed")?;
     app.settle();
 

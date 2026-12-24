@@ -188,8 +188,8 @@ fn headless_preferences_updates_save_location_and_custom_folder()
     assert_eq!(shared.get().save_location, SaveLocation::Pictures);
     assert_eq!(shared.get().custom_save_dir, None);
 
-    // Pick a custom folder via mocked NSH pick_paths dialog
-    app.on_pick_paths(vec![PathBuf::from("/tmp/apus-custom-shots")])?;
+    // Pick a custom folder via mocked NSH FileDialog open-folder request
+    app.on_open_dialog(vec![PathBuf::from("/tmp/apus-custom-shots")])?;
     app.press("id:choose-save-dir-btn")?;
     app.wait_for("/tmp/apus-custom-shots")?;
     assert_eq!(
@@ -286,6 +286,7 @@ fn headless_preferences_arrow_navigation_hotkey_enter_space_and_copied_dir()
     assert!(initial_counts.layouts < 2_500);
 
     // Left/Right arrow navigation cycles across all 4 tabs and wraps cleanly.
+    app.press("id:tab-general")?;
     app.press_key("right")?;
     app.wait_for("Reset default")?;
     app.press_key("right")?;
@@ -490,6 +491,26 @@ fn headless_recording_preview_supports_formats_playback_controls_i18n_and_work_c
 }
 
 #[test]
+fn headless_recording_preview_open_and_reveal_do_not_panic_off_engine_thread()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app =
+        nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root_with::<
+            RecordingPreviewFixture,
+        >(|| PreviewFixtureProps {
+            is_zh_cn: Prop::from(false),
+        })))?;
+
+    app.wait_for("id:preview-open-btn")?;
+    app.press("id:preview-open-btn")?;
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    app.wait_for("id:preview-open-btn")?;
+    app.press("id:preview-reveal-btn")?;
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    app.wait_for("id:preview-reveal-btn")?;
+    Ok(())
+}
+
+#[test]
 fn headless_recording_host_preview_transitions_emit_no_disposed_binding_errors()
 -> Result<(), Box<dyn std::error::Error>> {
     use apus_app::recording::preview::recording_preview_window;
@@ -596,6 +617,8 @@ fn headless_recording_host_preview_transitions_emit_no_disposed_binding_errors()
     app.wait_for("id:preview-gif-q-720p")?;
     std::thread::sleep(std::time::Duration::from_millis(450));
     app.press("id:preview-discard-btn")?;
+    app.wait_for("id:preview-discard-confirm-btn")?;
+    app.press("id:preview-discard-confirm-btn")?;
     app.wait_for("id:preview-closed-verified")?;
     std::thread::sleep(std::time::Duration::from_millis(120));
 
@@ -608,6 +631,93 @@ fn headless_recording_host_preview_transitions_emit_no_disposed_binding_errors()
         logged.is_empty(),
         "unexpected ERROR logs during preview lifecycle: {logged:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn headless_recording_preview_close_button_asks_before_discarding()
+-> Result<(), Box<dyn std::error::Error>> {
+    use apus_app::recording::preview::recording_preview_window;
+    use apus_core::coords::{DisplayInfo, LogicalRect};
+    use nsh_core::access::Capabilities;
+    use nsh_core::prelude::{
+        Interactive, IntoElement, ParentElement, Signal, Styled, signal, view, when,
+    };
+    struct PreviewCloseFixture;
+    impl Component for PreviewCloseFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let bridge = AppBridge::headless(AppSettings::default());
+            let display = DisplayInfo {
+                id: 1,
+                bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
+                scale_factor: 2.0,
+                is_primary: true,
+            };
+            let region = LogicalRect::new(0.0, 0.0, 320.0, 240.0);
+            let sid = bridge.start_recording(display, region);
+            bridge.stop_recording();
+
+            let completed: Signal<Option<CompletedRecording>> = signal(Some(CompletedRecording {
+                session_id: sid,
+                temp_path: PathBuf::from("/tmp/apus-headless-close-confirm.mp4"),
+                format: RecordingFormat::Mp4,
+                duration_secs: 3,
+                scale_factor: 2.0,
+                warning: None,
+            }));
+            let fin_err: Signal<Option<String>> = signal(None);
+            let session_sig = bridge.recording_session_signal();
+
+            effect(move || {
+                if session_sig.get().is_none() {
+                    completed.set(None);
+                }
+            });
+
+            view()
+                .size_full()
+                .child(when(
+                    move || session_sig.get().is_some_and(|s| !s.is_recording),
+                    move || {
+                        let Some(s) = session_sig.get_untracked() else {
+                            return view().into_element();
+                        };
+                        recording_preview_window(s.id, bridge.clone(), completed, fin_err)
+                    },
+                ))
+                .child(when(
+                    move || session_sig.get().is_none(),
+                    || view().size_full().test_id("preview-closed-verified"),
+                ))
+        }
+    }
+
+    let root = nsh_testing::windowed_root::<PreviewCloseFixture>();
+    let mut cfg = EngineConfig::new(root.capabilities(Capabilities::all()));
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = nsh_testing::Headless::start(cfg)?;
+    app.wait_for("id:preview-discard-btn")?;
+    let preview_id = app
+        .window_ids()?
+        .into_iter()
+        .find(|id| id.starts_with("apus-recording-preview-"))
+        .ok_or("recording preview window is not open")?;
+    app.press_window_close(&preview_id)?;
+    app.wait_for("id:preview-discard-confirm-btn")?;
+    assert!(
+        !app.shows("id:preview-closed-verified"),
+        "closing the preview window must not discard an unsaved recording"
+    );
+    app.press("id:preview-discard-keep-btn")?;
+    app.wait_for("id:preview-discard-btn")?;
+    app.press_window_close(&preview_id)?;
+    app.wait_for("id:preview-discard-confirm-btn")?;
+    app.press("id:preview-discard-confirm-btn")?;
+    app.wait_for("id:preview-closed-verified")?;
     Ok(())
 }
 
