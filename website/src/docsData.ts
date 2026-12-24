@@ -128,8 +128,8 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
     group: 'quick-start',
     title: 'Install & Permissions',
     summary:
-      'Install Apus v0.1.4 on macOS 15+ via Homebrew Cask or signed DMG, and configure progressive Screen Recording and Accessibility permissions.',
-    badge: 'v0.1.4',
+      'Install Apus v0.2.0 on macOS 15+ via Homebrew Cask or signed DMG, and configure progressive Screen Recording and Accessibility permissions.',
+    badge: 'v0.2.0',
     sections: [
       {
         id: 'requirements',
@@ -168,7 +168,7 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
             type: 'callout',
             variant: 'tip',
             title: 'Direct DMG Downloads',
-            body: 'Prefer a standalone installer? Download Apus-v0.1.4-macos-arm64.dmg (Apple Silicon) or Apus-v0.1.4-macos-x64.dmg (Intel) directly from GitHub Releases and drag Apus.app into /Applications.',
+            body: 'Prefer a standalone installer? Download Apus-v0.2.0-macos-arm64.dmg (Apple Silicon) or Apus-v0.2.0-macos-x64.dmg (Intel) directly from GitHub Releases and drag Apus.app into /Applications.',
           },
         ],
       },
@@ -766,8 +766,8 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
     group: 'quick-start',
     title: '安装与权限',
     summary:
-      '在 macOS 15+ 上通过 Homebrew Cask 或签名 DMG 安装 Apus v0.1.4，并了解渐进式屏幕录制与辅助功能权限策略。',
-    badge: 'v0.1.4',
+      '在 macOS 15+ 上通过 Homebrew Cask 或签名 DMG 安装 Apus v0.2.0，并了解渐进式屏幕录制与辅助功能权限策略。',
+    badge: 'v0.2.0',
     sections: [
       {
         id: 'requirements',
@@ -806,7 +806,7 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
             type: 'callout',
             variant: 'tip',
             title: '直接下载 DMG 安装包',
-            body: '也可以前往 GitHub Releases 直接下载 Apus-v0.1.4-macos-arm64.dmg（Apple Silicon）或 Apus-v0.1.4-macos-x64.dmg（Intel），拖入 /Applications 即可使用。',
+            body: '也可以前往 GitHub Releases 直接下载 Apus-v0.2.0-macos-arm64.dmg（Apple Silicon）或 Apus-v0.2.0-macos-x64.dmg（Intel），拖入 /Applications 即可使用。',
           },
         ],
       },

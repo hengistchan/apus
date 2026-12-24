@@ -9,7 +9,7 @@
 基于 **Rust** 与 **Native Shell (NSH)** 打造的开源、原生极速桌面截图与录屏应用。<br/>
 为 **macOS 15+** 深度打磨，架构上已为 Windows / Linux 跨平台后端与未来 TSX 扩展做好准备。
 
-[![Version](https://img.shields.io/badge/version-v0.1.4-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
+[![Version](https://img.shields.io/badge/version-v0.2.0-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181b.svg?style=flat-square&logo=apple&logoColor=white)](#快速上手)
 [![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.11-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#架构概览)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6.svg?style=flat-square)](./LICENSE-MIT)
@@ -64,10 +64,10 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 - **分段防崩溃与异常告警**：每 10 秒定期刷新 `moof` + `mdat` 片段，意外中断时已完成片段依然可播放；`SCStreamDelegate` 捕获异常停止事件、记录音视频丢帧遥测，并在预览弹窗 `status_note` 中提示中断原因，同时保留已抢救的视频文件。
 - **高画质紧凑 GIF（10 / 15 FPS）**：GPU 缩放与光标采集，配合帧间差分脏矩形裁剪、Lanczos-3 重采样与 Wu + Oklab 调色板量化。
 - **系统音频、麦克风与演示高亮**：自动排除应用自身音频杜绝啸叫；可选点击波纹高亮与自适应宽度按键回显（Keystroke HUD），自动遵循「减弱动态效果」。
-- **极简悬浮条、时间轴裁剪 & 录后即时预览**：录制中在选区外显示时长与停止（`■`）胶囊；停止后弹出原生预览窗，支持流式首帧秒开、**首尾裁剪手柄**（MP4 无损秒裁 / GIF 帧区间裁剪）、**用播放器打开**、**保存（`⌘S`）**、**复制（`⌘C`）**或**放弃**（删除未保存录制前会先确认）。
+- **极简悬浮条、时间轴裁剪 & 录后即时预览**：录制中在选区外显示时长、**暂停/继续**、实时**麦克风电平**、可选**倒计时**与停止（`■`）胶囊；停止后弹出原生预览窗，支持流式首帧秒开、**首尾裁剪手柄**（MP4 无损秒裁 / GIF 帧区间裁剪）、**用播放器打开**、**保存（`⌘S`）**、**复制（`⌘C`）**或**放弃**（删除未保存录制前会先确认）。
 
 <div align="center">
-  <img src="./docs/assets/recording-preview.png" alt="Apus v0.1.4 录屏预览与时间轴裁剪" width="760" />
+  <img src="./docs/assets/recording-preview.png" alt="Apus v0.2.0 录屏预览与时间轴裁剪" width="760" />
 </div>
 
 ### 🎯 瞬时多屏冻结与智能吸附
@@ -84,6 +84,7 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 
 - **矢量与文字标注**：箭头、矩形、椭圆、直线、自由画笔、荧光笔、序号步骤、支持中文输入法的文字标注、聚光灯镂空；支持二次拖拽编辑与撤销/重做（`⌘Z` / `⌘⇧Z`）。
 - **四合一打码**：经典像素马赛克 × 平滑高斯模糊，均支持框选与画笔涂抹。
+- **多格式导出与二维码识别**：支持保存 PNG / JPEG / WebP（保留 Display P3 ICC 配置，超大 WebP 自动安全回退为 PNG），并内置离线二维码/条码识别胶囊，一键复制或打开链接。
 
 <div align="center">
   <img src="./docs/assets/annotations-toolbar.png" alt="Apus 磨砂悬浮工具栏与矢量标注" width="820" />
@@ -108,14 +109,14 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 - **极简交互**：右键或悬停 `⋯` 展开微工具栏，双击或 `Esc` 关闭。
 
 <div align="center">
-  <img src="./docs/assets/smart-pin.png" alt="Apus v0.1.4 悬浮贴图" width="460" />
+  <img src="./docs/assets/smart-pin.png" alt="Apus v0.2.0 悬浮贴图" width="460" />
 </div>
 
 ### ⚙️ macOS 原生偏好设置
 双语（简体中文 / English）原生偏好设置窗口，支持深浅色主题、全局快捷键热切换、工具栏自定义、sRGB / Display P3 色彩配置、保存目录选择、**登录时启动**、**应用内检查更新**与渐进式权限管理。
 
 <div align="center">
-  <img src="./docs/assets/preferences-general.png" alt="Apus v0.1.4 偏好设置" width="520" />
+  <img src="./docs/assets/preferences-general.png" alt="Apus v0.2.0 偏好设置" width="520" />
 </div>
 
 ### ⚡ 轻量克制的内存设计
