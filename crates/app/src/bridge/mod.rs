@@ -23,9 +23,11 @@ mod shortcuts;
 mod tray;
 
 #[cfg(test)]
-pub(crate) use export::unique_save_path_with_limit;
+pub(crate) use export::reserve_unique_path_with_limit;
+pub(crate) use export::{
+    SavePathReservation, SaveTarget, reserve_unique_path, save_rgba_to_target,
+};
 pub use export::{local_utc_offset_secs, timestamp_filename};
-pub(crate) use export::{save_rgba_to_chosen_path, unique_save_path};
 pub use sessions::{CaptureSession, OverlayMode, PinEntry, RecordingSession, ScrollSession};
 pub use settings_store::SharedSettings;
 pub use shortcuts::{ShortcutSuspensionGuard, hotkey_to_nsh_keystroke};

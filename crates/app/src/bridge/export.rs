@@ -34,15 +34,63 @@ fn in_flight_save_paths() -> &'static Mutex<HashSet<PathBuf>> {
 }
 
 /// RAII reservation keeping a destination path out of contention across
-/// concurrent auto-save calls until the background writer completes or fails.
+/// concurrent save calls until the writer publishes atomically or drops on
+/// error/unwind.
+///
+/// Staging happens in a sibling `.apus-save-{pid}-{seq}.tmp` file and
+/// publishing uses atomic `hard_link` (falling back to `create_new(true)`
+/// copy), so no 0-byte placeholder is ever created at [`Self::path`].
 #[derive(Debug)]
-pub(super) struct SavePathReservation {
+pub(crate) struct SavePathReservation {
     path: PathBuf,
 }
 
 impl SavePathReservation {
-    pub(super) fn path(&self) -> &Path {
+    #[must_use]
+    pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// Destination policy for saving an exported RGBA image.
+pub(crate) enum SaveTarget {
+    /// User explicitly picked this path in an OS Save Dialog.
+    ///
+    /// No reservation is held across the interactive prompt because the user
+    /// controls dialog timing and may explicitly confirm replacing an existing
+    /// file; oversized WebP → PNG fallback still switches to a collision-free
+    /// non-overwriting `.png` path.
+    Chosen(PathBuf),
+    /// Collision-free automatic/fallback path in `dir` derived from `filename`,
+    /// holding a [`SavePathReservation`] across atomic write and retrying if
+    /// an external process races to create the same path.
+    Unique { dir: PathBuf, filename: String },
+    /// Pre-reserved collision-free path held across async dispatch; retries
+    /// with a fresh reservation if an external process races the publish.
+    Reserved {
+        reservation: SavePathReservation,
+        dir: PathBuf,
+        filename: String,
+    },
+}
+
+/// Maximum retries when an external process creates a file at the reserved
+/// path between our `exists()` check and atomic publish.
+const MAX_EXTERNAL_RACE_RETRIES: usize = 16;
+
+/// Distinguishes destination collisions (safe to retry with a new reserved
+/// path) from fatal encoding/IO failures.
+#[derive(Debug)]
+enum WriteImageError {
+    AlreadyExists(String),
+    Other(String),
+}
+
+impl WriteImageError {
+    fn into_message(self) -> String {
+        match self {
+            Self::AlreadyExists(msg) | Self::Other(msg) => msg,
+        }
     }
 }
 
@@ -131,27 +179,7 @@ pub(crate) fn resolve_effective_export_format(
     }
 }
 
-/// Returns a collision-free path in `dir` for `filename` using `2..=999`
-/// numeric suffixes followed by a PID + nanosecond + sequence fallback.
-#[must_use]
-pub(crate) fn unique_save_path(dir: &Path, filename: &str, ext: &str) -> PathBuf {
-    unique_save_path_with_limit(dir, filename, ext, MAX_COLLISION_SUFFIX)
-}
-
-/// Like [`unique_save_path`], with an explicit numeric suffix limit.
-#[must_use]
-pub(crate) fn unique_save_path_with_limit(
-    dir: &Path,
-    filename: &str,
-    ext: &str,
-    max_suffix: u32,
-) -> PathBuf {
-    reserve_unique_path_with_limit(dir, filename, ext, max_suffix)
-        .path()
-        .to_path_buf()
-}
-
-pub(super) fn reserve_unique_path(dir: &Path, filename: &str, ext: &str) -> SavePathReservation {
+pub(crate) fn reserve_unique_path(dir: &Path, filename: &str, ext: &str) -> SavePathReservation {
     reserve_unique_path_with_limit(dir, filename, ext, MAX_COLLISION_SUFFIX)
 }
 
@@ -168,7 +196,7 @@ fn strip_extension_ignore_ascii_case<'a>(filename: &'a str, ext: &str) -> &'a st
     filename
 }
 
-pub(super) fn reserve_unique_path_with_limit(
+pub(crate) fn reserve_unique_path_with_limit(
     dir: &Path,
     filename: &str,
     ext: &str,
@@ -210,7 +238,7 @@ pub(super) fn reserve_unique_path_with_limit(
 /// Copies `src` to `dest` without overwriting an existing file by creating
 /// `dest` atomically with `O_CREAT | O_EXCL` (`create_new(true)`). Removes the
 /// newly created `dest` via [`TempFileGuard`] if copying or flushing fails.
-fn copy_no_overwrite(src: &Path, dest: &Path) -> Result<(), String> {
+fn copy_no_overwrite(src: &Path, dest: &Path) -> Result<(), WriteImageError> {
     use std::io::Write;
 
     let mut dst_file = match std::fs::OpenOptions::new()
@@ -220,15 +248,24 @@ fn copy_no_overwrite(src: &Path, dest: &Path) -> Result<(), String> {
     {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(format!("destination already exists: {}", dest.display()));
+            return Err(WriteImageError::AlreadyExists(format!(
+                "destination already exists: {}",
+                dest.display()
+            )));
         }
-        Err(err) => return Err(err.to_string()),
+        Err(err) => return Err(WriteImageError::Other(err.to_string())),
     };
     let dst_guard = TempFileGuard::new(dest.to_path_buf());
-    let mut src_file = std::fs::File::open(src).map_err(|err| err.to_string())?;
-    std::io::copy(&mut src_file, &mut dst_file).map_err(|err| err.to_string())?;
-    dst_file.flush().map_err(|err| err.to_string())?;
-    dst_file.sync_all().map_err(|err| err.to_string())?;
+    let mut src_file =
+        std::fs::File::open(src).map_err(|err| WriteImageError::Other(err.to_string()))?;
+    std::io::copy(&mut src_file, &mut dst_file)
+        .map_err(|err| WriteImageError::Other(err.to_string()))?;
+    dst_file
+        .flush()
+        .map_err(|err| WriteImageError::Other(err.to_string()))?;
+    dst_file
+        .sync_all()
+        .map_err(|err| WriteImageError::Other(err.to_string()))?;
     dst_guard.disarm();
     Ok(())
 }
@@ -249,7 +286,7 @@ fn write_image_no_overwrite(
     color_profile: CaptureColorProfile,
     jpeg_quality: u8,
     dest: &Path,
-) -> Result<(), String> {
+) -> Result<(), WriteImageError> {
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -278,10 +315,10 @@ fn write_image_no_overwrite(
         ),
         ImageExportFormat::Webp => {
             if !apus_platform::webp_dimensions_supported(size, jpeg_quality) {
-                return Err(
+                return Err(WriteImageError::Other(
                     "WebP dimensions exceed limit; resolve fallback format before writing"
                         .to_string(),
-                );
+                ));
             }
             apus_platform::save_rgba_as_webp_with_profile(
                 rgba,
@@ -293,7 +330,7 @@ fn write_image_no_overwrite(
             )
         }
     };
-    encode_res.map_err(|err| err.to_string())?;
+    encode_res.map_err(|err| WriteImageError::Other(err.to_string()))?;
 
     // Atomically link tmp -> dest without overwriting any pre-existing file.
     match std::fs::hard_link(&tmp_path, dest) {
@@ -303,7 +340,10 @@ fn write_image_no_overwrite(
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(format!("destination already exists: {}", dest.display()))
+            Err(WriteImageError::AlreadyExists(format!(
+                "destination already exists: {}",
+                dest.display()
+            )))
         }
         Err(err)
             if matches!(
@@ -313,42 +353,113 @@ fn write_image_no_overwrite(
         {
             copy_no_overwrite(&tmp_path, dest)
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(WriteImageError::Other(err.to_string())),
     }
 }
 
-/// Saves `rgba` with `format` to a user-chosen `dest`.
+/// Saves `rgba` with `format` according to `target`.
 ///
-/// When `format` is WebP and `size` exceeds WebP limits, switches to a
-/// collision-free `.png` path reserved via [`reserve_unique_path`] and writes
-/// atomically without overwriting any existing `.png`.
+/// For [`SaveTarget::Unique`], [`SaveTarget::Reserved`], and oversized
+/// WebP → PNG fallback on [`SaveTarget::Chosen`], holds a
+/// [`SavePathReservation`] across the staging + atomic publish sequence and
+/// retries with a new unique path if an external process creates a colliding
+/// file in between.
 ///
 /// Returns `(saved_path, fell_back_to_png)`.
-pub(crate) fn save_rgba_to_chosen_path(
+pub(crate) fn save_rgba_to_target(
     rgba: &[u8],
     size: PhysicalSize,
     scale_factor: f64,
     format: ImageExportFormat,
     jpeg_quality: u8,
     color_profile: CaptureColorProfile,
-    dest: &Path,
+    target: SaveTarget,
 ) -> Result<(PathBuf, bool), String> {
     let (effective_format, fell_back_to_png) =
         resolve_effective_export_format(format, size, jpeg_quality);
-    if fell_back_to_png {
-        let png_candidate = dest.with_extension("png");
-        let parent = match png_candidate.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
+    let ext = effective_format.extension();
+
+    let (dir, filename, mut next_reservation): (PathBuf, String, Option<SavePathReservation>) =
+        match target {
+            SaveTarget::Chosen(dest) if fell_back_to_png => {
+                let png_candidate = dest.with_extension("png");
+                let parent = match png_candidate.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                    _ => PathBuf::from("."),
+                };
+                let name = png_candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image.png")
+                    .to_string();
+                (parent, name, None)
+            }
+            SaveTarget::Chosen(dest) => {
+                if let Some(parent) = dest.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                }
+                match effective_format {
+                    ImageExportFormat::Png => apus_platform::save_rgba_as_png_with_profile(
+                        rgba,
+                        size,
+                        scale_factor,
+                        color_profile,
+                        &dest,
+                    ),
+                    ImageExportFormat::Jpeg => apus_platform::save_rgba_as_jpeg_with_profile(
+                        rgba,
+                        size,
+                        jpeg_quality,
+                        scale_factor,
+                        color_profile,
+                        &dest,
+                    ),
+                    ImageExportFormat::Webp => apus_platform::save_rgba_as_webp_with_profile(
+                        rgba,
+                        size,
+                        jpeg_quality,
+                        scale_factor,
+                        color_profile,
+                        &dest,
+                    ),
+                }
+                .map_err(|err| err.to_string())?;
+                return Ok((dest, false));
+            }
+            SaveTarget::Unique { dir, filename } => {
+                let name = if fell_back_to_png {
+                    let stem = strip_extension_ignore_ascii_case(&filename, format.extension());
+                    format!("{stem}.{ext}")
+                } else {
+                    filename
+                };
+                (dir, name, None)
+            }
+            SaveTarget::Reserved {
+                reservation,
+                dir,
+                filename,
+            } => {
+                if fell_back_to_png {
+                    drop(reservation);
+                    let stem = strip_extension_ignore_ascii_case(&filename, format.extension());
+                    (dir, format!("{stem}.{ext}"), None)
+                } else {
+                    (dir, filename, Some(reservation))
+                }
+            }
         };
-        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        let filename = png_candidate
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("image.png");
-        let reservation = reserve_unique_path(parent, filename, "png");
+
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    for attempt in 0..=MAX_EXTERNAL_RACE_RETRIES {
+        let reservation = match next_reservation.take() {
+            Some(res) => res,
+            None => reserve_unique_path(&dir, &filename, ext),
+        };
         let saved_path = reservation.path().to_path_buf();
-        write_image_no_overwrite(
+        match write_image_no_overwrite(
             effective_format,
             rgba,
             size,
@@ -356,42 +467,24 @@ pub(crate) fn save_rgba_to_chosen_path(
             color_profile,
             jpeg_quality,
             &saved_path,
-        )?;
-        return Ok((saved_path, true));
+        ) {
+            Ok(()) => {
+                drop(reservation);
+                return Ok((saved_path, fell_back_to_png));
+            }
+            Err(WriteImageError::AlreadyExists(msg)) => {
+                drop(reservation);
+                if attempt == MAX_EXTERNAL_RACE_RETRIES {
+                    return Err(msg);
+                }
+            }
+            Err(WriteImageError::Other(msg)) => {
+                drop(reservation);
+                return Err(msg);
+            }
+        }
     }
-
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    match effective_format {
-        ImageExportFormat::Png => apus_platform::save_rgba_as_png_with_profile(
-            rgba,
-            size,
-            scale_factor,
-            color_profile,
-            dest,
-        ),
-        ImageExportFormat::Jpeg => apus_platform::save_rgba_as_jpeg_with_profile(
-            rgba,
-            size,
-            jpeg_quality,
-            scale_factor,
-            color_profile,
-            dest,
-        ),
-        ImageExportFormat::Webp => apus_platform::save_rgba_as_webp_with_profile(
-            rgba,
-            size,
-            jpeg_quality,
-            scale_factor,
-            color_profile,
-            dest,
-        ),
-    }
-    .map_err(|err| err.to_string())?;
-    Ok((dest.to_path_buf(), false))
+    Err("exhausted unique save path retries".to_string())
 }
 
 impl AppBridge {
@@ -600,7 +693,8 @@ impl AppBridge {
                     );
                     let _ = tx.send(Ok(()));
                 }
-                Err(msg) => {
+                Err(err) => {
+                    let msg = err.into_message();
                     tracing::error!(
                         format = effective_format.id(),
                         requested_format = requested_format.id(),
@@ -687,7 +781,9 @@ mod tests {
         // Existing destination is rejected without overwriting.
         let src2 = dir.join("src2.bin");
         std::fs::write(&src2, b"overwrite").expect("write src2");
-        let err = copy_no_overwrite(&src2, &dest).expect_err("must reject existing dest");
+        let err = copy_no_overwrite(&src2, &dest)
+            .expect_err("must reject existing dest")
+            .into_message();
         assert!(err.contains("already exists"), "unexpected error: {err}");
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"payload");
 
@@ -723,14 +819,14 @@ mod tests {
         std::fs::write(&existing_png, b"do-not-overwrite").expect("seed existing png");
 
         let rgba = vec![255_u8; (oversized.width as usize) * (oversized.height as usize) * 4];
-        let (saved_path, fell_back) = save_rgba_to_chosen_path(
+        let (saved_path, fell_back) = save_rgba_to_target(
             &rgba,
             oversized,
             1.0,
             ImageExportFormat::Webp,
             85,
             CaptureColorProfile::Srgb,
-            &dir.join("shot.webp"),
+            SaveTarget::Chosen(dir.join("shot.webp")),
         )
         .expect("oversized webp should save as fallback png");
 
@@ -753,7 +849,8 @@ mod tests {
             85,
             &dir.join("raw.webp"),
         )
-        .expect_err("unresolved oversized webp must be rejected");
+        .expect_err("unresolved oversized webp must be rejected")
+        .into_message();
         assert!(err.contains("fallback format"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -769,8 +866,89 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         std::fs::write(dir.join("shot.PNG"), b"existing").expect("seed uppercase PNG");
 
-        let next = unique_save_path(&dir, "shot.PNG", "png");
-        assert_eq!(next, dir.join("shot-2.png"));
+        let res = reserve_unique_path(&dir, "shot.PNG", "png");
+        assert_eq!(res.path(), dir.join("shot-2.png"));
+        drop(res);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_target_retries_on_external_collision_and_cleans_up_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "apus-reserved-toctou-{}-{}",
+            std::process::id(),
+            current_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Reserve shot.png, then simulate an external process creating shot.png
+        // before save_rgba_to_target publishes.
+        let reservation = reserve_unique_path(&dir, "shot.png", "png");
+        let raced_path = reservation.path().to_path_buf();
+        assert_eq!(raced_path, dir.join("shot.png"));
+        std::fs::write(&raced_path, b"external-writer").expect("seed external collision");
+
+        let rgba = vec![255_u8; 4 * 4 * 4];
+        let (saved_path, fell_back) = save_rgba_to_target(
+            &rgba,
+            PhysicalSize::new(4, 4),
+            1.0,
+            ImageExportFormat::Png,
+            90,
+            CaptureColorProfile::Srgb,
+            SaveTarget::Reserved {
+                reservation,
+                dir: dir.clone(),
+                filename: "shot.png".to_string(),
+            },
+        )
+        .expect("must retry onto a new unique path on external collision");
+
+        assert!(!fell_back);
+        assert_eq!(saved_path, dir.join("shot-2.png"));
+        assert!(saved_path.exists());
+        assert_eq!(
+            std::fs::read(&raced_path).expect("read raced file"),
+            b"external-writer",
+            "external file must never be overwritten"
+        );
+
+        // Concurrent in-process reservations never pick the same path and
+        // releasing after a failed write leaves no 0-byte placeholder or .tmp.
+        let r1 = reserve_unique_path(&dir, "concurrent.png", "png");
+        let r2 = reserve_unique_path(&dir, "concurrent.png", "png");
+        assert_ne!(r1.path(), r2.path());
+        let failed_path = r1.path().to_path_buf();
+        let bad_res = save_rgba_to_target(
+            &[0_u8; 4], // mismatched byte length for 4x4 RGBA
+            PhysicalSize::new(4, 4),
+            1.0,
+            ImageExportFormat::Png,
+            90,
+            CaptureColorProfile::Srgb,
+            SaveTarget::Reserved {
+                reservation: r1,
+                dir: dir.clone(),
+                filename: "concurrent.png".to_string(),
+            },
+        );
+        assert!(bad_res.is_err());
+        assert!(
+            !failed_path.exists(),
+            "failed save must not leave an empty placeholder at destination"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        // Once r1's failed reservation dropped, the path is reusable cleanly.
+        let r3 = reserve_unique_path(&dir, "concurrent.png", "png");
+        assert_eq!(r3.path(), failed_path);
+        drop((r2, r3));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

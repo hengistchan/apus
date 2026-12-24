@@ -1,19 +1,19 @@
 //! Export (copy, save, save-as), OCR, Smart Pin, Scroll Capture, and Screen
 //! Recording handoff actions for [`OverlayController`].
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use apus_core::annotation::AnnotationTool;
 use apus_core::capture::{RecentCapture, RecentCaptureKind};
-use apus_core::coords::{LogicalPoint, PhysicalSize};
+use apus_core::coords::LogicalPoint;
 use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
 use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState, is_safe_https_url};
 use apus_core::pin::PinState;
 use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
-use apus_core::settings::{AppSettings, CaptureColorProfile, ImageExportFormat, format_filename};
+use apus_core::settings::{AppSettings, ImageExportFormat, format_filename};
 use apus_platform::{PermissionStatus, open_url_in_browser};
 use nsh_core::prelude::blocking;
 
@@ -81,37 +81,6 @@ pub(super) fn format_for_save_path(path: &Path, fallback: ImageExportFormat) -> 
         .and_then(|ext| ext.to_str())
         .and_then(ImageExportFormat::from_id)
         .unwrap_or(fallback)
-}
-
-/// Appends a collision-safe suffix (`-2`..`-999`, then PID/nanos/seq) if
-/// `dir.join(filename)` already exists.
-#[must_use]
-pub(super) fn unique_save_path(dir: &Path, filename: &str) -> PathBuf {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("png");
-    crate::bridge::unique_save_path(dir, filename, ext)
-}
-
-fn save_rgba_with_format(
-    rgba: &[u8],
-    size: PhysicalSize,
-    scale_factor: f64,
-    format: ImageExportFormat,
-    jpeg_quality: u8,
-    color_profile: CaptureColorProfile,
-    path: &Path,
-) -> Result<(PathBuf, bool), String> {
-    crate::bridge::save_rgba_to_chosen_path(
-        rgba,
-        size,
-        scale_factor,
-        format,
-        jpeg_quality,
-        color_profile,
-        path,
-    )
 }
 
 impl OverlayController {
@@ -239,91 +208,94 @@ impl OverlayController {
             resolve_save_target(&settings, "Apus", current_unix_secs());
         bridge.close_overlay();
         bridge.spawn_detached(async move {
-            let chosen: Option<PathBuf> = match bridge_task
+            let target = match bridge_task
                 .prompt_save_file(&default_name, filter_name, extensions)
                 .await
             {
-                Ok(Some(path)) => Some(path),
-                Ok(None) => None,
-                Err(_) => Some(unique_save_path(
-                    &bridge_task.shared_settings.save_directory(),
-                    &default_name,
-                )),
+                Ok(Some(path)) => crate::bridge::SaveTarget::Chosen(path),
+                Ok(None) => return,
+                Err(_) => crate::bridge::SaveTarget::Unique {
+                    dir: bridge_task.shared_settings.save_directory(),
+                    filename: default_name.clone(),
+                },
             };
-            if let Some(path) = chosen {
-                let effective_format = format_for_save_path(&path, settings.save_format);
-                let jpeg_quality = settings.jpeg_quality;
-                let color_profile = settings.color_profile;
-                let display_name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("image")
-                    .to_string();
-                let path_bg = path.clone();
-                let res = blocking(move || {
-                    save_rgba_with_format(
-                        &img.rgba,
-                        size,
-                        scale,
-                        effective_format,
-                        jpeg_quality,
-                        color_profile,
-                        &path_bg,
-                    )
-                })
-                .await;
-                if !bridge_task.is_owner_live() {
-                    return;
+            let (effective_format, display_name, fallback_display_path) = match &target {
+                crate::bridge::SaveTarget::Chosen(path) => (
+                    format_for_save_path(path, settings.save_format),
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_string(),
+                    path.clone(),
+                ),
+                crate::bridge::SaveTarget::Unique { dir, filename }
+                | crate::bridge::SaveTarget::Reserved { dir, filename, .. } => (
+                    format_for_save_path(Path::new(filename), settings.save_format),
+                    filename.clone(),
+                    dir.join(filename),
+                ),
+            };
+            let jpeg_quality = settings.jpeg_quality;
+            let color_profile = settings.color_profile;
+            let res = blocking(move || {
+                crate::bridge::save_rgba_to_target(
+                    &img.rgba,
+                    size,
+                    scale,
+                    effective_format,
+                    jpeg_quality,
+                    color_profile,
+                    target,
+                )
+            })
+            .await;
+            if !bridge_task.is_owner_live() {
+                return;
+            }
+            match res {
+                Ok(Ok((saved_path, fell_back_to_png))) => {
+                    let saved_name = saved_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&display_name)
+                        .to_string();
+                    bridge_task.record_recent_capture(RecentCapture {
+                        path: saved_path.to_string_lossy().into_owned(),
+                        kind: RecentCaptureKind::Screenshot,
+                        timestamp_unix_secs: current_unix_secs(),
+                        width: size.width,
+                        height: size.height,
+                    });
+                    if settings.save_notifications {
+                        let lang = bridge_task.current_language();
+                        let body = if fell_back_to_png {
+                            format!(
+                                "{} ({saved_name})",
+                                strings(lang).notify_webp_saved_as_png
+                            )
+                        } else {
+                            fmt_notify_saved(lang, &saved_name)
+                        };
+                        bridge_task.notify("apus.save.ok", strings(lang).notify_title, &body);
+                    }
                 }
-                match res {
-                    Ok(Ok((saved_path, fell_back_to_png))) => {
-                        let saved_name = saved_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&display_name)
-                            .to_string();
-                        bridge_task.record_recent_capture(RecentCapture {
-                            path: saved_path.to_string_lossy().into_owned(),
-                            kind: RecentCaptureKind::Screenshot,
-                            timestamp_unix_secs: current_unix_secs(),
-                            width: size.width,
-                            height: size.height,
-                        });
-                        if settings.save_notifications {
-                            let lang = bridge_task.current_language();
-                            let body = if fell_back_to_png {
-                                format!(
-                                    "{} ({saved_name})",
-                                    strings(lang).notify_webp_saved_as_png
-                                )
-                            } else {
-                                fmt_notify_saved(lang, &saved_name)
-                            };
-                            bridge_task.notify(
-                                "apus.save.ok",
-                                strings(lang).notify_title,
-                                &body,
-                            );
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        tracing::error!(error = %err, path = %path.display(), "failed to save screenshot");
-                        let lang = bridge_task.current_language();
-                        bridge_task.notify(
-                            "apus.save.error",
-                            strings(lang).notify_title,
-                            &fmt_notify_save_failed(lang, &display_name, &err.to_string()),
-                        );
-                    }
-                    Err(join_err) => {
-                        tracing::error!(error = %join_err, path = %path.display(), "save screenshot task failed");
-                        let lang = bridge_task.current_language();
-                        bridge_task.notify(
-                            "apus.save.error",
-                            strings(lang).notify_title,
-                            &fmt_notify_save_failed(lang, &display_name, &join_err.to_string()),
-                        );
-                    }
+                Ok(Err(err)) => {
+                    tracing::error!(error = %err, path = %fallback_display_path.display(), "failed to save screenshot");
+                    let lang = bridge_task.current_language();
+                    bridge_task.notify(
+                        "apus.save.error",
+                        strings(lang).notify_title,
+                        &fmt_notify_save_failed(lang, &display_name, &err),
+                    );
+                }
+                Err(join_err) => {
+                    tracing::error!(error = %join_err, path = %fallback_display_path.display(), "save screenshot task failed");
+                    let lang = bridge_task.current_language();
+                    bridge_task.notify(
+                        "apus.save.error",
+                        strings(lang).notify_title,
+                        &fmt_notify_save_failed(lang, &display_name, &join_err.to_string()),
+                    );
                 }
             }
         });
@@ -742,7 +714,7 @@ impl OverlayController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apus_core::coords::{DisplayInfo, LogicalRect};
+    use apus_core::coords::{DisplayInfo, LogicalRect, PhysicalSize};
     use apus_core::window::WindowSnapshot;
     use apus_platform::CapturedFrame;
     use nsh_core::prelude::{Component, IntoElement, NoEvent, Scope, view};
@@ -811,24 +783,31 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let first = unique_save_path(&dir, "shot.webp");
-        assert_eq!(first, dir.join("shot.webp"));
-        std::fs::write(&first, b"x").expect("write collision file");
+        let r1 = crate::bridge::reserve_unique_path_with_limit(&dir, "shot.webp", "webp", 3);
+        assert_eq!(r1.path(), dir.join("shot.webp"));
+        std::fs::write(r1.path(), b"x").expect("write collision file");
+        drop(r1);
 
-        let second = unique_save_path(&dir, "shot.webp");
-        assert_eq!(second, dir.join("shot-2.webp"));
-        std::fs::write(&second, b"y").expect("write second file");
+        let r2 = crate::bridge::reserve_unique_path_with_limit(&dir, "shot.webp", "webp", 3);
+        assert_eq!(r2.path(), dir.join("shot-2.webp"));
+        std::fs::write(r2.path(), b"y").expect("write second file");
 
-        let third = unique_save_path(&dir, "shot.webp");
-        assert_eq!(third, dir.join("shot-3.webp"));
-        std::fs::write(&third, b"z").expect("write third file");
+        let r3 = crate::bridge::reserve_unique_path_with_limit(&dir, "shot.webp", "webp", 3);
+        assert_eq!(r3.path(), dir.join("shot-3.webp"));
+        std::fs::write(r3.path(), b"z").expect("write third file");
 
-        let overflow = crate::bridge::unique_save_path_with_limit(&dir, "shot.webp", "webp", 3);
+        let r_overflow =
+            crate::bridge::reserve_unique_path_with_limit(&dir, "shot.webp", "webp", 3);
         assert!(
-            !overflow.exists(),
-            "overflow fallback must never return an already-existing file: {overflow:?}"
+            !r_overflow.path().exists(),
+            "overflow fallback must never return an already-existing file: {:?}",
+            r_overflow.path()
         );
-        assert_eq!(overflow.extension().and_then(|e| e.to_str()), Some("webp"));
+        assert_eq!(
+            r_overflow.path().extension().and_then(|e| e.to_str()),
+            Some("webp")
+        );
+        drop((r2, r3, r_overflow));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

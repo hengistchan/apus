@@ -14,7 +14,7 @@ use apus_core::image::RgbaImageData;
 use apus_core::scroll::{ScrollAppendOutcome, ScrollStitcher};
 use apus_platform::PlatformServices;
 
-use crate::bridge::SharedSettings;
+use crate::bridge::{SavePathReservation, SharedSettings};
 use crate::theme::metrics;
 
 /// Fallback polling interval when push-based `SCStream` is unavailable.
@@ -638,15 +638,21 @@ pub fn fitted_logical_size(phys: PhysicalSize, well_w: f64, well_h: f64) -> Opti
     Some((w as f32, h as f32))
 }
 
-/// Generates a unique PNG destination path inside the user's configured save
+/// Reserves a unique PNG destination path inside the user's configured save
 /// directory for a scroll capture export.
+///
+/// Callers must hold the returned [`SavePathReservation`] until atomic write
+/// completes or fails so concurrent saves never contend on the same filename.
 #[must_use]
-pub fn default_scroll_save_path(settings: &SharedSettings) -> PathBuf {
+pub(crate) fn reserve_scroll_save_path(
+    settings: &SharedSettings,
+) -> (SavePathReservation, PathBuf, String) {
     let dir = settings.save_directory();
-    unique_scroll_save_path(&dir, SystemTime::now())
+    let (reservation, filename) = reserve_scroll_save_path_at(&dir, SystemTime::now());
+    (reservation, dir, filename)
 }
 
-fn unique_scroll_save_path(dir: &Path, now: SystemTime) -> PathBuf {
+fn reserve_scroll_save_path_at(dir: &Path, now: SystemTime) -> (SavePathReservation, String) {
     let secs = now
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -654,7 +660,8 @@ fn unique_scroll_save_path(dir: &Path, now: SystemTime) -> PathBuf {
     let (year, month, day, hour, min, sec) = utc_ymdhms(secs);
     let filename =
         format!("Apus-Scroll-{year:04}-{month:02}-{day:02}-{hour:02}{min:02}{sec:02}.png");
-    crate::bridge::unique_save_path(dir, &filename, "png")
+    let reservation = crate::bridge::reserve_unique_path(dir, &filename, "png");
+    (reservation, filename)
 }
 
 /// Converts Unix epoch seconds into UTC `(year, month, day, hour, minute, second)`
@@ -748,14 +755,25 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let fixed_now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
-        let first = unique_scroll_save_path(&dir, fixed_now);
-        assert!(!first.exists());
-        std::fs::write(&first, b"a").expect("seed first");
+        let (r1, _) = reserve_scroll_save_path_at(&dir, fixed_now);
+        assert!(!r1.path().exists());
 
-        let second = unique_scroll_save_path(&dir, fixed_now);
-        assert_ne!(second, first);
-        assert!(!second.exists());
-        assert_eq!(second.extension().and_then(|e| e.to_str()), Some("png"));
+        // While r1 is still held in flight, a second concurrent reservation must
+        // pick a distinct path without touching disk.
+        let (r2, _) = reserve_scroll_save_path_at(&dir, fixed_now);
+        assert_ne!(r2.path(), r1.path());
+        assert!(!r2.path().exists());
+        assert_eq!(r2.path().extension().and_then(|e| e.to_str()), Some("png"));
+
+        // Persisting the first path keeps it reserved on disk after drop.
+        let first_path = r1.path().to_path_buf();
+        std::fs::write(&first_path, b"a").expect("seed first");
+        drop((r1, r2));
+
+        let (r3, _) = reserve_scroll_save_path_at(&dir, fixed_now);
+        assert_ne!(r3.path(), first_path);
+        assert!(!r3.path().exists());
+        drop(r3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

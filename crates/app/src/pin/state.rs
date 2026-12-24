@@ -781,35 +781,42 @@ impl PinController {
         let ctrl = self.clone();
 
         self.spawn_in_window(async move {
-            let target_path = match ctrl
+            let target = match ctrl
                 .bridge
                 .prompt_save_file(&default_name, filter_name, extensions)
                 .await
             {
-                Ok(Some(path)) => path,
+                Ok(Some(path)) => crate::bridge::SaveTarget::Chosen(path),
                 Ok(None) => return,
-                Err(_) => crate::bridge::unique_save_path(
-                    &ctrl.bridge.shared_settings.save_directory(),
-                    &default_name,
-                    default_format.extension(),
+                Err(_) => crate::bridge::SaveTarget::Unique {
+                    dir: ctrl.bridge.shared_settings.save_directory(),
+                    filename: default_name.clone(),
+                },
+            };
+
+            let (export_format, display_name) = match &target {
+                crate::bridge::SaveTarget::Chosen(path) => (
+                    resolve_save_format_for_path(path, default_format),
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(default_name),
+                ),
+                crate::bridge::SaveTarget::Unique { filename, .. }
+                | crate::bridge::SaveTarget::Reserved { filename, .. } => (
+                    resolve_save_format_for_path(std::path::Path::new(filename), default_format),
+                    filename.clone(),
                 ),
             };
 
-            let display_name = target_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or(default_name);
-            let export_format = resolve_save_format_for_path(&target_path, default_format);
-
             let write_res = blocking(move || {
-                crate::bridge::save_rgba_to_chosen_path(
+                crate::bridge::save_rgba_to_target(
                     &rgba,
                     phys_size,
                     scale,
                     export_format,
                     jpeg_quality,
                     color_profile,
-                    &target_path,
+                    target,
                 )
             })
             .await;

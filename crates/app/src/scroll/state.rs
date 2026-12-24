@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use apus_core::coords::{LogicalPoint, PhysicalSize};
 use apus_core::pin::{PinState, fit_scroll_pin_size};
-use apus_platform::save_rgba_as_png_with_profile;
+use apus_core::settings::ImageExportFormat;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{Signal, batch, blocking, signal, spawn};
 
-use super::pipeline::{ScrollPhase, ScrollPipeline, ScrollProgress, default_scroll_save_path};
-use crate::bridge::AppBridge;
+use super::pipeline::{ScrollPhase, ScrollPipeline, ScrollProgress, reserve_scroll_save_path};
+use crate::bridge::{AppBridge, SaveTarget, save_rgba_to_target};
 use crate::i18n::strings;
 use crate::ui::rgba_preview_src;
 
@@ -189,43 +189,55 @@ impl ScrollHudState {
         self.exporting.set(true);
         self.error_message.set(None);
 
-        let path = default_scroll_save_path(&bridge.shared_settings);
+        let (reservation, dir, filename) = reserve_scroll_save_path(&bridge.shared_settings);
+        let fallback_path = reservation.path().to_path_buf();
         let state = self.clone();
         self.spawn_in_window(async move {
             let pipeline = state.pipeline.clone();
-            let path_bg = path.clone();
             let scale = state.scale_factor;
             let bridge_bg = bridge.clone();
             let res = blocking(move || {
                 let Some(image) = pipeline.take_stitched_image() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let color_profile = bridge_bg.shared_settings.snapshot().color_profile;
-                if let Err(err) = save_rgba_as_png_with_profile(
+                match save_rgba_to_target(
                     &image.rgba,
                     image.size,
                     scale,
+                    ImageExportFormat::Png,
+                    100,
                     color_profile,
-                    &path_bg,
+                    SaveTarget::Reserved {
+                        reservation,
+                        dir,
+                        filename,
+                    },
                 ) {
-                    pipeline.restore_stitched_image(&image);
-                    return Err(err.to_string());
+                    Ok((saved_path, _)) => Ok(Some(saved_path)),
+                    Err(err) => {
+                        pipeline.restore_stitched_image(&image);
+                        Err(err)
+                    }
                 }
-                Ok(())
             })
             .await;
 
             state.exporting.set(false);
             match res {
-                Ok(Ok(())) => {
-                    tracing::info!(path = %path.display(), "saved scroll capture PNG");
+                Ok(Ok(Some(saved_path))) => {
+                    tracing::info!(path = %saved_path.display(), "saved scroll capture PNG");
+                    state.preview_src.set(None);
+                    bridge.close_scroll();
+                }
+                Ok(Ok(None)) => {
                     state.preview_src.set(None);
                     bridge.close_scroll();
                 }
                 Ok(Err(err)) => {
                     tracing::error!(
                         error = %err,
-                        path = %path.display(),
+                        path = %fallback_path.display(),
                         "failed to save scroll capture PNG"
                     );
                     let lang = bridge.current_language();
