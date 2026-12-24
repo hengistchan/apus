@@ -482,7 +482,6 @@ impl PreviewController {
         }
         self.format.set(next);
         self.status_note.set(None);
-        self.sync_audio_mute();
         match next {
             RecordingFormat::Mp4 => self.cancel_and_cleanup_gif_export(),
             RecordingFormat::Gif => self.invalidate_gif_export(),
@@ -512,7 +511,7 @@ impl PreviewController {
     fn finalize_save_exported_gif(&self, gif_path: PathBuf, dest: PathBuf) {
         if std::fs::rename(&gif_path, &dest).is_ok() {
             tracing::info!(path = %dest.display(), "saved exported GIF to disk");
-            self.audio.close();
+            self.player.close();
             self.temp_files.retain(&gif_path);
             self.saved_output_path.set(Some(dest));
             self.bridge.close_recording();
@@ -536,7 +535,7 @@ impl PreviewController {
             match res {
                 Ok(Ok(())) => {
                     tracing::info!(path = %dest.display(), "saved exported GIF across volumes");
-                    ctrl.audio.close();
+                    ctrl.player.close();
                     ctrl.exporting.set(false);
                     ctrl.saved_output_path.set(Some(dest));
                     ctrl.bridge.close_recording();
@@ -556,7 +555,7 @@ impl PreviewController {
     }
 
     fn finalize_copy_file(&self, path: &Path) {
-        self.audio.close();
+        self.player.close();
         let copy_res = if let Some(services) = self.bridge.services.as_ref() {
             services
                 .clipboard
@@ -630,7 +629,7 @@ impl PreviewController {
 
         // MP4 save path
         if !trim.is_trimmed(total_ms) {
-            self.audio.close();
+            self.player.close();
             if std::fs::rename(&self.temp_path, &dest).is_ok() {
                 self.temp_files.retain(&self.temp_path);
                 self.saved_output_path.set(Some(dest));
@@ -692,7 +691,7 @@ impl PreviewController {
             }
             match res {
                 Ok(Ok(())) => {
-                    ctrl.audio.close();
+                    ctrl.player.close();
                     ctrl.exporting.set(false);
                     ctrl.saved_output_path.set(Some(dest));
                     ctrl.bridge.close_recording();
@@ -1024,7 +1023,7 @@ impl PreviewController {
     /// that was already saved closes immediately.
     pub(super) fn request_preview_close(&self) {
         if self.saved_output_path.get_untracked().is_some() {
-            self.audio.close();
+            self.player.close();
             self.cancel_and_cleanup_gif_export();
             self.alive.store(false, Ordering::SeqCst);
             self.bridge.close_recording();
@@ -1039,7 +1038,7 @@ impl PreviewController {
 
     pub(super) fn confirm_discard(&self) {
         self.discard_confirm.set(false);
-        self.audio.close();
+        self.player.close();
         self.cancel_and_cleanup_gif_export();
         self.alive.store(false, Ordering::SeqCst);
         self.temp_files.discard_all();

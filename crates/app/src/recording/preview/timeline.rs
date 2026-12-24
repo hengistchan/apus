@@ -130,7 +130,6 @@ pub(super) fn build_timeline_section(
             if matches!(target, TrimDragTarget::Start | TrimDragTarget::End) {
                 drag_initial_trim.set(Some(cur_trim));
                 c_down.playing.set(false);
-                c_down.audio.pause();
             }
             apply_ratio(&c_down, target, rel);
         })
