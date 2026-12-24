@@ -22,6 +22,9 @@
     "picker": true,
     "notifications": true,
     "openUrl": true,
+    "fs": {
+      "read": ["/var/folders", "/private/var/folders", "/tmp", "/private/tmp"]
+    },
     "windows": {
       "overlay": true,
       "kinds": ["normal", "dialog", "panel", "popup", "overlay"],
