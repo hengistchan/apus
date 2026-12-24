@@ -413,7 +413,7 @@ fn apply_blur_brush(
 ) {
     let img_w = image.size.width as i32;
     let img_h = image.size.height as i32;
-    if img_w <= 0 || img_h <= 0 || points.is_empty() {
+    if img_w <= 0 || img_h <= 0 || points.is_empty() || !radius.is_finite() || radius <= 0.0 {
         return;
     }
 
@@ -560,10 +560,16 @@ fn apply_blur_brush(
             let dist = f64::from(d_sq).sqrt();
             let alpha = if dist <= inner_r {
                 1.0
-            } else {
+            } else if feather.is_finite() && feather > 0.0 {
                 let u = ((radius - dist) / feather).clamp(0.0, 1.0);
-                // Smoothstep falloff for soft finger-smudge edges.
-                u * u * (3.0 - 2.0 * u)
+                if u.is_finite() {
+                    // Smoothstep falloff for soft finger-smudge edges.
+                    u * u * (3.0 - 2.0 * u)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
             };
 
             let roi_idx = (row_off + x) * 4;
@@ -636,7 +642,8 @@ fn min_distance_to_polyline(px: f64, py: f64, points: &[(f64, f64)]) -> f64 {
 /// Fixed-point reciprocal for dividing by `win` (`u32`, `win >= 2`) in `box_blur_*`:
 /// `((sum as u64 * inv as u64 + (1_u64 << 31)) >> 32)` equals
 /// `(sum + win / 2) / win` for all `sum <= 255 * win` whenever
-/// `255 * win^2 < 2^32` (i.e., `win <= 4_104`, `k <= 2_051`).
+/// `510 * win^2 < 2^32` (i.e., `win <= 2_901`, `k <= 1_450`; the first actual
+/// mismatch occurs at `win = 2_953`, `k = 1_476`, `sum = 745_632`: got `253` vs `252`).
 #[inline]
 const fn box_blur_inv(win: u32) -> u32 {
     ((1_u64 << 32) / win as u64) as u32 + 1
@@ -1348,6 +1355,19 @@ mod tests {
         assert_eq!(div_win_fast(255 * 169, inv_169), 255);
         let inv_401 = box_blur_inv(401);
         assert_eq!(div_win_fast(255 * 401, inv_401), 255);
+
+        // Verify exact nearest-integer bound documented on `box_blur_inv`:
+        // win = 2_901 (k = 1_450) matches at the tightest sum; win = 2_953
+        // (k = 1_476, sum = 745_632) is the first actual 1-LSB mismatch.
+        let inv_2901 = box_blur_inv(2_901);
+        let s_2901 = 255 * 2_901;
+        assert_eq!(
+            div_win_fast(s_2901, inv_2901),
+            ((s_2901 + 2_901 / 2) / 2_901) as u8
+        );
+        let inv_2953 = box_blur_inv(2_953);
+        assert_eq!((745_632_u32 + 2_953 / 2) / 2_953, 252);
+        assert_eq!(div_win_fast(745_632, inv_2953), 253);
     }
 
     #[test]
@@ -1358,5 +1378,33 @@ mod tests {
         // Should blur without panicking on i32 overflow.
         let p = pixel_r(&img, 8, 8);
         assert!(p > 0 && p < 255, "expected blended pixel, got {p}");
+    }
+
+    #[test]
+    fn blur_brush_guards_non_finite_and_extreme_radius_values() {
+        let base = make_vertical_step_image(16, 16, 0, 255);
+
+        // Non-finite and non-positive radii must be ignored cleanly without
+        // mutating the image or introducing NaN blend weights.
+        for bad_radius in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -10.0, 0.0] {
+            let mut img = base.clone();
+            apply_blur_brush(&mut img, &[(8.0, 8.0)], bad_radius, 2.0);
+            assert_eq!(
+                img.rgba, base.rgba,
+                "expected image unchanged for bad_radius={bad_radius}"
+            );
+        }
+
+        // f64::MAX radius with normal and edge-case scale factors must blend
+        // cleanly without NaN weights, panics, or overflow.
+        for scale in [1.0, f64::NAN, 0.0, -2.0, f64::INFINITY, f64::MAX] {
+            let mut img = base.clone();
+            apply_blur_brush(&mut img, &[(8.0, 8.0)], f64::MAX, scale);
+            let p = pixel_r(&img, 8, 8);
+            assert!(
+                p > 0 && p < 255,
+                "expected clean blend for f64::MAX radius at scale={scale}, got {p}"
+            );
+        }
     }
 }
