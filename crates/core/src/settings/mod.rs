@@ -805,6 +805,10 @@ impl AppSettings {
                 _ => {}
             }
         }
+        settings.recording_options.fps = normalize_recording_fps(
+            settings.recording_options.fps,
+            settings.recording_options.format,
+        );
         settings
     }
 }
@@ -814,10 +818,10 @@ const fn normalize_countdown_secs(secs: u8) -> u8 {
 }
 
 const fn normalize_recording_fps(fps: u32, format: RecordingFormat) -> u32 {
-    if matches!(fps, 10 | 15 | 30 | 60 | 120) {
-        fps
-    } else {
-        format.default_fps()
+    match format {
+        RecordingFormat::Mp4 if matches!(fps, 30 | 60 | 120) => fps,
+        RecordingFormat::Gif if matches!(fps, 10 | 15) => fps,
+        _ => format.default_fps(),
     }
 }
 
@@ -1034,6 +1038,46 @@ mod tests {
             decoded.custom_save_dir.as_deref(),
             Some("/tmp/shotsui_element_snap=true")
         );
+    }
+
+    #[test]
+    fn recording_fps_reconciles_with_format_regardless_of_key_order() {
+        // GIF rejects MP4-only FPS tiers.
+        let gif_high = AppSettings::from_config_string("recording_format=gif\nrecording_fps=120\n");
+        assert_eq!(gif_high.recording_options.format, RecordingFormat::Gif);
+        assert_eq!(gif_high.recording_options.fps, 15);
+
+        // Reversed key order still reconciles after parsing all keys.
+        let gif_reversed =
+            AppSettings::from_config_string("recording_fps=120\nrecording_format=gif\n");
+        assert_eq!(gif_reversed.recording_options.format, RecordingFormat::Gif);
+        assert_eq!(gif_reversed.recording_options.fps, 15);
+
+        // Missing recording_fps with GIF falls back to GIF default, not MP4's 60.
+        let gif_only = AppSettings::from_config_string("recording_format=gif\n");
+        assert_eq!(gif_only.recording_options.format, RecordingFormat::Gif);
+        assert_eq!(gif_only.recording_options.fps, 15);
+
+        // MP4 rejects GIF-only FPS tiers.
+        let mp4_low = AppSettings::from_config_string("recording_format=mp4\nrecording_fps=10\n");
+        assert_eq!(mp4_low.recording_options.format, RecordingFormat::Mp4);
+        assert_eq!(mp4_low.recording_options.fps, 60);
+
+        // Valid format-matched tiers survive round-trip.
+        let gif_10 = AppSettings::from_config_string("recording_fps=10\nrecording_format=gif\n");
+        assert_eq!(gif_10.recording_options.fps, 10);
+        let mp4_120 = AppSettings::from_config_string("recording_fps=120\nrecording_format=mp4\n");
+        assert_eq!(mp4_120.recording_options.fps, 120);
+
+        // to_config_string() normalizes incompatible in-memory fps/format pairs.
+        let mut bad = AppSettings::default();
+        bad.recording_options.format = RecordingFormat::Gif;
+        bad.recording_options.fps = 120;
+        let encoded = bad.to_config_string();
+        assert!(encoded.contains("recording_fps=15\n"));
+        let decoded = AppSettings::from_config_string(&encoded);
+        assert_eq!(decoded.recording_options.format, RecordingFormat::Gif);
+        assert_eq!(decoded.recording_options.fps, 15);
     }
 
     #[test]

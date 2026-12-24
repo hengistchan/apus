@@ -95,7 +95,7 @@ pub fn composite_annotations(
                     })
                     .collect();
                 let phys_radius = (*radius * scale_factor).max(4.0);
-                apply_blur_brush(image, &phys_pts, phys_radius);
+                apply_blur_brush(image, &phys_pts, phys_radius, scale_factor);
             }
             AnnotationShape::Rectangle {
                 rect,
@@ -405,15 +405,29 @@ fn apply_mosaic_brush(
     }
 }
 
-fn apply_blur_brush(image: &mut RgbaImageData, points: &[(f64, f64)], radius: f64) {
+fn apply_blur_brush(
+    image: &mut RgbaImageData,
+    points: &[(f64, f64)],
+    radius: f64,
+    scale_factor: f64,
+) {
     let img_w = image.size.width as i32;
     let img_h = image.size.height as i32;
     if img_w <= 0 || img_h <= 0 || points.is_empty() {
         return;
     }
 
-    let blur_k = ((radius * 0.55).round() as i32).clamp(6, 26);
-    let pad = (radius.ceil() as i32) + blur_k + 2;
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.max(1.0)
+    } else {
+        1.0
+    };
+    let min_k = (6.0 * scale).round() as i32;
+    let max_k = (26.0 * scale).round() as i32;
+    let blur_k = ((radius * 0.55).round() as i32).clamp(min_k.max(1), max_k.max(1));
+    // Three H+V box passes spread up to `3 * blur_k` pixels beyond the brush
+    // radius; pad the ROI accordingly to avoid edge-clamping tint/clipping.
+    let pad = (radius.ceil() as i32) + blur_k * 3 + 2;
 
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -618,8 +632,9 @@ fn min_distance_to_polyline(px: f64, py: f64, points: &[(f64, f64)]) -> f64 {
 }
 
 /// Fixed-point reciprocal for dividing by `win` (`u32`) in `box_blur_*`:
-/// `((sum * inv + (1 << 23)) >> 24)` equals `(sum + win / 2) / win` for
-/// all `sum <= 255 * (2 * 28 + 1) = 14_535`.
+/// `((sum as u64 * inv as u64 + (1 << 23)) >> 24)` equals
+/// `(sum + win / 2) / win` for all `sum <= 255 * win` with `win <= 257`
+/// (`k <= 128`, covering up to 4x Retina blur kernels).
 #[inline]
 const fn box_blur_inv(win: u32) -> u32 {
     ((1_u64 << 24) / win as u64) as u32 + 1
@@ -627,7 +642,7 @@ const fn box_blur_inv(win: u32) -> u32 {
 
 #[inline]
 const fn div_win_fast(sum: u32, inv: u32) -> u8 {
-    ((sum.saturating_mul(inv) + (1 << 23)) >> 24) as u8
+    ((sum as u64 * inv as u64 + (1 << 23)) >> 24) as u8
 }
 
 fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
@@ -1206,4 +1221,123 @@ fn blend_pixel(image: &mut RgbaImageData, x: i32, y: i32, src: RgbaColor) {
     dst[1] = ((u32::from(src.g) * sa + u32::from(dst[1]) * inv) / 255) as u8;
     dst[2] = ((u32::from(src.b) * sa + u32::from(dst[2]) * inv) / 255) as u8;
     dst[3] = 255;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coords::PhysicalSize;
+
+    fn make_vertical_step_image(width: u32, height: u32, left_v: u8, right_v: u8) -> RgbaImageData {
+        let mid = width / 2;
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let v = if x < mid { left_v } else { right_v };
+                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                rgba[idx] = v;
+                rgba[idx + 1] = v;
+                rgba[idx + 2] = v;
+                rgba[idx + 3] = 255;
+            }
+        }
+        RgbaImageData {
+            size: PhysicalSize::new(width, height),
+            rgba,
+        }
+    }
+
+    fn pixel_r(image: &RgbaImageData, x: u32, y: u32) -> u8 {
+        let idx = ((y as usize) * (image.size.width as usize) + (x as usize)) * 4;
+        image.rgba[idx]
+    }
+
+    #[test]
+    fn blur_brush_scales_kernel_with_dpi_2x_and_3x() {
+        // Logical width 200, vertical step at x = 100.
+        // Brush radius = 60.0 logical -> at 1x, blur_k = 26; at 2x, 52; at 3x, 78.
+        let sample_at_scale = |scale: f64| -> u8 {
+            let w = (200.0 * scale) as u32;
+            let h = (200.0 * scale) as u32;
+            let mut img = make_vertical_step_image(w, h, 0, 255);
+            let shape = AnnotationShape::BlurBrush {
+                points: vec![LogicalPoint::new(100.0, 100.0)],
+                radius: 60.0,
+            };
+            composite_annotations(&mut img, LogicalPoint::new(0.0, 0.0), scale, &[shape]);
+            // Sample at logical (130, 100): 30 logical px inside the bright half,
+            // inside the 60 logical px brush radius. At 3x that is 90 physical px
+            // from the edge (beyond the old hard-capped 3 * 26 = 78 px spread).
+            pixel_r(&img, (130.0 * scale) as u32, (100.0 * scale) as u32)
+        };
+
+        let p1 = sample_at_scale(1.0);
+        let p2 = sample_at_scale(2.0);
+        let p3 = sample_at_scale(3.0);
+
+        assert!(
+            p1 < 230 && p2 < 230 && p3 < 230,
+            "expected blurred pixels at 1x/2x/3x, got p1={p1}, p2={p2}, p3={p3}"
+        );
+        assert!(
+            p1.abs_diff(p2) <= 10 && p1.abs_diff(p3) <= 10,
+            "expected DPI-consistent blur intensity, got p1={p1}, p2={p2}, p3={p3}"
+        );
+    }
+
+    #[test]
+    fn blur_brush_three_pass_padding_avoids_edge_clipping() {
+        // With scale = 1.0 and radius = 50.0, blur_k = 26:
+        // - Old 1-pass pad = 50 + 26 + 2 = 78  -> right ROI edge at x = 278.
+        // - New 3-pass pad = 50 + 78 + 2 = 130 -> right ROI edge at x = 330.
+        // Place a bright wall starting at x = 285 (outside old ROI, inside 3-pass spread).
+        let mut img = make_vertical_step_image(400, 256, 0, 0);
+        for y in 0..img.size.height {
+            for x in 285..img.size.width {
+                let idx = ((y as usize) * (img.size.width as usize) + (x as usize)) * 4;
+                img.rgba[idx] = 255;
+                img.rgba[idx + 1] = 255;
+                img.rgba[idx + 2] = 255;
+                img.rgba[idx + 3] = 255;
+            }
+        }
+
+        let shape = AnnotationShape::BlurBrush {
+            points: vec![LogicalPoint::new(200.0, 128.0)],
+            radius: 50.0,
+        };
+        composite_annotations(&mut img, LogicalPoint::new(0.0, 0.0), 1.0, &[shape]);
+
+        // Inside the brush near its right edge (x = 235, 50 px from the bright wall),
+        // 3-pass blur (spread 78 px) must pull energy from x >= 285.
+        let near_edge = pixel_r(&img, 235, 128);
+        assert!(
+            near_edge > 0,
+            "expected bright wall outside old 1-pass pad to contribute to 3-pass blur, got {near_edge}"
+        );
+    }
+
+    #[test]
+    fn div_win_fast_matches_rounded_division_at_large_windows() {
+        for k in [26_u32, 28, 52, 56, 78, 84, 100, 128] {
+            let win = 2 * k + 1;
+            let inv = box_blur_inv(win);
+            let max_sum = 255 * win;
+            for sum in 0..=max_sum {
+                let expected = ((sum + win / 2) / win) as u8;
+                let actual = div_win_fast(sum, inv);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for k={k}, win={win}, sum={sum}: actual={actual}, expected={expected}"
+                );
+            }
+        }
+
+        // Verify explicit 3x max case (k=84, win=169) and an even larger window
+        // do not overflow or wrap with u64 arithmetic.
+        let inv_169 = box_blur_inv(169);
+        assert_eq!(div_win_fast(255 * 169, inv_169), 255);
+        let inv_401 = box_blur_inv(401);
+        assert_eq!(div_win_fast(255 * 401, inv_401), 255);
+    }
 }
