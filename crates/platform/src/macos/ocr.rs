@@ -337,8 +337,15 @@ impl WorkerHandle {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("vision worker missing stdout pipe"))?;
-        set_nonblocking(stdin.as_raw_fd(), true)?;
-        set_nonblocking(stdout.as_raw_fd(), true)?;
+        if let Err(err) = set_nonblocking(stdin.as_raw_fd(), true)
+            .and_then(|()| set_nonblocking(stdout.as_raw_fd(), true))
+        {
+            drop(stdin);
+            drop(stdout);
+            let _ = child.kill();
+            let _ = wait_child_bounded(&mut child, WORKER_REAP_TIMEOUT, Duration::from_millis(5));
+            return Err(err);
+        }
         Ok(Self {
             child,
             stdin,

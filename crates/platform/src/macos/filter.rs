@@ -371,11 +371,15 @@ fn build_brush_alpha_mask(
         phys_pts.push((px, py));
     }
 
-    let pad = phys_radius.ceil() as i32 + 2;
-    let bx1 = ((min_x.floor() as i32) - pad).clamp(0, w as i32);
-    let by1 = ((min_y.floor() as i32) - pad).clamp(0, h as i32);
-    let bx2 = ((max_x.ceil() as i32) + pad).clamp(0, w as i32);
-    let by2 = ((max_y.ceil() as i32) + pad).clamp(0, h as i32);
+    let pad = phys_radius.ceil().clamp(0.0, f64::from(i32::MAX / 4)) as i32 + 2;
+    let bx1 = (min_x.floor() as i32)
+        .saturating_sub(pad)
+        .clamp(0, w as i32);
+    let by1 = (min_y.floor() as i32)
+        .saturating_sub(pad)
+        .clamp(0, h as i32);
+    let bx2 = (max_x.ceil() as i32).saturating_add(pad).clamp(0, w as i32);
+    let by2 = (max_y.ceil() as i32).saturating_add(pad).clamp(0, h as i32);
     if bx2 <= bx1 || by2 <= by1 {
         return None;
     }
@@ -394,10 +398,18 @@ fn build_brush_alpha_mask(
         } else {
             (ax, ay)
         };
-        let seg_x1 = (ax.min(bx).floor() as i32 - pad).clamp(bx1, bx2);
-        let seg_y1 = (ay.min(by).floor() as i32 - pad).clamp(by1, by2);
-        let seg_x2 = (ax.max(bx).ceil() as i32 + pad).clamp(bx1, bx2);
-        let seg_y2 = (ay.max(by).ceil() as i32 + pad).clamp(by1, by2);
+        let seg_x1 = (ax.min(bx).floor() as i32)
+            .saturating_sub(pad)
+            .clamp(bx1, bx2);
+        let seg_y1 = (ay.min(by).floor() as i32)
+            .saturating_sub(pad)
+            .clamp(by1, by2);
+        let seg_x2 = (ax.max(bx).ceil() as i32)
+            .saturating_add(pad)
+            .clamp(bx1, bx2);
+        let seg_y2 = (ay.max(by).ceil() as i32)
+            .saturating_add(pad)
+            .clamp(by1, by2);
 
         let dx = bx - ax;
         let dy = by - ay;

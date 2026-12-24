@@ -11,7 +11,9 @@ use objc2_app_kit::{
     NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
     NSPasteboardTypeTIFF,
 };
-use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFNumberType, CFString, ConcreteType};
+use objc2_core_foundation::{
+    CFData, CFDictionary, CFNumber, CFNumberType, CFString, CFType, ConcreteType,
+};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSData, NSString, NSURL};
 use objc2_image_io::{
@@ -245,11 +247,14 @@ fn cf_dict_f64(dict: &CFDictionary, key: &CFString) -> Option<f64> {
     if val.is_null() {
         return None;
     }
-    // SAFETY: Verify CoreFoundation runtime type ID before reading as `CFNumber`.
-    let num = unsafe { &*val.cast::<CFNumber>() };
-    if objc2_core_foundation::CFGetTypeID(Some(num)) != CFNumber::type_id() {
+    // SAFETY: `val` is a non-null CoreFoundation object retained inside `dict`;
+    // inspect its runtime type ID via `CFType` before downcasting to `CFNumber`.
+    let cf_type = unsafe { &*val.cast::<CFType>() };
+    if objc2_core_foundation::CFGetTypeID(Some(cf_type)) != CFNumber::type_id() {
         return None;
     }
+    // SAFETY: Runtime type ID verified equal to `CFNumber::type_id()`.
+    let num = unsafe { &*val.cast::<CFNumber>() };
     let mut out: f64 = 0.0;
     // SAFETY: `out` is a valid mutable `f64` matching `CFNumberType::Float64Type`.
     let ok = unsafe {
@@ -316,6 +321,28 @@ fn tiff_backing_scale_from_bytes(bytes: &[u8]) -> Option<f64> {
     })
 }
 
+fn validate_tiff_properties(props: Option<&CFDictionary>) -> Result<Option<f64>, PlatformError> {
+    let Some(p) = props else {
+        return Err(PlatformError::Backend(
+            "TIFF decode error: missing image properties".to_string(),
+        ));
+    };
+    // SAFETY: ImageIO property keys are immutable static `CFString` constants.
+    let prop_w = cf_dict_u32(p, unsafe { kCGImagePropertyPixelWidth });
+    // SAFETY: ImageIO property keys are immutable static `CFString` constants.
+    let prop_h = cf_dict_u32(p, unsafe { kCGImagePropertyPixelHeight });
+    let (Some(w), Some(h)) = (prop_w, prop_h) else {
+        return Err(PlatformError::Backend(
+            "TIFF decode error: missing or invalid pixel dimensions".to_string(),
+        ));
+    };
+    validate_decode_dimensions(w, h, "TIFF")?;
+    // SAFETY: `kCGImagePropertyDPIWidth` is an immutable static `CFString`.
+    Ok(dpi_to_scale_factor(cf_dict_f64(p, unsafe {
+        kCGImagePropertyDPIWidth
+    })))
+}
+
 fn tiff_bytes_to_clipboard_image(bytes: &[u8]) -> Result<Option<ClipboardImage>, PlatformError> {
     autoreleasepool(|_| {
         let source = create_image_source(bytes)?;
@@ -326,22 +353,11 @@ fn tiff_bytes_to_clipboard_image(bytes: &[u8]) -> Result<Option<ClipboardImage>,
             ));
         }
 
-        // Inspect header dimensions and DPI via ImageIO off the main thread
+        // Inspect and require header dimensions via ImageIO off the main thread
         // before decoding pixels so malformed/oversized images fail fast.
         // SAFETY: `source` is valid and has at least one image at index 0.
         let props = unsafe { source.properties_at_index(0, None) };
-        let scale_factor = props.as_deref().and_then(|p| {
-            // SAFETY: `kCGImagePropertyDPIWidth` is an immutable static `CFString`.
-            dpi_to_scale_factor(cf_dict_f64(p, unsafe { kCGImagePropertyDPIWidth }))
-        });
-        if let Some(p) = props.as_deref() {
-            // SAFETY: ImageIO property keys are immutable static `CFString` constants.
-            let prop_w = cf_dict_u32(p, unsafe { kCGImagePropertyPixelWidth });
-            let prop_h = cf_dict_u32(p, unsafe { kCGImagePropertyPixelHeight });
-            if let (Some(w), Some(h)) = (prop_w, prop_h) {
-                validate_decode_dimensions(w, h, "TIFF")?;
-            }
-        }
+        let scale_factor = validate_tiff_properties(props.as_deref())?;
 
         // SAFETY: `source` is valid and index 0 exists.
         let cg_image = unsafe { source.image_at_index(0, None) }.ok_or_else(|| {
@@ -373,8 +389,23 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 
 fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PlatformError> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let meta = std::fs::metadata(path).map_err(|err| {
+    const O_NONBLOCK: i32 = 0x0004;
+
+    // Open non-blocking first so a FIFO/device node cannot hang `open()`,
+    // then verify `is_file()` and size on the opened fd (no TOCTOU).
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .map_err(|err| {
+            PlatformError::Backend(format!(
+                "failed to open clipboard image file {}: {err}",
+                path.display()
+            ))
+        })?;
+    let meta = file.metadata().map_err(|err| {
         PlatformError::Backend(format!(
             "failed to stat clipboard image file {}: {err}",
             path.display()
@@ -393,12 +424,6 @@ fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Pl
             meta.len()
         )));
     }
-    let file = std::fs::File::open(path).map_err(|err| {
-        PlatformError::Backend(format!(
-            "failed to open clipboard image file {}: {err}",
-            path.display()
-        ))
-    })?;
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(max_bytes));
     let cap = (max_bytes as u64).saturating_add(1);
     file.take(cap).read_to_end(&mut bytes).map_err(|err| {
@@ -515,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn read_regular_file_capped_rejects_dir_and_oversized_file() {
+    fn read_regular_file_capped_rejects_dir_oversized_and_fifo() {
         let dir = std::env::temp_dir();
         assert!(read_regular_file_capped(&dir, 1024).is_err());
 
@@ -532,5 +557,81 @@ mod tests {
             64
         );
         let _ = std::fs::remove_file(&path);
+
+        let fifo = dir.join(format!(
+            "apus-clipboard-fifo-test-{}.pipe",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&fifo);
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let res = read_regular_file_capped(&fifo, 1024);
+        let _ = std::fs::remove_file(&fifo);
+        assert!(res.is_err(), "FIFO must be rejected without blocking");
+    }
+
+    #[test]
+    fn validate_tiff_properties_rejects_missing_and_invalid_dimensions() {
+        // Missing properties dictionary.
+        assert!(validate_tiff_properties(None).is_err());
+
+        // Missing keys.
+        let empty = CFDictionary::<CFString, CFNumber>::from_slices(&[], &[]);
+        assert!(validate_tiff_properties(Some(empty.as_opaque())).is_err());
+
+        // Negative width.
+        let neg = CFNumber::new_f64(-10.0);
+        let pos = CFNumber::new_f64(16.0);
+        // SAFETY: ImageIO dimension keys are immutable static `CFString` constants.
+        let neg_dict = unsafe {
+            CFDictionary::<CFString, CFNumber>::from_slices(
+                &[kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight],
+                &[&neg, &pos],
+            )
+        };
+        assert!(validate_tiff_properties(Some(neg_dict.as_opaque())).is_err());
+
+        // Width exceeding u32::MAX.
+        let huge = CFNumber::new_f64(f64::from(u32::MAX) + 1024.0);
+        // SAFETY: ImageIO dimension keys are immutable static `CFString` constants.
+        let huge_dict = unsafe {
+            CFDictionary::<CFString, CFNumber>::from_slices(
+                &[kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight],
+                &[&huge, &pos],
+            )
+        };
+        assert!(validate_tiff_properties(Some(huge_dict.as_opaque())).is_err());
+
+        // Wrong runtime type (CFString instead of CFNumber) is safely rejected.
+        let bad_val = CFString::from_static_str("not-a-number");
+        // SAFETY: ImageIO dimension keys are immutable static `CFString` constants.
+        let wrong_type = unsafe {
+            CFDictionary::<CFString, CFString>::from_slices(
+                &[kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight],
+                &[&bad_val, &bad_val],
+            )
+        };
+        assert!(validate_tiff_properties(Some(wrong_type.as_opaque())).is_err());
+
+        // Valid dimensions + 144 DPI succeed.
+        let dpi = CFNumber::new_f64(144.0);
+        // SAFETY: ImageIO keys are immutable static `CFString` constants.
+        let ok_dict = unsafe {
+            CFDictionary::<CFString, CFNumber>::from_slices(
+                &[
+                    kCGImagePropertyPixelWidth,
+                    kCGImagePropertyPixelHeight,
+                    kCGImagePropertyDPIWidth,
+                ],
+                &[&pos, &pos, &dpi],
+            )
+        };
+        let scale = validate_tiff_properties(Some(ok_dict.as_opaque()))
+            .expect("valid properties")
+            .expect("DPI scale");
+        assert!((scale - 2.0).abs() < 0.01);
     }
 }

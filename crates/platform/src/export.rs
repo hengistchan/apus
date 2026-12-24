@@ -602,7 +602,10 @@ pub fn decode_png_to_rgba(bytes: &[u8]) -> Result<(PhysicalSize, Vec<u8>), Platf
     let expected_rgba_len = validate_decode_dimensions(width, height, "PNG")?;
     debug_assert_eq!(rgba_len, expected_rgba_len);
     let rgba = match info.color_type {
-        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgba => {
+            buf.truncate(info.buffer_size());
+            buf
+        }
         png::ColorType::Rgb => {
             let rgb = &buf[..info.buffer_size()];
             let mut rgba = Vec::with_capacity(expected_rgba_len);
