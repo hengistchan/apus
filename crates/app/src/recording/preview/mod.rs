@@ -1207,7 +1207,10 @@ mod tests {
             type Event = NoEvent;
 
             fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
-                let bridge = AppBridge::headless(AppSettings::default());
+                let bridge = AppBridge::headless(AppSettings {
+                    language: apus_core::settings::LanguagePreference::English,
+                    ..AppSettings::default()
+                });
                 let rec = CompletedRecording {
                     session_id: 1,
                     temp_path: PathBuf::from("/tmp/apus-esc-unsaved-nonexistent.mp4"),
@@ -1220,10 +1223,9 @@ mod tests {
             }
         }
 
-        let mut unsaved_app =
-            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
-                UnsavedHarness,
-            >()))?;
+        let mut unsaved_cfg = EngineConfig::new(nsh_testing::windowed_root::<UnsavedHarness>());
+        unsaved_cfg.viewport = size(px(PREVIEW_W), px(PREVIEW_H));
+        let mut unsaved_app = nsh_testing::Headless::start(unsaved_cfg)?;
         unsaved_app.wait_for("id:preview-save-btn")?;
         unsaved_app.press_key("escape")?;
         unsaved_app.wait_for("id:preview-discard-confirm-btn")?;
@@ -1284,10 +1286,9 @@ mod tests {
             }
         }
 
-        let mut saved_app =
-            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
-                SavedHarness,
-            >()))?;
+        let mut saved_cfg = EngineConfig::new(nsh_testing::windowed_root::<SavedHarness>());
+        saved_cfg.viewport = size(px(PREVIEW_W), px(PREVIEW_H));
+        let mut saved_app = nsh_testing::Headless::start(saved_cfg)?;
         saved_app.wait_for("id:preview-save-btn")?;
         saved_app.press_key("escape")?;
         saved_app.wait_for("id:preview-saved-closed")?;

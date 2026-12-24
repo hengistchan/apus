@@ -170,6 +170,7 @@ fn validate_rgba_buffer(
 /// Composites straight-alpha RGBA8 pixels onto opaque white `(255, 255, 255)`
 /// when any pixel has `alpha < 255`, returning `Cow::Borrowed` without
 /// allocating for the common opaque fast path.
+#[cfg(any(target_os = "macos", test))]
 fn flatten_rgba_on_white_if_needed(rgba: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let has_alpha = rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
     if !has_alpha {
