@@ -6,8 +6,8 @@ use nsh_core::GlassEffect;
 use nsh_core::element::{ComponentBuilder, ImageSrc};
 use nsh_core::prelude::{
     AnyElement, Cursor, Interactive, IntoElement, MacOsBackdrop, MacOsBackdropBlending,
-    MacOsBackdropMaterial, MacOsBackdropState, ParentElement, Styled, image, os_version, px, rgba,
-    text, try_os, view,
+    MacOsBackdropMaterial, MacOsBackdropState, Memo, ParentElement, Styled, image, os_version, px,
+    rgba, text, try_os, view,
 };
 
 use crate::theme::{
@@ -183,6 +183,75 @@ pub(super) fn icon_label_button(
             text(label.to_string())
                 .text_size(px(12.0))
                 .text_color(rgba(ink)),
+        )
+        .into_element()
+}
+
+/// Reactive variant of [`icon_label_button`] that updates active highlight,
+/// border, and icon/label ink in place without remounting the toolbar capsule.
+pub(super) fn icon_label_button_reactive(
+    test_id: &'static str,
+    icons: (ImageSrc, ImageSrc),
+    label: &str,
+    tooltip: &str,
+    active: Memo<bool>,
+    theme: SurfaceTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let (icon_inactive, icon_active) = icons;
+    let press_bg = theme.press_bg;
+    let active_bg = theme.active_bg;
+    let hover_bg = theme.hover_bg;
+    let hairline_active = theme.hairline_active;
+    let ink_strong = theme.ink_strong;
+    let ink_primary = theme.ink_primary;
+
+    button()
+        .test_id(test_id)
+        .accessibility_label(Some(tooltip.to_string().into()))
+        .h(px(metrics::CAPSULE_BTN_SIZE))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .rounded(px(metrics::CAPSULE_INNER_RADIUS))
+        .bg(move || rgba(if active.get() { active_bg } else { 0x00000000 }))
+        .border_1()
+        .border_color(move || {
+            rgba(if active.get() {
+                hairline_active
+            } else {
+                0x00000000
+            })
+        })
+        .cursor(Cursor::Pointer)
+        .hover(move |s| s.bg(rgba(if active.get() { active_bg } else { hover_bg })))
+        .active(move |s| s.bg(rgba(press_bg)))
+        .focus_visible(|s| s.border_color(rgba(hairline_active)))
+        .tooltip(tooltip_pill(tooltip, theme))
+        .on_press(move |_: &()| on_press())
+        .child(
+            image(move || {
+                if active.get() {
+                    icon_active.clone()
+                } else {
+                    icon_inactive.clone()
+                }
+            })
+            .w(px(14.0))
+            .h(px(14.0)),
+        )
+        .child(
+            text(label.to_string())
+                .text_size(px(12.0))
+                .text_color(move || {
+                    rgba(if active.get() {
+                        ink_strong
+                    } else {
+                        ink_primary
+                    })
+                }),
         )
         .into_element()
 }
