@@ -530,27 +530,82 @@ pub fn png_scale_factor_from_bytes(bytes: &[u8]) -> Option<f64> {
     (scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
+/// Maximum single width or height accepted when decoding external PNG/TIFF
+/// data. Matches `apus_core::scroll::MAX_SCROLL_HEIGHT_PX` (`32_768`) so
+/// legitimate tall scroll captures still decode cleanly.
+pub(crate) const MAX_DECODE_DIMENSION: u32 = 32_768;
+
+/// Maximum decoded RGBA8 buffer size accepted when decoding external PNG/TIFF
+/// data (256 MiB — covers 8K/6K Retina and tall scroll captures while blocking
+/// decompression bombs).
+pub(crate) const MAX_DECODE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Validates external image dimensions against [`MAX_DECODE_DIMENSION`] and
+/// [`MAX_DECODE_BYTES`], returning the exact tightly packed RGBA8 byte length.
+pub(crate) fn validate_decode_dimensions(
+    width: u32,
+    height: u32,
+    format_name: &str,
+) -> Result<usize, PlatformError> {
+    if width == 0 || height == 0 {
+        return Err(PlatformError::Backend(format!(
+            "{format_name} decode error: image dimensions must be non-zero"
+        )));
+    }
+    if width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION {
+        return Err(PlatformError::Backend(format!(
+            "{format_name} decode error: dimensions {width}x{height} exceed maximum {MAX_DECODE_DIMENSION}"
+        )));
+    }
+    let rgba_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| {
+            PlatformError::Backend(format!("{format_name} decode error: image size overflow"))
+        })?;
+    if rgba_len > MAX_DECODE_BYTES {
+        return Err(PlatformError::Backend(format!(
+            "{format_name} decode error: decoded size {rgba_len} bytes exceeds maximum {MAX_DECODE_BYTES}"
+        )));
+    }
+    Ok(rgba_len)
+}
+
 /// Decodes PNG bytes into tightly packed RGBA8 pixels.
 pub fn decode_png_to_rgba(bytes: &[u8]) -> Result<(PhysicalSize, Vec<u8>), PlatformError> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(bytes),
+        png::Limits {
+            bytes: MAX_DECODE_BYTES,
+        },
+    );
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder
         .read_info()
         .map_err(|err| PlatformError::Backend(format!("failed to read PNG: {err}")))?;
+    let header_info = reader.info();
+    let rgba_len = validate_decode_dimensions(header_info.width, header_info.height, "PNG")?;
     let buf_len = reader.output_buffer_size().ok_or_else(|| {
         PlatformError::Backend("PNG output buffer size is unavailable".to_string())
     })?;
+    if buf_len > MAX_DECODE_BYTES {
+        return Err(PlatformError::Backend(format!(
+            "PNG decode error: output buffer {buf_len} bytes exceeds maximum {MAX_DECODE_BYTES}"
+        )));
+    }
     let mut buf = vec![0; buf_len];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|err| PlatformError::Backend(format!("failed to decode PNG: {err}")))?;
     let width = info.width;
     let height = info.height;
+    let expected_rgba_len = validate_decode_dimensions(width, height, "PNG")?;
+    debug_assert_eq!(rgba_len, expected_rgba_len);
     let rgba = match info.color_type {
         png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
         png::ColorType::Rgb => {
             let rgb = &buf[..info.buffer_size()];
-            let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            let mut rgba = Vec::with_capacity(expected_rgba_len);
             for chunk in rgb.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
@@ -558,7 +613,7 @@ pub fn decode_png_to_rgba(bytes: &[u8]) -> Result<(PhysicalSize, Vec<u8>), Platf
         }
         png::ColorType::Grayscale => {
             let gray = &buf[..info.buffer_size()];
-            let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            let mut rgba = Vec::with_capacity(expected_rgba_len);
             for value in gray {
                 rgba.extend_from_slice(&[*value, *value, *value, 255]);
             }
@@ -566,7 +621,7 @@ pub fn decode_png_to_rgba(bytes: &[u8]) -> Result<(PhysicalSize, Vec<u8>), Platf
         }
         png::ColorType::GrayscaleAlpha => {
             let gray = &buf[..info.buffer_size()];
-            let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            let mut rgba = Vec::with_capacity(expected_rgba_len);
             for chunk in gray.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
@@ -665,6 +720,44 @@ mod tests {
         let (size, rgba) = decode_png_to_rgba(&bytes).expect("decode 16-bit png");
         assert_eq!(size, PhysicalSize::new(1, 1));
         assert_eq!(rgba, vec![255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn decode_png_to_rgba_rejects_oversized_header_and_allows_scroll_height() {
+        fn build_fake_png_header(width: u32, height: u32) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']);
+            let mut ihdr = [0u8; 13];
+            ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+            ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+            ihdr[8] = 8; // bit depth
+            ihdr[9] = 6; // RGBA
+            bytes.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(b"IHDR");
+            bytes.extend_from_slice(&ihdr);
+            bytes.extend_from_slice(&[0u8; 4]); // CRC (ignored until IDAT/check)
+            bytes
+        }
+
+        // Single dimension over MAX_DECODE_DIMENSION (32_768) rejected.
+        let wide = build_fake_png_header(MAX_DECODE_DIMENSION + 1, 1);
+        assert!(decode_png_to_rgba(&wide).is_err());
+
+        // Decoded RGBA size over MAX_DECODE_BYTES (256 MiB) rejected before allocation.
+        let bomb = build_fake_png_header(16_384, 16_384);
+        assert!(decode_png_to_rgba(&bomb).is_err());
+
+        // Zero dimensions rejected.
+        assert!(validate_decode_dimensions(0, 10, "PNG").is_err());
+        assert!(validate_decode_dimensions(10, 0, "PNG").is_err());
+
+        // Legitimate tall scroll PNG (1 x 32_768) still decodes cleanly.
+        let tall_size = PhysicalSize::new(1, MAX_DECODE_DIMENSION);
+        let tall_rgba = vec![42u8; (tall_size.height as usize) * 4];
+        let tall_png = encode_rgba_to_png(&tall_rgba, tall_size).expect("encode tall png");
+        let (decoded_size, decoded) = decode_png_to_rgba(&tall_png).expect("decode tall png");
+        assert_eq!(decoded_size, tall_size);
+        assert_eq!(decoded.len(), tall_rgba.len());
     }
 
     #[test]

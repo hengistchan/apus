@@ -11,11 +11,22 @@ use objc2_app_kit::{
     NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
     NSPasteboardTypeTIFF,
 };
+use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFNumberType, CFString, ConcreteType};
+use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSData, NSString, NSURL};
+use objc2_image_io::{
+    CGImageSource, kCGImagePropertyDPIWidth, kCGImagePropertyPixelHeight,
+    kCGImagePropertyPixelWidth,
+};
 
 use crate::error::PlatformError;
-use crate::export::{encode_rgba_to_png_with_profile, png_scale_factor_from_bytes};
+use crate::export::{
+    encode_rgba_to_png_with_profile, png_scale_factor_from_bytes, validate_decode_dimensions,
+};
 use crate::traits::{ClipboardImage, ClipboardProvider};
+
+/// Maximum raw clipboard payload or image file size read into memory (64 MiB).
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
 
 /// macOS [`ClipboardProvider`] backed by `NSPasteboard::generalPasteboard()`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -157,10 +168,20 @@ impl ClipboardProvider for MacClipboardProvider {
 enum ClipboardImagePayload {
     Png {
         bytes: Vec<u8>,
-        tiff_scale: Option<f64>,
+        tiff_bytes: Option<Vec<u8>>,
     },
     Tiff(Vec<u8>),
     File(PathBuf),
+}
+
+fn snapshot_ns_data_capped(data: &NSData, label: &str) -> Result<Vec<u8>, PlatformError> {
+    let len = data.length();
+    if len > MAX_CLIPBOARD_BYTES {
+        return Err(PlatformError::Backend(format!(
+            "clipboard {label} payload size {len} bytes exceeds maximum {MAX_CLIPBOARD_BYTES}"
+        )));
+    }
+    Ok(data.to_vec())
 }
 
 fn snapshot_clipboard_image_payload() -> Result<Option<ClipboardImagePayload>, PlatformError> {
@@ -170,14 +191,18 @@ fn snapshot_clipboard_image_payload() -> Result<Option<ClipboardImagePayload>, P
         let png = unsafe { pasteboard.dataForType(NSPasteboardTypePNG) };
         let tiff = unsafe { pasteboard.dataForType(NSPasteboardTypeTIFF) };
         if let Some(data) = png {
-            let tiff_scale = tiff.as_deref().and_then(tiff_backing_scale);
-            return Ok(Some(ClipboardImagePayload::Png {
-                bytes: data.to_vec(),
-                tiff_scale,
-            }));
+            let bytes = snapshot_ns_data_capped(&data, "PNG")?;
+            // Only snapshot accompanying TIFF bytes for DPI extraction off the main
+            // thread when within the cap; never parse TIFF on the AppKit main thread.
+            let tiff_bytes = tiff
+                .as_deref()
+                .filter(|t| t.length() <= MAX_CLIPBOARD_BYTES)
+                .map(NSData::to_vec);
+            return Ok(Some(ClipboardImagePayload::Png { bytes, tiff_bytes }));
         }
         if let Some(data) = tiff {
-            return Ok(Some(ClipboardImagePayload::Tiff(data.to_vec())));
+            let bytes = snapshot_ns_data_capped(&data, "TIFF")?;
+            return Ok(Some(ClipboardImagePayload::Tiff(bytes)));
         }
         // SAFETY: `NSPasteboardTypeFileURL` is a valid AppKit pasteboard type constant.
         let file_url = unsafe { pasteboard.stringForType(NSPasteboardTypeFileURL) };
@@ -195,12 +220,17 @@ fn decode_clipboard_image_payload(
         return Ok(None);
     };
     match payload {
-        ClipboardImagePayload::Png { bytes, tiff_scale } => {
+        ClipboardImagePayload::Png { bytes, tiff_bytes } => {
             let (size, rgba) = crate::decode_png_to_rgba(&bytes)?;
+            let scale_factor = png_scale_factor_from_bytes(&bytes).or_else(|| {
+                tiff_bytes
+                    .as_deref()
+                    .and_then(tiff_backing_scale_from_bytes)
+            });
             Ok(Some(ClipboardImage {
                 size,
                 rgba,
-                scale_factor: png_scale_factor_from_bytes(&bytes).or(tiff_scale),
+                scale_factor,
             }))
         }
         ClipboardImagePayload::Tiff(bytes) => tiff_bytes_to_clipboard_image(&bytes),
@@ -208,33 +238,132 @@ fn decode_clipboard_image_payload(
     }
 }
 
-fn tiff_backing_scale(data: &NSData) -> Option<f64> {
-    use objc2_app_kit::NSBitmapImageRep;
-    let rep = NSBitmapImageRep::imageRepWithData(data)?;
-    let pixels_wide = rep.pixelsWide();
-    let point_width = rep.size().width;
-    if pixels_wide > 0 && point_width.is_finite() && point_width > 0.0 {
-        let scale = pixels_wide as f64 / point_width;
-        (scale.is_finite() && scale > 0.0).then_some(scale)
-    } else {
-        None
+fn cf_dict_f64(dict: &CFDictionary, key: &CFString) -> Option<f64> {
+    let key_ptr: *const CFString = key;
+    // SAFETY: `key` is an immutable ImageIO `CFString` constant.
+    let val = unsafe { dict.value(key_ptr.cast()) };
+    if val.is_null() {
+        return None;
     }
+    // SAFETY: Verify CoreFoundation runtime type ID before reading as `CFNumber`.
+    let num = unsafe { &*val.cast::<CFNumber>() };
+    if objc2_core_foundation::CFGetTypeID(Some(num)) != CFNumber::type_id() {
+        return None;
+    }
+    let mut out: f64 = 0.0;
+    // SAFETY: `out` is a valid mutable `f64` matching `CFNumberType::Float64Type`.
+    let ok = unsafe {
+        num.value(
+            CFNumberType::Float64Type,
+            std::ptr::from_mut(&mut out).cast(),
+        )
+    };
+    ok.then_some(out)
+}
+
+fn cf_dict_u32(dict: &CFDictionary, key: &CFString) -> Option<u32> {
+    let value = cf_dict_f64(dict, key)?;
+    if !value.is_finite() || value < 0.0 || value > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(value.round() as u32)
+}
+
+fn dpi_to_scale_factor(dpi_width: Option<f64>) -> Option<f64> {
+    let dpi = dpi_width?;
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return None;
+    }
+    let scale = dpi / 72.0;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
+fn create_image_source(
+    bytes: &[u8],
+) -> Result<objc2_core_foundation::CFRetained<CGImageSource>, PlatformError> {
+    if bytes.len() > MAX_CLIPBOARD_BYTES {
+        return Err(PlatformError::Backend(format!(
+            "clipboard image payload size {} bytes exceeds maximum {MAX_CLIPBOARD_BYTES}",
+            bytes.len()
+        )));
+    }
+    let cf_len = isize::try_from(bytes.len()).map_err(|_| {
+        PlatformError::Backend("clipboard image payload exceeds CFIndex".to_string())
+    })?;
+    // SAFETY: `bytes` is valid for `cf_len` bytes while `CFData::new` copies it
+    // into an immutable `CFData` buffer.
+    let cf_data = unsafe { CFData::new(None, bytes.as_ptr(), cf_len) }.ok_or_else(|| {
+        PlatformError::Backend("failed to create CFData for clipboard image".to_string())
+    })?;
+    // SAFETY: `cf_data` is a valid immutable `CFData` buffer.
+    unsafe { CGImageSource::with_data(&cf_data, None) }.ok_or_else(|| {
+        PlatformError::Backend("clipboard image source could not be created".to_string())
+    })
+}
+
+fn tiff_backing_scale_from_bytes(bytes: &[u8]) -> Option<f64> {
+    autoreleasepool(|_| {
+        let source = create_image_source(bytes).ok()?;
+        // SAFETY: `source` is a valid `CGImageSource`.
+        if unsafe { source.count() } == 0 {
+            return None;
+        }
+        // SAFETY: `source` is valid and has at least one image at index 0.
+        let props = unsafe { source.properties_at_index(0, None) }?;
+        // SAFETY: `kCGImagePropertyDPIWidth` is an immutable static `CFString`.
+        let dpi = cf_dict_f64(&props, unsafe { kCGImagePropertyDPIWidth });
+        dpi_to_scale_factor(dpi)
+    })
 }
 
 fn tiff_bytes_to_clipboard_image(bytes: &[u8]) -> Result<Option<ClipboardImage>, PlatformError> {
-    let owned = bytes.to_vec();
-    let (png_bytes, scale_factor) = on_appkit_thread(move || tiff_bytes_to_png(&owned))?;
-    let (size, rgba) = crate::decode_png_to_rgba(&png_bytes)?;
-    Ok(Some(ClipboardImage {
-        size,
-        rgba,
-        scale_factor: scale_factor.or_else(|| png_scale_factor_from_bytes(&png_bytes)),
-    }))
-}
+    autoreleasepool(|_| {
+        let source = create_image_source(bytes)?;
+        // SAFETY: `source` is a valid `CGImageSource`.
+        if unsafe { source.count() } == 0 {
+            return Err(PlatformError::Backend(
+                "clipboard TIFF contains no images".to_string(),
+            ));
+        }
 
-fn tiff_bytes_to_png(bytes: &[u8]) -> Result<(Vec<u8>, Option<f64>), PlatformError> {
-    let data = NSData::with_bytes(bytes);
-    tiff_data_to_png(&data)
+        // Inspect header dimensions and DPI via ImageIO off the main thread
+        // before decoding pixels so malformed/oversized images fail fast.
+        // SAFETY: `source` is valid and has at least one image at index 0.
+        let props = unsafe { source.properties_at_index(0, None) };
+        let scale_factor = props.as_deref().and_then(|p| {
+            // SAFETY: `kCGImagePropertyDPIWidth` is an immutable static `CFString`.
+            dpi_to_scale_factor(cf_dict_f64(p, unsafe { kCGImagePropertyDPIWidth }))
+        });
+        if let Some(p) = props.as_deref() {
+            // SAFETY: ImageIO property keys are immutable static `CFString` constants.
+            let prop_w = cf_dict_u32(p, unsafe { kCGImagePropertyPixelWidth });
+            let prop_h = cf_dict_u32(p, unsafe { kCGImagePropertyPixelHeight });
+            if let (Some(w), Some(h)) = (prop_w, prop_h) {
+                validate_decode_dimensions(w, h, "TIFF")?;
+            }
+        }
+
+        // SAFETY: `source` is valid and index 0 exists.
+        let cg_image = unsafe { source.image_at_index(0, None) }.ok_or_else(|| {
+            PlatformError::Backend("clipboard TIFF could not be decoded".to_string())
+        })?;
+        let width = u32::try_from(CGImage::width(Some(&cg_image))).map_err(|_| {
+            PlatformError::Backend("TIFF decode error: width exceeds u32".to_string())
+        })?;
+        let height = u32::try_from(CGImage::height(Some(&cg_image))).map_err(|_| {
+            PlatformError::Backend("TIFF decode error: height exceeds u32".to_string())
+        })?;
+        validate_decode_dimensions(width, height, "TIFF")?;
+
+        let size = PhysicalSize::new(width, height);
+        let (rgba, _) =
+            crate::macos::pixel_convert::cg_image_to_rgba_with_mode(&cg_image, size, false)?;
+        Ok(Some(ClipboardImage {
+            size,
+            rgba,
+            scale_factor,
+        }))
+    })
 }
 
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
@@ -242,13 +371,53 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
     ns_url.path().map(|path| PathBuf::from(path.to_string()))
 }
 
-fn clipboard_image_from_file(path: &Path) -> Result<Option<ClipboardImage>, PlatformError> {
-    let bytes = std::fs::read(path).map_err(|err| {
+fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PlatformError> {
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path).map_err(|err| {
+        PlatformError::Backend(format!(
+            "failed to stat clipboard image file {}: {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(PlatformError::Backend(format!(
+            "clipboard image path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(PlatformError::Backend(format!(
+            "clipboard image file {} ({} bytes) exceeds maximum {max_bytes}",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let file = std::fs::File::open(path).map_err(|err| {
+        PlatformError::Backend(format!(
+            "failed to open clipboard image file {}: {err}",
+            path.display()
+        ))
+    })?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(max_bytes));
+    let cap = (max_bytes as u64).saturating_add(1);
+    file.take(cap).read_to_end(&mut bytes).map_err(|err| {
         PlatformError::Backend(format!(
             "failed to read clipboard image file {}: {err}",
             path.display()
         ))
     })?;
+    if bytes.len() > max_bytes {
+        return Err(PlatformError::Backend(format!(
+            "clipboard image file {} exceeds maximum {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn clipboard_image_from_file(path: &Path) -> Result<Option<ClipboardImage>, PlatformError> {
+    let bytes = read_regular_file_capped(path, MAX_CLIPBOARD_BYTES)?;
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']) {
         let (size, rgba) = crate::decode_png_to_rgba(&bytes)?;
         return Ok(Some(ClipboardImage {
@@ -260,32 +429,108 @@ fn clipboard_image_from_file(path: &Path) -> Result<Option<ClipboardImage>, Plat
     tiff_bytes_to_clipboard_image(&bytes)
 }
 
-fn tiff_data_to_png(
-    data: &objc2_foundation::NSData,
-) -> Result<(Vec<u8>, Option<f64>), PlatformError> {
-    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-    use objc2_foundation::NSDictionary;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let Some(rep) = NSBitmapImageRep::imageRepWithData(data) else {
-        return Err(PlatformError::Backend(
-            "clipboard TIFF could not be decoded".to_string(),
+    fn encode_test_tiff(rgba: &[u8], width: usize, height: usize, dpi: f64) -> Vec<u8> {
+        use objc2_core_foundation::{CFMutableData, CFString};
+        use objc2_core_graphics::{
+            CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImageAlphaInfo,
+            CGImageByteOrderInfo,
+        };
+        use objc2_image_io::{CGImageDestination, kCGImagePropertyDPIHeight};
+
+        let bytes_per_row = width * 4;
+        // SAFETY: `rgba` lives across `CFData::new`, which copies its bytes.
+        let cf_data =
+            unsafe { CFData::new(None, rgba.as_ptr(), rgba.len() as isize) }.expect("CFData::new");
+        let provider = CGDataProvider::with_cf_data(Some(&cf_data)).expect("CGDataProvider");
+        let cs = CGColorSpace::new_device_rgb().expect("CGColorSpace");
+        let bitmap_info =
+            CGBitmapInfo(CGImageAlphaInfo::Last.0 | CGImageByteOrderInfo::Order32Big.0);
+        // SAFETY: `provider` holds `bytes_per_row * height` bytes of RGBA8 pixels.
+        let image = unsafe {
+            CGImage::new(
+                width,
+                height,
+                8,
+                32,
+                bytes_per_row,
+                Some(&cs),
+                bitmap_info,
+                Some(&provider),
+                std::ptr::null(),
+                false,
+                CGColorRenderingIntent::RenderingIntentDefault,
+            )
+        }
+        .expect("CGImage::new");
+        let out = CFMutableData::new(None, 0).expect("CFMutableData");
+        let uti = CFString::from_static_str("public.tiff");
+        // SAFETY: valid ImageIO destination for a single TIFF image.
+        let dest = unsafe { CGImageDestination::with_data(&out, &uti, 1, None) }
+            .expect("CGImageDestination");
+        let dpi_num = CFNumber::new_f64(dpi);
+        // SAFETY: ImageIO DPI keys are immutable static `CFString` constants.
+        let opts = unsafe {
+            CFDictionary::<CFString, CFNumber>::from_slices(
+                &[kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight],
+                &[&dpi_num, &dpi_num],
+            )
+        };
+        // SAFETY: `image` and `opts` match ImageIO expectations.
+        let finalized = unsafe {
+            dest.add_image(&image, Some(opts.as_opaque()));
+            dest.finalize()
+        };
+        assert!(finalized);
+        // SAFETY: `out` is finalized and immutable while copied.
+        unsafe { out.as_bytes_unchecked() }.to_vec()
+    }
+
+    #[test]
+    fn tiff_decoding_and_dpi_scale_run_via_imageio() {
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        ];
+        let tiff_2x = encode_test_tiff(&rgba, 2, 2, 144.0);
+        let scale = tiff_backing_scale_from_bytes(&tiff_2x).expect("2x TIFF DPI");
+        assert!((scale - 2.0).abs() < 0.01, "expected 2.0, got {scale}");
+
+        let decoded = tiff_bytes_to_clipboard_image(&tiff_2x)
+            .expect("decode TIFF")
+            .expect("Some(ClipboardImage)");
+        assert_eq!(decoded.size, PhysicalSize::new(2, 2));
+        assert_eq!(decoded.rgba, rgba);
+        let decoded_scale = decoded.scale_factor.expect("scale_factor");
+        assert!(
+            (decoded_scale - 2.0).abs() < 0.01,
+            "expected 2.0, got {decoded_scale}"
+        );
+
+        let tiff_1x = encode_test_tiff(&rgba, 2, 2, 72.0);
+        let one_x = tiff_backing_scale_from_bytes(&tiff_1x).expect("1x TIFF DPI");
+        assert!((one_x - 1.0).abs() < 0.01, "expected 1.0, got {one_x}");
+    }
+
+    #[test]
+    fn read_regular_file_capped_rejects_dir_and_oversized_file() {
+        let dir = std::env::temp_dir();
+        assert!(read_regular_file_capped(&dir, 1024).is_err());
+
+        let path = dir.join(format!(
+            "apus-clipboard-cap-test-{}.bin",
+            std::process::id()
         ));
-    };
-    let pixels_wide = rep.pixelsWide();
-    let point_width = rep.size().width;
-    let scale_factor = if pixels_wide > 0 && point_width.is_finite() && point_width > 0.0 {
-        let scale = pixels_wide as f64 / point_width;
-        (scale.is_finite() && scale > 0.0).then_some(scale)
-    } else {
-        None
-    };
-    let props = NSDictionary::new();
-    // SAFETY: empty properties dictionary is valid for PNG encoding.
-    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) };
-    let Some(png) = png else {
-        return Err(PlatformError::Backend(
-            "clipboard TIFF could not be converted to PNG".to_string(),
-        ));
-    };
-    Ok((png.to_vec(), scale_factor))
+        std::fs::write(&path, vec![0u8; 64]).expect("write temp file");
+        assert!(read_regular_file_capped(&path, 32).is_err());
+        assert_eq!(
+            read_regular_file_capped(&path, 64)
+                .expect("exact cap")
+                .len(),
+            64
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }

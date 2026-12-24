@@ -11,13 +11,13 @@
 
 use std::ffi::c_char;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter};
-use std::os::fd::FromRawFd;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use apus_core::coords::PhysicalSize;
 use apus_core::ocr::vision_normalized_to_top_left;
@@ -45,13 +45,29 @@ use crate::traits::{BarcodeDetection, OcrBlock, OcrEngine};
 const STDIN_FILENO: i32 = 0;
 const STDOUT_FILENO: i32 = 1;
 const O_WRONLY: i32 = 0x0001;
+const O_NONBLOCK: i32 = 0x0004;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
 const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
 const SIGPIPE: i32 = 13;
 const SIG_IGN: usize = 1;
 
 /// Idle timeout before the isolated `--vision-worker` subprocess exits and
 /// returns Vision/Espresso model memory to macOS.
 const WORKER_IDLE_TIMEOUT_MS: i32 = 25_000;
+
+/// Single end-to-end IPC deadline covering both request writes and response reads.
+const WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Graceful exit wait before sending `SIGKILL` to a Vision worker subprocess.
+const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
+
+/// Bounded wait after `SIGKILL` so shutdown can never block indefinitely.
+const WORKER_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 
 static WORKER_ENABLED: AtomicBool = AtomicBool::new(false);
 static WORKER_CLIENT: OnceLock<Mutex<Option<WorkerHandle>>> = OnceLock::new();
@@ -107,6 +123,7 @@ struct PollFd {
 unsafe extern "C" {
     fn dup(fildes: i32) -> i32;
     fn dup2(fildes: i32, fildes2: i32) -> i32;
+    fn fcntl(fildes: i32, cmd: i32, ...) -> i32;
     fn open(path: *const c_char, oflag: i32, ...) -> i32;
     fn close(fildes: i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
@@ -114,10 +131,186 @@ unsafe extern "C" {
     fn _exit(status: i32) -> !;
 }
 
+fn remaining_timeout_ms(deadline: Instant) -> io::Result<i32> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "vision worker IPC timed out",
+        ));
+    }
+    let ms = rem.as_millis();
+    if ms == 0 {
+        Ok(1)
+    } else {
+        Ok(ms.min(i32::MAX as u128) as i32)
+    }
+}
+
+fn poll_fd(fd: i32, events: i16, deadline: Instant) -> io::Result<i16> {
+    loop {
+        let timeout_ms = remaining_timeout_ms(deadline)?;
+        let mut pfd = PollFd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `PollFd` struct for `nfds = 1`.
+        let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            return Ok(pfd.revents);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "vision worker IPC timed out",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn set_nonblocking(fd: i32, nonblocking: bool) -> io::Result<()> {
+    // SAFETY: `F_GETFL` takes no extra arguments on a valid open fd.
+    let flags = unsafe { fcntl(fd, F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let next = if nonblocking {
+        flags | O_NONBLOCK
+    } else {
+        flags & !O_NONBLOCK
+    };
+    if next == flags {
+        return Ok(());
+    }
+    // SAFETY: `F_SETFL` accepts the integer flags bitmask retrieved from `F_GETFL`.
+    let rc = unsafe { fcntl(fd, F_SETFL, next) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Write adapter that enforces a shared `Instant` deadline via `poll(POLLOUT)`.
+struct DeadlineWriter<'a, W> {
+    inner: &'a mut W,
+    deadline: Instant,
+}
+
+impl<'a, W: AsRawFd + Write> DeadlineWriter<'a, W> {
+    fn new(inner: &'a mut W, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+}
+
+impl<W: AsRawFd + Write> Write for DeadlineWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let fd = self.inner.as_raw_fd();
+        loop {
+            let revents = poll_fd(fd, POLLOUT, self.deadline)?;
+            if (revents & POLLNVAL) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "vision worker stdin descriptor is invalid",
+                ));
+            }
+            if (revents & (POLLERR | POLLHUP)) != 0 && (revents & POLLOUT) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "vision worker stdin pipe closed",
+                ));
+            }
+            match self.inner.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        || err.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Read adapter that enforces a shared `Instant` deadline via `poll(POLLIN)`.
+///
+/// Wrapping this inside `BufReader` ensures already-buffered bytes are drained
+/// immediately without polling while every underlying syscall honors `deadline`.
+struct DeadlineReader<R> {
+    inner: R,
+    deadline: Instant,
+}
+
+impl<R> DeadlineReader<R> {
+    fn new(inner: R, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+}
+
+impl<R: AsRawFd + Read> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let fd = self.inner.as_raw_fd();
+        loop {
+            let revents = poll_fd(fd, POLLIN, self.deadline)?;
+            if (revents & POLLNVAL) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "vision worker stdout descriptor is invalid",
+                ));
+            }
+            match self.inner.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        || err.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+fn wait_child_bounded(child: &mut Child, timeout: Duration, poll_interval: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(poll_interval);
+            }
+        }
+    }
+}
+
 struct WorkerHandle {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: BufReader<DeadlineReader<ChildStdout>>,
 }
 
 impl WorkerHandle {
@@ -144,10 +337,15 @@ impl WorkerHandle {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("vision worker missing stdout pipe"))?;
+        set_nonblocking(stdin.as_raw_fd(), true)?;
+        set_nonblocking(stdout.as_raw_fd(), true)?;
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout: BufReader::new(DeadlineReader::new(
+                stdout,
+                Instant::now() + WORKER_REQUEST_TIMEOUT,
+            )),
         })
     }
 
@@ -160,7 +358,10 @@ impl WorkerHandle {
         rgba: &[u8],
         size: PhysicalSize,
     ) -> io::Result<Result<Vec<OcrBlock>, PlatformError>> {
-        write_request(&mut self.stdin, size, rgba)?;
+        let deadline = Instant::now() + WORKER_REQUEST_TIMEOUT;
+        self.stdout.get_mut().set_deadline(deadline);
+        let mut writer = DeadlineWriter::new(&mut self.stdin, deadline);
+        write_request(&mut writer, size, rgba)?;
         read_response(&mut self.stdout)
     }
 
@@ -169,20 +370,31 @@ impl WorkerHandle {
         rgba: &[u8],
         size: PhysicalSize,
     ) -> io::Result<Result<Vec<BarcodeDetection>, PlatformError>> {
-        write_barcode_request(&mut self.stdin, size, rgba)?;
+        let deadline = Instant::now() + WORKER_REQUEST_TIMEOUT;
+        self.stdout.get_mut().set_deadline(deadline);
+        let mut writer = DeadlineWriter::new(&mut self.stdin, deadline);
+        write_barcode_request(&mut writer, size, rgba)?;
         read_barcode_response(&mut self.stdout)
     }
 
     fn shutdown(mut self) {
         drop(self.stdin);
-        for _ in 0..10 {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            }
+        drop(self.stdout);
+        if wait_child_bounded(
+            &mut self.child,
+            WORKER_SHUTDOWN_GRACE,
+            Duration::from_millis(10),
+        ) {
+            return;
         }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !wait_child_bounded(
+            &mut self.child,
+            WORKER_REAP_TIMEOUT,
+            Duration::from_millis(5),
+        ) {
+            tracing::warn!("vision worker did not exit within reap timeout after SIGKILL");
+        }
     }
 }
 
@@ -337,6 +549,20 @@ where
                         "vision worker unavailable ({op_name}): {err}"
                     ))));
                 }
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                    tracing::warn!(
+                        op = op_name,
+                        attempt,
+                        error = %err,
+                        "--vision-worker IPC timed out; terminating hung worker without retry or in-process fallback"
+                    );
+                    if let Some(hung) = slot.take() {
+                        shutdown(hung);
+                    }
+                    return Some(Err(PlatformError::Backend(format!(
+                        "vision worker timed out ({op_name}): {err}"
+                    ))));
+                }
                 Err(err) => {
                     if saw_worker_failure {
                         tracing::warn!(
@@ -381,6 +607,20 @@ where
                     }
                     return Some(Err(PlatformError::Backend(format!(
                         "vision worker protocol error ({op_name}): {err}"
+                    ))));
+                }
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                    tracing::warn!(
+                        op = op_name,
+                        attempt,
+                        error = %err,
+                        "--vision-worker IPC timed out; terminating hung worker without retry or in-process fallback"
+                    );
+                    if let Some(hung) = slot.take() {
+                        shutdown(hung);
+                    }
+                    return Some(Err(PlatformError::Backend(format!(
+                        "vision worker timed out ({op_name}): {err}"
                     ))));
                 }
                 Err(err) => {
@@ -975,6 +1215,126 @@ mod tests {
         assert!(matches!(res, Some(Ok(99))));
         assert_eq!(calls, 2);
         assert_eq!(slot, Some(41));
+
+        // 9. Timeout terminates hung worker immediately without retry or fallback.
+        let mut slot: Option<u32> = Some(50);
+        let mut calls = 0;
+        let mut shutdowns = 0;
+        let res: Option<Result<usize, PlatformError>> = run_with_worker_policy(
+            &mut slot,
+            "ocr",
+            || panic!("must not respawn on timeout"),
+            |_| true,
+            |_| shutdowns += 1,
+            |_| {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "ipc timed out"))
+            },
+        );
+        assert!(matches!(res, Some(Err(PlatformError::Backend(_)))));
+        assert_eq!(calls, 1);
+        assert_eq!(shutdowns, 1);
+        assert_eq!(slot, None);
+    }
+
+    fn make_nonblocking_pipe() -> (File, File) {
+        unsafe extern "C" {
+            fn pipe(fds: *mut i32) -> i32;
+        }
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` has space for two `i32` descriptors as required by `pipe(2)`.
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        set_nonblocking(fds[0], true).expect("nonblocking read end");
+        set_nonblocking(fds[1], true).expect("nonblocking write end");
+        // SAFETY: `pipe(2)` succeeded and returned two newly owned descriptors.
+        let read_end = unsafe { File::from_raw_fd(fds[0]) };
+        // SAFETY: `pipe(2)` succeeded and returned two newly owned descriptors.
+        let write_end = unsafe { File::from_raw_fd(fds[1]) };
+        (read_end, write_end)
+    }
+
+    #[test]
+    fn deadline_reader_times_out_on_silent_pipe() {
+        let (read_end, _write_end) = make_nonblocking_pipe();
+        let mut reader = DeadlineReader::new(read_end, Instant::now() + Duration::from_millis(60));
+        let mut buf = [0u8; 8];
+        let started = Instant::now();
+        let err = reader
+            .read(&mut buf)
+            .expect_err("silent pipe must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn deadline_writer_times_out_on_full_pipe() {
+        let (_read_end, mut write_end) = make_nonblocking_pipe();
+        let chunk = [0xABu8; 4096];
+        // Fill the OS pipe buffer until non-blocking write returns WouldBlock.
+        loop {
+            match write_end.write(&chunk) {
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("unexpected error filling pipe: {err}"),
+            }
+        }
+        let mut writer =
+            DeadlineWriter::new(&mut write_end, Instant::now() + Duration::from_millis(60));
+        let started = Instant::now();
+        let err = writer.write(&chunk).expect_err("full pipe must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn deadline_buf_reader_drains_buffered_bytes_before_polling() {
+        let (read_end, mut write_end) = make_nonblocking_pipe();
+        write_end.write_all(b"hello!").expect("seed pipe");
+        let mut buf_reader = BufReader::new(DeadlineReader::new(
+            read_end,
+            Instant::now() + Duration::from_secs(2),
+        ));
+        let mut first = [0u8; 3];
+        buf_reader.read_exact(&mut first).expect("read first chunk");
+        assert_eq!(&first, b"hel");
+
+        // Expire the deadline completely: remaining bytes are already inside
+        // `BufReader`'s buffer so they must still be returned without polling.
+        buf_reader
+            .get_mut()
+            .set_deadline(Instant::now() - Duration::from_secs(1));
+        let mut rest = [0u8; 3];
+        buf_reader
+            .read_exact(&mut rest)
+            .expect("buffered bytes must drain before polling");
+        assert_eq!(&rest, b"lo!");
+    }
+
+    #[test]
+    fn deadline_reader_and_writer_roundtrip_multiple_chunks() {
+        let (read_end, mut write_end) = make_nonblocking_pipe();
+        let mut buf_reader = BufReader::new(DeadlineReader::new(
+            read_end,
+            Instant::now() + Duration::from_secs(2),
+        ));
+        let sender = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut writer = DeadlineWriter::new(&mut write_end, deadline);
+            for part in [
+                b"alpha-".as_slice(),
+                b"beta-".as_slice(),
+                b"gamma".as_slice(),
+            ] {
+                writer.write_all(part).expect("write part");
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+        let mut out = [0u8; 16];
+        buf_reader
+            .read_exact(&mut out)
+            .expect("read stitched message");
+        sender.join().expect("sender thread");
+        assert_eq!(&out, b"alpha-beta-gamma");
     }
 
     #[test]
