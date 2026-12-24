@@ -155,6 +155,19 @@ pub(super) fn reserve_unique_path(dir: &Path, filename: &str, ext: &str) -> Save
     reserve_unique_path_with_limit(dir, filename, ext, MAX_COLLISION_SUFFIX)
 }
 
+fn strip_extension_ignore_ascii_case<'a>(filename: &'a str, ext: &str) -> &'a str {
+    let ext = ext.trim_start_matches('.');
+    if ext.is_empty() {
+        return filename;
+    }
+    if let Some(dot_idx) = filename.rfind('.')
+        && filename[dot_idx + 1..].eq_ignore_ascii_case(ext)
+    {
+        return &filename[..dot_idx];
+    }
+    filename
+}
+
 pub(super) fn reserve_unique_path_with_limit(
     dir: &Path,
     filename: &str,
@@ -162,9 +175,7 @@ pub(super) fn reserve_unique_path_with_limit(
     max_suffix: u32,
 ) -> SavePathReservation {
     let ext = ext.trim_start_matches('.');
-    let stem = filename
-        .strip_suffix(&format!(".{ext}"))
-        .unwrap_or(filename);
+    let stem = strip_extension_ignore_ascii_case(filename, ext);
 
     let mut set = in_flight_save_paths()
         .lock()
@@ -744,6 +755,22 @@ mod tests {
         )
         .expect_err("unresolved oversized webp must be rejected");
         assert!(err.contains("fallback format"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_save_path_strips_extension_case_insensitively() {
+        let dir = std::env::temp_dir().join(format!(
+            "apus-case-ext-{}-{}",
+            std::process::id(),
+            current_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("shot.PNG"), b"existing").expect("seed uppercase PNG");
+
+        let next = unique_save_path(&dir, "shot.PNG", "png");
+        assert_eq!(next, dir.join("shot-2.png"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

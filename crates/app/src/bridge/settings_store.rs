@@ -52,6 +52,33 @@ fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 
 type PersistWaiter = (u64, mpsc::SyncSender<Result<(), String>>);
 
+/// Resets `writer_active` and fails pending waiters if the writer thread panics.
+struct WriterPanicGuard {
+    active: Arc<AtomicBool>,
+    waiters: Arc<Mutex<Vec<PersistWaiter>>>,
+    clean_exit: bool,
+}
+
+impl Drop for WriterPanicGuard {
+    fn drop(&mut self) {
+        if self.clean_exit {
+            return;
+        }
+        let pending = {
+            let mut guard = self
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pending = std::mem::take(&mut *guard);
+            self.active.store(false, Ordering::Release);
+            pending
+        };
+        for (_, tx) in pending {
+            let _ = tx.send(Err("settings writer panicked".to_string()));
+        }
+    }
+}
+
 /// Thread-safe, disk-backed settings container shared across overlay, Smart Pin,
 /// scroll, recording, and Preferences views.
 #[derive(Clone)]
@@ -163,23 +190,25 @@ impl SharedSettings {
             }
             Err(_) => return (self.get(), None),
         };
-        let my_rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         let Some(path) = &self.path else {
+            self.revision.fetch_add(1, Ordering::SeqCst);
             return (updated, None);
         };
         let (tx, rx) = mpsc::sync_channel(1);
-        {
+        // Hold `waiters` across revision bump, waiter push, and active CAS so a
+        // running writer cannot observe `latest == my_rev` before `tx` is queued.
+        let should_spawn = {
             let mut guard = self
                 .waiters
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let my_rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
             guard.push((my_rev, tx));
-        }
-        if self
-            .writer_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+            self.writer_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        if should_spawn {
             let inner = Arc::clone(&self.inner);
             let latest = Arc::clone(&self.revision);
             let active = Arc::clone(&self.writer_active);
@@ -188,6 +217,11 @@ impl SharedSettings {
             let waiters = Arc::clone(&self.waiters);
             let path = path.clone();
             std::thread::spawn(move || {
+                let mut panic_guard = WriterPanicGuard {
+                    active: Arc::clone(&active),
+                    waiters: Arc::clone(&waiters),
+                    clean_exit: false,
+                };
                 let _guard = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -221,7 +255,7 @@ impl SharedSettings {
                             }
                         }
                     };
-                    let ready: Vec<mpsc::SyncSender<Result<(), String>>> = {
+                    let (ready, finished) = {
                         let mut guard = waiters
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -234,20 +268,18 @@ impl SharedSettings {
                                 idx += 1;
                             }
                         }
-                        ready
+                        let finished = latest.load(Ordering::SeqCst) == target_rev;
+                        if finished {
+                            active.store(false, Ordering::Release);
+                            panic_guard.clean_exit = true;
+                        }
+                        (ready, finished)
                     };
                     for tx in ready {
                         let _ = tx.send(outcome.clone());
                     }
-                    if latest.load(Ordering::SeqCst) == target_rev {
-                        active.store(false, Ordering::Release);
-                        if latest.load(Ordering::SeqCst) == target_rev
-                            || active
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_err()
-                        {
-                            break;
-                        }
+                    if finished {
+                        break;
                     }
                 }
             });
@@ -392,6 +424,43 @@ mod tests {
         assert!(
             started.elapsed() >= Duration::from_millis(300),
             "slow write (>250ms) must still deliver failure notification"
+        );
+    }
+
+    #[test]
+    fn writer_panic_releases_waiters_and_allows_subsequent_persist() {
+        let store = SharedSettings {
+            inner: Arc::new(RwLock::new(AppSettings::default())),
+            path: Some(PathBuf::from("/tmp/apus-panic-settings-test.conf")),
+            revision: Arc::default(),
+            writer_active: Arc::default(),
+            write_lock: Arc::default(),
+            persist_error: Arc::new(Mutex::new(None)),
+            waiters: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let (_, rx1) = store.update_with_writer(
+            |s| s.diagnostics_enabled = true,
+            |_path, _contents| panic!("simulated writer panic"),
+        );
+        let first = rx1
+            .expect("receiver for panicking write")
+            .recv_timeout(Duration::from_secs(2))
+            .expect("panicking writer must unblock waiter instead of hanging");
+        assert!(
+            first.is_err(),
+            "expected error from panicking writer, got {first:?}"
+        );
+
+        let (_, rx2) =
+            store.update_with_writer(|s| s.diagnostics_enabled = false, |_path, _contents| Ok(()));
+        let second = rx2
+            .expect("receiver for recovery write")
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer_active must reset after panic so recovery write completes");
+        assert!(
+            second.is_ok(),
+            "expected recovery write to succeed, got {second:?}"
         );
     }
 }

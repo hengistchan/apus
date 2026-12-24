@@ -565,7 +565,7 @@ fn build_capturing_controls(bridge: AppBridge, state: ScrollHudState) -> AnyElem
                         })
                     })
                     .focus_visible(|s| {
-                        s.border_color(move || {
+                        s.border_1().border_color(move || {
                             SurfaceTheme::hsla(
                                 SurfaceTheme::resolve(theme_pref_sig.get()).hairline_active,
                             )
@@ -701,7 +701,7 @@ fn hud_icon_btn(
             s.bg(move || SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).press_bg))
         })
         .focus_visible(|s| {
-            s.border_color(move || {
+            s.border_1().border_color(move || {
                 SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hairline_active)
             })
         })
@@ -742,7 +742,7 @@ fn hud_primary_btn(
             })
         })
         .focus_visible(|s| {
-            s.border_color(move || {
+            s.border_1().border_color(move || {
                 SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).hairline_active)
             })
         })
