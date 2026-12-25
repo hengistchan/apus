@@ -67,6 +67,11 @@ impl AppBridge {
         frames
     }
 
+    /// Active display frames in NSH/CoreGraphics top-left logical coordinates.
+    pub(crate) fn pin_display_bounds(&self) -> Vec<LogicalRect> {
+        self.active_display_bounds()
+    }
+
     fn active_display_bounds(&self) -> Vec<LogicalRect> {
         let mut rects: Vec<LogicalRect> = if try_os().is_some() {
             untracked(|| {
