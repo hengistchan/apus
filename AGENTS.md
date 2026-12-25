@@ -39,6 +39,8 @@ Apus/
 ├── scripts/                    # macOS .app bundling & packaging scripts
 └── crates/
     ├── core/                   # apus-core: pure Rust domain logic + Criterion benches (benches/)
+    │   └── src/
+    │       └── scroll/         # bands.rs, align.rs, overlay.rs, mod.rs, tests.rs
     ├── platform/               # apus-platform: OS trait abstractions & backends
     │   └── src/
     │       ├── lib.rs          # Trait definitions & platform-agnostic DTOs
@@ -198,3 +200,28 @@ cargo tree -p apus-core
 cargo tree -p apus-platform
 # Must NOT contain: nsh-, gpui
 ```
+
+---
+
+## 6. Module Size, Reuse & Anti-Bloat Discipline
+
+Keep modules readable, cohesive, and free of duplicated hot paths or speculative layering:
+
+1. **Production-vs-Test Separation**:
+   - Keep inline `#[cfg(test)]` modules compact so production code stays easy to scan.
+   - When an inline test module exceeds roughly **300 lines**, move it to a sibling `tests.rs` wired with `#[cfg(test)] mod tests;`.
+
+2. **Cohesive File Splitting**:
+   - Split production files along real responsibility boundaries — not arbitrary LOC quotas — when a file grows past roughly **900–1,000 production lines** and mixes distinct concerns (e.g., recording `session` vs. `guide` vs. `hud`, recorder writer `pause` vs. `audio_meter` vs. `writer`, or `ocr_subprocess` vs. the Vision engine).
+   - Preserve public exports, visibility, and runtime behavior during splits; keep `mod.rs` files thin (module declarations, re-exports, and top-level wiring).
+
+3. **Rule of Three & Zero Duplicate Hot Paths**:
+   - Share reusable and performance-critical logic in a single owner module and **delete all old copies in the same PR** — e.g., image kernels (separable Lanczos-3), window-scoped async helpers (`spawn_if_live`), and URL/save-format helpers.
+   - Do **not** introduce speculative trait layers, dependency-injection frameworks, or single-caller abstractions.
+
+4. **Heuristic Threshold Discipline**:
+   - In statistical and perceptual engines (scroll alignment, GIF quantization, Smart Snap window filtering), avoid piling coupled magic constants across call sites.
+   - Derive related thresholds from documented base constants, and pair any threshold change with structured telemetry/diagnostics plus a parameterized scenario quality matrix (e.g., GIF Oklab ΔE / PSNR / neutral-gray parity; scroll dark/light, short-viewport, and AA-jitter cases).
+
+5. **Single-Goal PRs**:
+   - Keep pure deduplication, cohesive module splits, and behavior/algorithm changes in separate focused commits or PRs so diffs remain easy to review and bisect.
