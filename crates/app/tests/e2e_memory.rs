@@ -971,7 +971,7 @@ fn e2e_memory_flow_c_scroll_capture_30_frames_stitch_review_close()
     while Instant::now() < deadline {
         app.settle();
         sampler.sample();
-        if app.shows("30") && app.shows("id:scroll-hud-preview-image") {
+        if app.shows("id:scroll-hud-preview-image") && app.shows("id:scroll-hud-resolution") {
             break;
         }
         std::thread::sleep(Duration::from_millis(40));

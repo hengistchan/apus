@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use apus_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState};
-use apus_core::pin::PinState;
+use apus_core::pin::{PinState, home_display_for_pin, pin_left_home, retain_zoomed_pin_on_home};
 use apus_core::settings::{ImageExportFormat, ResolvedLanguage};
 use apus_platform::BarcodeDetection;
 use nsh_core::desktop::{WindowAttributes, WindowFrame, WindowPointerEvents};
@@ -93,12 +93,20 @@ pub(crate) struct PinController {
     pub(crate) last_zoom_bounds: Signal<Option<LogicalRect>>,
     pub(crate) zoom_log_seq: Signal<u64>,
     pub(crate) last_origin: Signal<Option<LogicalPoint>>,
+    pub(crate) home_display: Signal<Option<LogicalRect>>,
     pub(crate) drag_log_seq: Signal<u64>,
 }
 
 impl PinController {
     pub(crate) fn new(entry: &PinEntry, bridge: AppBridge, window_ref: WindowRef) -> Self {
         let initial_size = entry.state.current_size();
+        let initial_rect = LogicalRect::new(
+            entry.origin.x,
+            entry.origin.y,
+            initial_size.width,
+            initial_size.height,
+        );
+        let initial_home = home_display_for_pin(initial_rect, &bridge.pin_display_bounds());
         Self {
             owner: Owner::current(),
             pin_id: entry.id,
@@ -127,6 +135,7 @@ impl PinController {
             last_zoom_bounds: signal(None),
             zoom_log_seq: signal(0),
             last_origin: signal(Some(entry.origin)),
+            home_display: signal(initial_home),
             drag_log_seq: signal(0),
         }
     }
@@ -236,12 +245,38 @@ impl PinController {
                     f64::from(b.size.height.0),
                 )
             })
+        })
+        .or_else(|| {
+            self.last_origin.get_untracked().map(|origin| {
+                let size = self.live_size.get_untracked();
+                LogicalRect::new(origin.x, origin.y, size.width, size.height)
+            })
         });
 
         if let Some(prev) = base_bounds {
             let target = match anchor {
                 Some(pt) => next.anchored_bounds_from(prev, pt),
                 None => next.centered_bounds_from(prev),
+            };
+            let displays = self.bridge.pin_display_bounds();
+            let home = self
+                .home_display
+                .get_untracked()
+                .filter(|saved| {
+                    displays.iter().any(|d| {
+                        (d.x - saved.x).abs() <= 1.0
+                            && (d.y - saved.y).abs() <= 1.0
+                            && (d.width - saved.width).abs() <= 1.0
+                            && (d.height - saved.height).abs() <= 1.0
+                    })
+                })
+                .or_else(|| home_display_for_pin(prev, &displays));
+            if home.is_some() {
+                self.home_display.set(home);
+            }
+            let target = match home {
+                Some(home_rect) => retain_zoomed_pin_on_home(home_rect, target, &displays),
+                None => target,
             };
             self.last_zoom_bounds.set(Some(target));
             self.window_ref.set_bounds(WindowFrame {
@@ -290,6 +325,28 @@ impl PinController {
         if !self.owner.is_live() {
             return;
         }
+        let zoom_in_flight = self
+            .zoom_in_flight_until
+            .get_untracked()
+            .is_some_and(|until| Instant::now() < until);
+        let displays = self.bridge.pin_display_bounds();
+        if zoom_in_flight
+            && let Some(intended) = self.last_zoom_bounds.get_untracked()
+            && let Some(home) = self
+                .home_display
+                .get_untracked()
+                .or_else(|| home_display_for_pin(intended, &displays))
+            && pin_left_home(home, bounds, &displays)
+        {
+            self.window_ref.set_bounds(WindowFrame {
+                x: Some(px(intended.x as f32)),
+                y: Some(px(intended.y as f32)),
+                width: Some(px(intended.width as f32)),
+                height: Some(px(intended.height as f32)),
+                animated: Some(false),
+            });
+            return;
+        }
         self.sync_from_layout(bounds.width, bounds.height);
         let new_origin = LogicalPoint::new(bounds.x, bounds.y);
         let moved = self.last_origin.get_untracked().is_some_and(|prev| {
@@ -297,6 +354,9 @@ impl PinController {
         });
         if moved {
             self.last_origin.set(Some(new_origin));
+            if !zoom_in_flight && let Some(next_home) = home_display_for_pin(bounds, &displays) {
+                self.home_display.set(Some(next_home));
+            }
             let next_seq = self.drag_log_seq.get_untracked().wrapping_add(1);
             self.drag_log_seq.set(next_seq);
             let seq_sig = self.drag_log_seq;

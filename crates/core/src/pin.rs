@@ -435,6 +435,190 @@ pub fn fit_scroll_pin_size(logical_w: f64, logical_h: f64, max_height: f64) -> L
     )
 }
 
+/// Keeps a zoomed Smart Pin anchored to the display that owned it before the
+/// zoom, keeping the entire window inside `home` when it fits and extending
+/// away from neighboring displays when an enlarged pin exceeds `home`.
+///
+/// macOS AppKit assigns windows to the screen with the largest overlap area
+/// (not top-left origin) and runs `constrainFrameRect:toScreen:` during
+/// `setFrame`. Keeping the full rect inside `home` (or pushing any overflow
+/// away from adjacent displays) prevents tall scroll pins from jumping screens.
+#[must_use]
+pub fn retain_zoomed_pin_on_display(
+    previous: LogicalRect,
+    zoomed: LogicalRect,
+    displays: &[LogicalRect],
+) -> LogicalRect {
+    let Some(home) = home_display_for_pin(previous, displays) else {
+        return zoomed;
+    };
+    retain_zoomed_pin_on_home(home, zoomed, displays)
+}
+
+/// Retains `zoomed` on an already-known `home` display, accounting for
+/// neighboring displays in `displays` so macOS never flips the window onto an
+/// adjacent screen.
+#[must_use]
+pub fn retain_zoomed_pin_on_home(
+    home: LogicalRect,
+    zoomed: LogicalRect,
+    displays: &[LogicalRect],
+) -> LogicalRect {
+    if !zoomed.x.is_finite()
+        || !zoomed.y.is_finite()
+        || !zoomed.width.is_finite()
+        || !zoomed.height.is_finite()
+    {
+        return zoomed;
+    }
+
+    let (neighbor_left, neighbor_right, neighbor_above, neighbor_below) =
+        adjacent_displays(home, displays);
+    let x = clamp_axis_to_home(
+        zoomed.x,
+        zoomed.width,
+        home.x,
+        home.width,
+        neighbor_left,
+        neighbor_right,
+    );
+    let y = clamp_axis_to_home(
+        zoomed.y,
+        zoomed.height,
+        home.y,
+        home.height,
+        neighbor_above,
+        neighbor_below,
+    );
+    LogicalRect::new(x, y, zoomed.width, zoomed.height)
+}
+
+fn clamp_axis_to_home(
+    pos: f64,
+    len: f64,
+    home_min: f64,
+    home_len: f64,
+    has_neg_neighbor: bool,
+    has_pos_neighbor: bool,
+) -> f64 {
+    let home_max = home_min + home_len;
+    if len <= home_len {
+        return pos.clamp(home_min, home_max - len);
+    }
+    // Overflowing axis: push overflow away from the neighboring display so
+    // `overlap_area(pin, neighbor) == 0` and macOS keeps the pin on `home`.
+    match (has_neg_neighbor, has_pos_neighbor) {
+        (true, false) => home_min,
+        (false, true) => home_max - len,
+        _ => {
+            const ORIGIN_MARGIN: f64 = 48.0;
+            let max_origin = (home_max - ORIGIN_MARGIN).max(home_min);
+            pos.clamp(home_min, max_origin)
+        }
+    }
+}
+
+fn adjacent_displays(home: LogicalRect, displays: &[LogicalRect]) -> (bool, bool, bool, bool) {
+    const EPS: f64 = 1.0;
+    let mut left = false;
+    let mut right = false;
+    let mut above = false;
+    let mut below = false;
+    let h_x2 = home.x + home.width;
+    let h_y2 = home.y + home.height;
+
+    for &d in displays {
+        if (d.x - home.x).abs() <= EPS
+            && (d.y - home.y).abs() <= EPS
+            && (d.width - home.width).abs() <= EPS
+            && (d.height - home.height).abs() <= EPS
+        {
+            continue;
+        }
+        let d_x2 = d.x + d.width;
+        let d_y2 = d.y + d.height;
+        let overlaps_y = d.y < h_y2 - EPS && d_y2 > home.y + EPS;
+        let overlaps_x = d.x < h_x2 - EPS && d_x2 > home.x + EPS;
+        if overlaps_y {
+            if d_x2 <= home.x + EPS {
+                left = true;
+            } else if d.x >= h_x2 - EPS {
+                right = true;
+            }
+        }
+        if overlaps_x {
+            if d_y2 <= home.y + EPS {
+                above = true;
+            } else if d.y >= h_y2 - EPS {
+                below = true;
+            }
+        }
+    }
+    (left, right, above, below)
+}
+
+/// Returns `true` when `current`'s origin has left the display that owned `previous`,
+/// or when another display now has strictly more overlap than that home display.
+#[must_use]
+pub fn pin_left_home_display(
+    previous: LogicalRect,
+    current: LogicalRect,
+    displays: &[LogicalRect],
+) -> bool {
+    let Some(home) = home_display_for_pin(previous, displays) else {
+        return false;
+    };
+    pin_left_home(home, current, displays)
+}
+
+/// Returns `true` when `current` has left its tracked `home` display (either
+/// it no longer overlaps `home`, or another display now covers more of it).
+#[must_use]
+pub fn pin_left_home(home: LogicalRect, current: LogicalRect, displays: &[LogicalRect]) -> bool {
+    let home_overlap = overlap_area(current, home);
+    if home_overlap <= 1.0 {
+        return true;
+    }
+    displays
+        .iter()
+        .copied()
+        .any(|d| !same_rect(d, home) && overlap_area(current, d) > home_overlap + 1.0)
+}
+
+fn same_rect(a: LogicalRect, b: LogicalRect) -> bool {
+    (a.x - b.x).abs() <= 1.0
+        && (a.y - b.y).abs() <= 1.0
+        && (a.width - b.width).abs() <= 1.0
+        && (a.height - b.height).abs() <= 1.0
+}
+
+/// Returns the display in `displays` that owns `pin` (preferring the display
+/// containing `pin`'s center, falling back to maximum overlap area).
+#[must_use]
+pub fn home_display_for_pin(pin: LogicalRect, displays: &[LogicalRect]) -> Option<LogicalRect> {
+    let center = LogicalPoint::new(pin.x + pin.width * 0.5, pin.y + pin.height * 0.5);
+    if let Some(home) = displays
+        .iter()
+        .copied()
+        .find(|display| display.contains_point(center))
+    {
+        return Some(home);
+    }
+    displays.iter().copied().max_by(|a, b| {
+        overlap_area(pin, *a)
+            .partial_cmp(&overlap_area(pin, *b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+fn overlap_area(a: LogicalRect, b: LogicalRect) -> f64 {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = (a.x + a.width).min(b.x + b.width);
+    let y2 = (a.y + a.height).min(b.y + b.height);
+    (x2 - x1).max(0.0) * (y2 - y1).max(0.0)
+}
+
 /// Clamps a candidate Smart Pin origin (in AppKit or top-left global screen
 /// coordinates — both are axis-aligned) against the set of active display
 /// frames so at least `min_visible_margin` points of the pin remain reachable
@@ -638,6 +822,69 @@ mod tests {
             clamp_pin_origin_to_displays(LogicalPoint::new(100.0, -1500.0), size, &displays, 48.0);
         assert_eq!(off_top.x, 100.0);
         assert_eq!(off_top.y, -1080.0 + 48.0 - 200.0);
+    }
+
+    #[test]
+    fn zooming_a_tall_pin_keeps_its_origin_on_the_same_display() {
+        let primary = LogicalRect::new(0.0, 0.0, 1512.0, 982.0);
+        let secondary_above = LogicalRect::new(-219.0, -1080.0, 1920.0, 1080.0);
+        let displays = [primary, secondary_above];
+
+        let mut pin = PinState::new(LogicalSize::new(72.0, 720.0));
+        let prev = LogicalRect::new(200.0, 40.0, 72.0, 720.0);
+        pin.zoom_by_factor(2.0);
+        let raw = pin.centered_bounds_from(prev);
+        assert!(
+            raw.y < 0.0,
+            "centered zoom of a tall pin currently pushes the origin onto the display above"
+        );
+
+        let kept = retain_zoomed_pin_on_display(prev, raw, &displays);
+        assert!(
+            primary.contains_point(LogicalPoint::new(kept.x, kept.y)),
+            "zoomed tall pin origin stayed on the display above: {kept:?}"
+        );
+        // Overflow extends downward away from the display above so 0px spills upward.
+        assert_eq!(kept.y, primary.y);
+        assert_eq!(overlap_area(kept, secondary_above), 0.0);
+        assert_eq!(kept.width, raw.width);
+        assert_eq!(kept.height, raw.height);
+
+        // When the zoomed pin still fits on the home display, clamp the full rect inside it.
+        let modest = LogicalRect::new(200.0, 150.0, 90.0, 900.0);
+        let kept_modest = retain_zoomed_pin_on_display(prev, modest, &displays);
+        assert_eq!(kept_modest.y, 82.0);
+        assert!(kept_modest.y + kept_modest.height <= primary.y + primary.height);
+
+        // On the TOP display, an overflowing zoom extends upward (0px on primary below),
+        // and `pin_left_home` accepts that upward overflow without flagging a display jump.
+        let prev_top = LogicalRect::new(300.0, -900.0, 120.0, 720.0);
+        assert_eq!(
+            home_display_for_pin(prev_top, &displays),
+            Some(secondary_above)
+        );
+        let raw_top = LogicalRect::new(300.0, -1200.0, 240.0, 1600.0);
+        let kept_top = retain_zoomed_pin_on_home(secondary_above, raw_top, &displays);
+        assert_eq!(
+            kept_top.y + kept_top.height,
+            secondary_above.y + secondary_above.height
+        );
+        assert_eq!(overlap_area(kept_top, primary), 0.0);
+        assert!(!pin_left_home(secondary_above, kept_top, &displays));
+
+        // Side-by-side seam clamping keeps the pin completely inside its home display.
+        let left = LogicalRect::new(0.0, 0.0, 1512.0, 982.0);
+        let right = LogicalRect::new(1512.0, 0.0, 1920.0, 1080.0);
+        let side_by_side = [left, right];
+        let near_seam = LogicalRect::new(1380.0, 100.0, 300.0, 400.0);
+        let kept_left = retain_zoomed_pin_on_home(left, near_seam, &side_by_side);
+        assert_eq!(kept_left.x + kept_left.width, left.x + left.width);
+        assert_eq!(overlap_area(kept_left, right), 0.0);
+
+        let jumped = LogicalRect::new(200.0, -900.0, 144.0, 1440.0);
+        assert!(pin_left_home_display(prev, jumped, &displays));
+        assert!(pin_left_home(primary, jumped, &displays));
+        assert!(!pin_left_home(primary, kept, &displays));
     }
 
     #[test]

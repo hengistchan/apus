@@ -672,3 +672,498 @@ fn periodic_document_scroll_appends_exact_step_rows_at_common_widths() {
         assert_periodic_document_scroll_appends_exact_steps(width);
     }
 }
+
+/// Builds a dark chat UI page resembling a real Electron/AI chat viewport:
+/// solid dark background, repeated short status headers (like `已执行 1m >`),
+/// distinct message text bands, and a thin right-aligned rounded bubble.
+fn synthetic_dark_chat_page(w: u32, h: u32) -> Vec<u8> {
+    let mut buf = vec![0_u8; w as usize * h as usize * 4];
+    for px in buf.as_chunks_mut::<4>().0 {
+        px[0] = 18;
+        px[1] = 18;
+        px[2] = 20;
+        px[3] = 255;
+    }
+
+    let draw_rect = |buf: &mut [u8], x0: u32, y0: u32, x1: u32, y1: u32, rgb: [u8; 3]| {
+        for y in y0..y1.min(h) {
+            for x in x0..x1.min(w) {
+                let idx = (y as usize * w as usize + x as usize) * 4;
+                buf[idx] = rgb[0];
+                buf[idx + 1] = rgb[1];
+                buf[idx + 2] = rgb[2];
+                buf[idx + 3] = 255;
+            }
+        }
+    };
+
+    // Repeated thin header line (identical pixels at multiple Y positions).
+    let draw_repeated_header = |buf: &mut [u8], top: u32| {
+        for dy in 0..16_u32 {
+            let y = top + dy;
+            if y >= h {
+                break;
+            }
+            for x in 24..148_u32.min(w) {
+                if (x / 6 + dy / 4) % 2 == 0 {
+                    let idx = (y as usize * w as usize + x as usize) * 4;
+                    buf[idx] = 155;
+                    buf[idx + 1] = 155;
+                    buf[idx + 2] = 160;
+                }
+            }
+        }
+    };
+
+    // Place 4 identical header lines spaced 240px apart.
+    for top in [24_u32, 264, 504, 744] {
+        draw_repeated_header(&mut buf, top);
+    }
+
+    // Distinct text lines between headers.
+    for &(line_y, seed, len) in &[
+        (78_u32, 11_u32, 620_u32),
+        (114, 29, 480),
+        (150, 47, 540),
+        (318, 67, 700),
+        (354, 83, 420),
+        (558, 101, 660),
+        (594, 127, 510),
+        (798, 149, 590),
+        (834, 173, 460),
+    ] {
+        for dy in 0..18_u32 {
+            let y = line_y + dy;
+            if y >= h {
+                break;
+            }
+            for x in 28..(28 + len).min(w) {
+                if ((x + seed * 7 + dy * 3) % 19) < 11 {
+                    let idx = (y as usize * w as usize + x as usize) * 4;
+                    buf[idx] = 225;
+                    buf[idx + 1] = 226;
+                    buf[idx + 2] = 230;
+                }
+            }
+        }
+    }
+
+    // Right-aligned dark bubble with a thin 2px border between headers 1 and 2.
+    let bx0 = w.saturating_sub(140);
+    let bx1 = w.saturating_sub(20);
+    draw_rect(&mut buf, bx0, 186, bx1, 238, [34, 34, 38]);
+    draw_rect(&mut buf, bx0, 186, bx1, 188, [72, 72, 78]);
+    draw_rect(&mut buf, bx0, 236, bx1, 238, [72, 72, 78]);
+    draw_rect(&mut buf, bx0, 186, bx0 + 2, 238, [72, 72, 78]);
+    draw_rect(&mut buf, bx1 - 2, 186, bx1, 238, [72, 72, 78]);
+    // Short glyph block inside the bubble.
+    draw_rect(&mut buf, bx0 + 50, 204, bx0 + 70, 222, [230, 230, 234]);
+
+    buf
+}
+
+#[test]
+fn short_dark_chat_viewport_with_repeated_headers_stitches_pixel_exact() {
+    let w = 1184_u32;
+    let frame_h = 320_u32;
+    let doc_h = 960_u32;
+    let doc = synthetic_dark_chat_page(w, doc_h);
+    let mut stitcher = ScrollStitcher::new(&slice_frame(&doc, w, 0, frame_h));
+
+    for step_y in [64_u32, 128, 192, 256, 320, 384, 448, 512, 576, 640] {
+        let frame = slice_frame(&doc, w, step_y, frame_h);
+        let outcome = stitcher.append_frame(&frame);
+        assert_eq!(
+            outcome,
+            ScrollAppendOutcome::Stitched {
+                added_rows: 64,
+                total_height: frame_h + step_y,
+            },
+            "dark chat step y={step_y} must stitch exact 64 rows, got {outcome:?}"
+        );
+    }
+
+    let out = stitcher.into_image();
+    assert_eq!(out.size, PhysicalSize::new(w, doc_h));
+    assert_eq!(out.rgba, doc);
+}
+
+#[test]
+fn dark_chat_tiny_sparse_overlap_with_repeated_header_is_rejected() {
+    let w = 1184_u32;
+    let frame_h = 320_u32;
+    let doc = synthetic_dark_chat_page(w, 1000);
+
+    // Frame 0 ends just after repeated header #1 (top=24, bottom=40), and we
+    // craft frame 1 so its top aligns a DIFFERENT repeated header (#2 at 264)
+    // inside a tiny 42px overlap while all surrounding rows are flat dark or
+    // mismatched.
+    let f0 = slice_frame(&doc, w, 0, frame_h);
+    let mut f1 = slice_frame(&doc, w, 240, frame_h);
+    // Wipe rows below the repeated header inside the overlap so only the
+    // single repeated line agrees.
+    let row_bytes = w as usize * 4;
+    for y in 42..frame_h {
+        for x in 0..w {
+            let idx = y as usize * row_bytes + x as usize * 4;
+            if y % 36 < 6 && x > 40 && x < 520 {
+                f1.rgba[idx] = 210;
+                f1.rgba[idx + 1] = 210;
+                f1.rgba[idx + 2] = 215;
+            } else {
+                f1.rgba[idx] = 18;
+                f1.rgba[idx + 1] = 18;
+                f1.rgba[idx + 2] = 20;
+            }
+        }
+    }
+
+    let mut stitcher = ScrollStitcher::new(&f0);
+    let outcome = stitcher.append_frame(&f1);
+    assert_eq!(
+        outcome,
+        ScrollAppendOutcome::Mismatch,
+        "tiny sparse overlap matching only a repeated header must be rejected, got {outcome:?}"
+    );
+}
+
+#[test]
+fn blank_margin_with_single_divider_is_not_locked_as_sticky_footer() {
+    let w = 400_u32;
+    let fh = 320_u32;
+    let doc = synthetic_document_page(w, 800);
+
+    let make_frame = |y_off: u32| -> RgbaImageData {
+        let mut f = slice_frame(&doc, w, y_off, fh);
+        let row_bytes = w as usize * 4;
+        // Solid dark 24px bottom margin with a single 1px high-contrast divider.
+        for y in (fh - 24)..fh {
+            for x in 0..w {
+                let idx = y as usize * row_bytes + x as usize * 4;
+                let v = if y == fh - 24 && (x % 8 < 4) { 240 } else { 18 };
+                f.rgba[idx] = v;
+                f.rgba[idx + 1] = v;
+                f.rgba[idx + 2] = v;
+                f.rgba[idx + 3] = 255;
+            }
+        }
+        f
+    };
+
+    let mut stitcher = ScrollStitcher::new(&make_frame(0));
+    assert!(matches!(
+        stitcher.append_frame(&make_frame(80)),
+        ScrollAppendOutcome::Stitched { .. }
+    ));
+    assert_eq!(
+        stitcher.trailing_footer_rows, 0,
+        "blank margin with a single 1px divider must not lock a sticky footer"
+    );
+}
+
+#[test]
+fn short_viewport_upward_scroll_across_dark_gap_never_stalls() {
+    let w = 1152_u32;
+    let fh = 182_u32;
+    let doc_h = 620_u32;
+    let mut doc = vec![0_u8; w as usize * doc_h as usize * 4];
+    for px in doc.as_chunks_mut::<4>().0 {
+        px[0] = 16;
+        px[1] = 17;
+        px[2] = 20;
+        px[3] = 255;
+    }
+
+    // Text blocks separated by a large 72px blank dark gap at the top (so
+    // consecutive frames share solid dark rows across the top 1/3 of the
+    // 182px viewport).
+    for &(line_y, seed, len) in &[
+        (36_u32, 7_u32, 420_u32),
+        (140, 19, 680), // ~72px dark gap between 54 and 140
+        (190, 31, 520),
+        (232, 43, 760),
+        (274, 59, 610),
+        (316, 71, 640),
+        (358, 83, 500),
+        (400, 97, 720),
+        (442, 113, 540),
+        (484, 127, 680),
+        (526, 139, 590),
+    ] {
+        for dy in 0..18_u32 {
+            let y = line_y + dy;
+            if y >= doc_h {
+                break;
+            }
+            for x in 28..(28 + len).min(w) {
+                if ((x + seed * 5 + dy * 3) % 17) < 10 {
+                    let idx = (y as usize * w as usize + x as usize) * 4;
+                    doc[idx] = 228;
+                    doc[idx + 1] = 229;
+                    doc[idx + 2] = 232;
+                }
+            }
+        }
+    }
+
+    // Start partway down and scroll UP in 60px steps right through the dark gap.
+    let mut stitcher = ScrollStitcher::new(&slice_frame(&doc, w, 300, fh));
+    for y_off in [240_u32, 180, 120, 60, 0] {
+        let outcome = stitcher.append_frame(&slice_frame(&doc, w, y_off, fh));
+        assert_eq!(
+            outcome,
+            ScrollAppendOutcome::Stitched {
+                added_rows: 60,
+                total_height: fh + (300 - y_off),
+            },
+            "upward scroll at y={y_off} must not stall across dark gaps, got {outcome:?}"
+        );
+    }
+
+    let out = stitcher.into_image();
+    assert_eq!(out.size, PhysicalSize::new(w, 482));
+    assert_eq!(out.rgba, doc[..(482 * w as usize * 4)]);
+}
+
+fn stamp_floating_button(frame: &mut RgbaImageData, cx: u32, cy: u32, radius: u32) {
+    let w = frame.size.width;
+    let h = frame.size.height;
+    for y in cy.saturating_sub(radius)..=(cy + radius).min(h.saturating_sub(1)) {
+        for x in cx.saturating_sub(radius)..=(cx + radius).min(w.saturating_sub(1)) {
+            let dx = x as i32 - cx as i32;
+            let dy = y as i32 - cy as i32;
+            if dx * dx + dy * dy <= (radius * radius) as i32 {
+                let idx = ((y * w + x) * 4) as usize;
+                frame.rgba[idx] = 220;
+                frame.rgba[idx + 1] = 220;
+                frame.rgba[idx + 2] = 225;
+                frame.rgba[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_frame_floating_overlay_is_healed_with_real_underlying_pixels() {
+    let w = 240_u32;
+    let frame_h = 260_u32;
+    let page_h = 900_u32;
+    // Coprime moduli keep rows unique across the full 900px page so an overlay
+    // never interacts with mod-251 synthetic wrap-around.
+    let mut tall = Vec::with_capacity(w as usize * page_h as usize * 4);
+    for y in 0..page_h {
+        let r = ((y * 7) % 251) as u8;
+        let g = ((y * 13 + 40) % 241) as u8;
+        let b = ((y * 19 + 90) % 239) as u8;
+        for x in 0..w {
+            let dx = (x % 17) as u8;
+            tall.extend_from_slice(&[r.wrapping_add(dx), g, b, 255]);
+        }
+    }
+    let overlay_x = w / 2;
+    let overlay_y = frame_h / 2;
+    let radius = 10_u32;
+    let step = 48_u32;
+
+    let mut first = slice_frame(&tall, w, 0, frame_h);
+    stamp_floating_button(&mut first, overlay_x, overlay_y, radius);
+    let mut stitcher = ScrollStitcher::new(&first);
+
+    let mut offset = 0_u32;
+    while offset + step + frame_h <= page_h {
+        offset += step;
+        let mut next = slice_frame(&tall, w, offset, frame_h);
+        stamp_floating_button(&mut next, overlay_x, overlay_y, radius);
+        let outcome = stitcher.append_frame(&next);
+        assert!(
+            matches!(outcome, ScrollAppendOutcome::Stitched { .. }),
+            "floating button must not break alignment at offset {offset}, got {outcome:?}"
+        );
+    }
+
+    let diag = stitcher.diagnostics();
+    assert!(
+        diag.confirmed_overlays >= 1,
+        "expected persistent floating overlay to be detected, got {diag:?}"
+    );
+    assert!(
+        diag.healed_patches >= 1,
+        "expected occluded canvas rows to be healed from later frames, got {diag:?}"
+    );
+
+    let out = stitcher.into_image();
+    // Every region that scrolled out from behind the floating button (including
+    // warm-up frames `offset = 48, 96` retroactively healed once confirmed) must
+    // match the authentic underlying page bytes pixel-for-pixel (zero streaking,
+    // zero repeated button stamps). Rows inside frame 0 that were never visible
+    // unoccluded (`y < 144`) stay untouched instead of being smeared.
+    let healed_start = 144_u32;
+    let final_button_top = offset + overlay_y - radius - 8;
+    let mut first_diff = None;
+    for y in healed_start..final_button_top {
+        for x in 0..w {
+            let i = (y as usize * w as usize + x as usize) * 4;
+            if out.rgba[i..i + 4] != tall[i..i + 4] {
+                first_diff = Some((
+                    x,
+                    y,
+                    [out.rgba[i], out.rgba[i + 1], out.rgba[i + 2]],
+                    [tall[i], tall[i + 1], tall[i + 2]],
+                ));
+                break;
+            }
+        }
+        if first_diff.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        first_diff, None,
+        "scrolled-past floating overlay rows must be healed with exact underlying pixels (diag={diag:?}, final_button_top={final_button_top})"
+    );
+}
+
+#[test]
+fn dark_chat_text_never_triggers_false_floating_overlay_or_streaking() {
+    let w = 1184_u32;
+    let fh = 320_u32;
+    let doc = synthetic_dark_chat_page(w, 960);
+    let mut stitcher = ScrollStitcher::new(&slice_frame(&doc, w, 0, fh));
+
+    for step_y in [
+        48_u32, 96, 144, 192, 240, 288, 336, 384, 432, 480, 528, 576, 624,
+    ] {
+        let outcome = stitcher.append_frame(&slice_frame(&doc, w, step_y, fh));
+        assert!(
+            matches!(outcome, ScrollAppendOutcome::Stitched { .. }),
+            "dark chat step {step_y} failed: {outcome:?} ({:?})",
+            stitcher.last_reason()
+        );
+    }
+
+    let diag = stitcher.diagnostics();
+    assert_eq!(
+        diag.confirmed_overlays, 0,
+        "scrolling dark chat text must never trigger floating overlay detection: {diag:?}"
+    );
+    assert_eq!(diag.healed_patches, 0);
+    let out = stitcher.into_image();
+    assert_eq!(out.rgba, doc[..(out.size.height as usize * w as usize * 4)]);
+}
+
+fn add_aa_jitter(frame: &mut RgbaImageData, amount: i16) {
+    for (i, ch) in frame.rgba.iter_mut().enumerate() {
+        if i % 4 == 3 {
+            continue;
+        }
+        let delta = ((i % 5) as i16 - 2).clamp(-amount, amount);
+        *ch = (i16::from(*ch) + delta).clamp(0, 255) as u8;
+    }
+}
+
+#[test]
+fn scenario_matrix_covers_content_sizes_directions_and_aa_jitter() {
+    // 1. Dark chat across multiple heights and widths (steady downward + reverse upward).
+    for &(w, fh, step) in &[
+        (320_u32, 160_u32, 40_u32),
+        (1152, 182, 48),
+        (1184, 320, 64),
+        (1280, 800, 160),
+    ] {
+        let doc_h = (fh + step * 5).max(960);
+        let doc = synthetic_dark_chat_page(w, doc_h);
+        let mut st = ScrollStitcher::new(&slice_frame(&doc, w, 0, fh));
+        let mut y = 0_u32;
+        while y + step + fh <= doc_h {
+            y += step;
+            let mut next = slice_frame(&doc, w, y, fh);
+            if y.is_multiple_of(step * 2) {
+                add_aa_jitter(&mut next, 2);
+            }
+            let out = st.append_frame(&next);
+            assert_eq!(
+                out,
+                ScrollAppendOutcome::Stitched {
+                    added_rows: step,
+                    total_height: fh + y,
+                },
+                "matrix dark_chat ({w}x{fh}, step={step}) at y={y} failed: {:?} ({:?})",
+                out,
+                st.last_reason()
+            );
+        }
+        assert_eq!(st.size(), PhysicalSize::new(w, fh + y));
+        // Bounce back inside [0, y] -> NoScroll (InsideCapturedRange).
+        let back = slice_frame(&doc, w, y.saturating_sub(step), fh);
+        assert_eq!(st.append_frame(&back), ScrollAppendOutcome::NoScroll);
+        assert_eq!(
+            st.diagnostics().last_reason,
+            ScrollRejectReason::InsideCapturedRange
+        );
+    }
+
+    // 2. Light periodic document across widths with upward traversal past origin.
+    for &(w, fh, step) in &[
+        (400_u32, 320_u32, 80_u32),
+        (1280, 640, 120),
+        (2560, 480, 120),
+    ] {
+        let doc_h = 1600_u32;
+        let doc = synthetic_document_page(w, doc_h);
+        let start_y = step * 3;
+        let mut st = ScrollStitcher::new(&slice_frame(&doc, w, start_y, fh));
+        for y in [start_y + step, start_y + step * 2] {
+            let out = st.append_frame(&slice_frame(&doc, w, y, fh));
+            assert_eq!(
+                out,
+                ScrollAppendOutcome::Stitched {
+                    added_rows: step,
+                    total_height: fh + (y - start_y),
+                },
+                "matrix light_doc down ({w}x{fh}) at y={y}: {out:?}"
+            );
+        }
+        // Traverse back through [start_y, start_y + 2*step] and past origin.
+        for y in [start_y + step, start_y] {
+            assert_eq!(
+                st.append_frame(&slice_frame(&doc, w, y, fh)),
+                ScrollAppendOutcome::NoScroll
+            );
+        }
+        let above = start_y - step;
+        let out = st.append_frame(&slice_frame(&doc, w, above, fh));
+        assert_eq!(
+            out,
+            ScrollAppendOutcome::Stitched {
+                added_rows: step,
+                total_height: fh + step * 3,
+            },
+            "matrix light_doc up past origin ({w}x{fh}): {out:?}"
+        );
+        let diag = st.diagnostics();
+        assert!(diag.direction_flips >= 1);
+    }
+}
+
+#[test]
+fn diagnostics_report_structured_reject_reasons() {
+    let doc = synthetic_document_page(400, 800);
+    let f0 = slice_frame(&doc, 400, 0, 300);
+    let mut st = ScrollStitcher::new(&f0);
+
+    assert_eq!(st.append_frame(&f0), ScrollAppendOutcome::NoScroll);
+    assert_eq!(st.last_reason(), ScrollRejectReason::Stationary);
+
+    let wrong_size = slice_frame(&doc, 400, 0, 200);
+    assert_eq!(st.append_frame(&wrong_size), ScrollAppendOutcome::Mismatch);
+    assert_eq!(st.last_reason(), ScrollRejectReason::InvalidFrame);
+
+    let slow = slice_frame(&doc, 400, 6, 300);
+    assert_eq!(st.append_frame(&slow), ScrollAppendOutcome::NoScroll);
+    assert_eq!(st.last_reason(), ScrollRejectReason::SubThreshold);
+
+    let diag = st.diagnostics();
+    assert_eq!(diag.stitched_frames, 1);
+    assert_eq!(diag.no_scroll_frames, 2);
+    assert_eq!(diag.mismatch_frames, 1);
+}

@@ -1,17 +1,24 @@
 //! Pure-Rust incremental vertical scroll-capture frame aligner and stitcher.
 //!
-//! Combines three mechanisms in pure Rust:
-//! 1. **Dynamic-region masking** (`align.rs`): excludes static sidebars and
-//!    sticky headers/footers detected at `dy = 0`.
-//! 2. **Coarse-to-fine alignment + ZNCC verification** (`align.rs`): fast 1D
-//!    row-signature search followed by 2D RGB MAD, exact candidate re-score, and
-//!    Zero-Mean Normalized Cross-Correlation (`ZNCC >= 0.85`).
-//! 3. **Viewport tracking & invariant-safe splicing** (`mod.rs`): maintains
+//! Combines four modular subsystems in pure Rust:
+//! 1. **Box-averaged multi-band signatures** (`bands.rs`): encodes each frame
+//!    into 16 horizontal bands `(R, G, B, horizontal_grad)`, filtering static
+//!    sidebars and separating alignment exclusion bands from sticky chrome.
+//! 2. **Three-stage velocity-seeded alignment** (`align.rs`): spaced
+//!    local-minima coarse search, native-pixel refinement, and orthogonal
+//!    verification (`MAE`, foreground `MAE`, outlier rows, texture, `ZNCC`)
+//!    with explicit [`ScrollRejectReason`] reporting.
+//! 3. **Multi-frame floating-overlay healer** (`overlay.rs`): detects compact
+//!    viewport-fixed controls only after persistence across multiple scrolled
+//!    frames and backfills occluded canvas rows with authentic pixels from
+//!    unoccluded frames (never horizontal smearing).
+//! 4. **Viewport tracking & invariant-safe splicing** (`mod.rs`): maintains
 //!    `cursor_y` inside `[min_y, max_y]` so bounce-back or reverse scrolling
-//!    never duplicates strips, and holds any detected sticky footer separately
-//!    with an exact row-count invariant across consecutive scrolls.
+//!    never duplicates strips, and exposes [`ScrollDiagnostics`] telemetry.
 
 mod align;
+mod bands;
+mod overlay;
 #[cfg(test)]
 mod tests;
 
@@ -22,9 +29,11 @@ use crate::coords::PhysicalSize;
 use crate::image::RgbaImageData;
 
 use self::align::{
-    AlignCtx, ZERO_SCROLL_MAD, align_bidirectional, align_one_way, detect_dynamic_region,
-    has_small_shift_match, zero_shift_mad,
+    AlignCtx, ZERO_SCROLL_MAE, align_bidirectional, align_one_way, has_small_shift_match,
+    zero_shift_mae,
 };
+use self::bands::{BandFrame, analyze_motion_region};
+use self::overlay::FloatingOverlayTracker;
 
 /// Maximum stitched physical height (`32,768` px) to bound memory usage during
 /// long scrolling captures (~150 MB at 1200px width).
@@ -50,6 +59,81 @@ pub enum ScrollAppendOutcome {
     Mismatch,
 }
 
+/// Structured reason describing why the most recent frame did (or did not)
+/// stitch onto the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollRejectReason {
+    /// Frame was stitched successfully.
+    #[default]
+    None,
+    /// Frame had incompatible dimensions or truncated pixel data.
+    InvalidFrame,
+    /// Frame was virtually identical to the current viewport.
+    Stationary,
+    /// Frame matched inside the already-captured `[min_y, max_y]` range.
+    InsideCapturedRange,
+    /// Frame moved less than the minimum stitch threshold (`16px`).
+    SubThreshold,
+    /// Canvas reached [`MAX_SCROLL_HEIGHT_PX`].
+    MaxHeightReached,
+    /// No coarse/native candidate cleared the absolute + relative error bounds.
+    NoCandidate,
+    /// Candidate overlap was too small or too sparse to trust.
+    InsufficientOverlap,
+    /// Textured (foreground) rows disagreed past the allowed tolerance.
+    HighForegroundError,
+    /// Too many textured rows exceeded the outlier error threshold.
+    TooManyOutlierRows,
+    /// Overlap lacked sufficient vertical texture energy.
+    LowTexture,
+    /// Zero-Mean Normalized Cross-Correlation fell below threshold.
+    LowCorrelation,
+}
+
+impl ScrollRejectReason {
+    /// Compact static label for structured logs and telemetry.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::InvalidFrame => "invalid_frame",
+            Self::Stationary => "stationary",
+            Self::InsideCapturedRange => "inside_range",
+            Self::SubThreshold => "sub_threshold",
+            Self::MaxHeightReached => "max_height",
+            Self::NoCandidate => "no_candidate",
+            Self::InsufficientOverlap => "insufficient_overlap",
+            Self::HighForegroundError => "high_fg_error",
+            Self::TooManyOutlierRows => "too_many_outliers",
+            Self::LowTexture => "low_texture",
+            Self::LowCorrelation => "low_correlation",
+        }
+    }
+}
+
+/// Cumulative session diagnostics emitted by [`ScrollStitcher::diagnostics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrollDiagnostics {
+    /// Total stitched frames (including the initial seed frame).
+    pub stitched_frames: usize,
+    /// Frames classified as `NoScroll`.
+    pub no_scroll_frames: usize,
+    /// Frames classified as `Mismatch`.
+    pub mismatch_frames: usize,
+    /// Number of times scroll direction reversed.
+    pub direction_flips: usize,
+    /// Number of currently confirmed floating viewport overlays.
+    pub confirmed_overlays: usize,
+    /// Number of occluded canvas regions healed with real pixels from another frame.
+    pub healed_patches: usize,
+    /// Locked sticky header height (`0` if none).
+    pub sticky_header_h: u32,
+    /// Locked sticky footer height (`0` if none).
+    pub sticky_footer_h: u32,
+    /// Most recent outcome reason.
+    pub last_reason: ScrollRejectReason,
+}
+
 /// Most recently extended edge of the stitched canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum StitchEdge {
@@ -64,7 +148,6 @@ enum StitchEdge {
 /// Stores newly revealed strips in a [`VecDeque`] so both downward appends and
 /// upward prepends run in `O(delta_rows)` with zero copying of previously
 /// captured strips.
-#[derive(Debug, Clone)]
 pub struct ScrollStitcher {
     width: u32,
     frame_height: u32,
@@ -88,12 +171,25 @@ pub struct ScrollStitcher {
     max_y: i64,
     /// Most recently aligned frame at `cursor_y`.
     last_frame: Arc<Vec<u8>>,
+    /// Cached multi-band signature for `last_frame`.
+    last_bands: Arc<BandFrame>,
     /// Frame at `min_y`.
     top_frame: Arc<Vec<u8>>,
+    /// Cached multi-band signature for `top_frame`.
+    top_bands: Arc<BandFrame>,
     /// Frame at `max_y`.
     bottom_frame: Arc<Vec<u8>>,
+    /// Cached multi-band signature for `bottom_frame`.
+    bottom_bands: Arc<BandFrame>,
+    /// Last confirmed signed displacement (`delta_y`) for velocity-seeded search.
+    last_delta_y: Option<i64>,
+    /// Multi-frame persistent floating-overlay detector and cross-frame healer.
+    overlay_tracker: FloatingOverlayTracker,
     frame_count: usize,
+    no_scroll_count: usize,
     mismatch_count: usize,
+    direction_flips: usize,
+    last_reason: ScrollRejectReason,
     last_stitch_edge: StitchEdge,
 }
 
@@ -104,6 +200,11 @@ impl ScrollStitcher {
         let mut strips = VecDeque::with_capacity(64);
         strips.push_back(first_frame.rgba.clone());
         let initial_frame = Arc::new(first_frame.rgba.clone());
+        let initial_bands = Arc::new(BandFrame::from_rgba(
+            &first_frame.rgba,
+            first_frame.size.width,
+            first_frame.size.height,
+        ));
         Self {
             width: first_frame.size.width,
             frame_height: first_frame.size.height,
@@ -117,10 +218,22 @@ impl ScrollStitcher {
             min_y: 0,
             max_y: 0,
             last_frame: Arc::clone(&initial_frame),
+            last_bands: Arc::clone(&initial_bands),
             top_frame: Arc::clone(&initial_frame),
+            top_bands: Arc::clone(&initial_bands),
             bottom_frame: initial_frame,
+            bottom_bands: initial_bands,
+            last_delta_y: None,
+            overlay_tracker: FloatingOverlayTracker::new(
+                first_frame.size.width,
+                first_frame.size.height,
+                0,
+            ),
             frame_count: 1,
+            no_scroll_count: 0,
             mismatch_count: 0,
+            direction_flips: 0,
+            last_reason: ScrollRejectReason::None,
             last_stitch_edge: StitchEdge::Bottom,
         }
     }
@@ -135,6 +248,28 @@ impl ScrollStitcher {
     #[must_use]
     pub const fn mismatch_count(&self) -> usize {
         self.mismatch_count
+    }
+
+    /// Returns the structured reason associated with the last `append_frame` call.
+    #[must_use]
+    pub const fn last_reason(&self) -> ScrollRejectReason {
+        self.last_reason
+    }
+
+    /// Returns a snapshot of cumulative session diagnostics.
+    #[must_use]
+    pub fn diagnostics(&self) -> ScrollDiagnostics {
+        ScrollDiagnostics {
+            stitched_frames: self.frame_count,
+            no_scroll_frames: self.no_scroll_count,
+            mismatch_frames: self.mismatch_count,
+            direction_flips: self.direction_flips,
+            confirmed_overlays: self.overlay_tracker.confirmed_count(),
+            healed_patches: self.overlay_tracker.healed_count,
+            sticky_header_h: self.leading_header_rows,
+            sticky_footer_h: self.trailing_footer_rows,
+            last_reason: self.last_reason,
+        }
     }
 
     /// Returns `true` if the most recent stitched extension was at the top edge
@@ -690,6 +825,8 @@ impl ScrollStitcher {
             || self.frame_height < 16
             || next.rgba.len() < expected_len
         {
+            self.last_reason = ScrollRejectReason::InvalidFrame;
+            self.mismatch_count += 1;
             return ScrollAppendOutcome::Mismatch;
         }
 
@@ -699,23 +836,28 @@ impl ScrollStitcher {
             .min(fallback_max_dy)
             .max(4.min(fallback_max_dy));
 
+        // Encode `next` once into its box-averaged multi-band signature.
+        let next_bands = Arc::new(BandFrame::from_rgba(&next.rgba, w, h));
+
         // 1. Fast stationary check against current viewport `last_frame`.
-        let region_last = detect_dynamic_region(&self.last_frame, &next.rgba, w, h);
-        // Reject tiny localized patches (blinking caret, hover tooltip, spinner).
-        if region_last.changed_row_ratio < 0.08 {
-            return ScrollAppendOutcome::NoScroll;
+        let region_last = analyze_motion_region(
+            &self.last_frame,
+            &next.rgba,
+            &self.last_bands,
+            &next_bands,
+            w,
+            h,
+        );
+        if region_last.changed_row_ratio < 0.06 {
+            return self.record_no_scroll(ScrollRejectReason::Stationary);
         }
-        let zero_mad_last = zero_shift_mad(&self.last_frame, &next.rgba, w, &region_last);
-        if zero_mad_last < ZERO_SCROLL_MAD {
-            return ScrollAppendOutcome::NoScroll;
+        let zero_mae_last = zero_shift_mae(&self.last_frame, &next.rgba, w, &region_last);
+        if zero_mae_last < ZERO_SCROLL_MAE {
+            return self.record_no_scroll(ScrollRejectReason::Stationary);
         }
 
-        // Bound `max_dy` by actual usable alignment height so fast upward or
-        // downward scrolls use the full non-sticky region instead of stopping
-        // artificially at 75% (or failing with 0 overlap on sticky-header pages).
         let max_dy_last = region_last
-            .y_end
-            .saturating_sub(region_last.y_start)
+            .usable_height()
             .saturating_sub(12)
             .min((h * 9) / 10)
             .max(min_dy);
@@ -723,114 +865,221 @@ impl ScrollStitcher {
         let ctx_last = AlignCtx {
             prev: &self.last_frame,
             next: &next.rgba,
+            prev_bands: &self.last_bands,
+            next_bands: &next_bands,
             width: w,
-            frame_h: h,
             region: &region_last,
-            zero_mad: zero_mad_last,
+            zero_mae: zero_mae_last,
         };
 
-        // 2. Primary alignment: track continuous motion relative to `last_frame`
-        //    in both directions so bounce-back / reverse scrolling updates
-        //    `cursor_y` smoothly without ever duplicating strips.
-        if let Some((delta_y, _mad)) = align_bidirectional(&ctx_last, min_dy, max_dy_last) {
-            let new_y = self.cursor_y + delta_y;
-            self.cursor_y = new_y;
-            copy_arc_into(&mut self.last_frame, &next.rgba);
+        // 2. Primary alignment: velocity-seeded bidirectional multi-band search.
+        let primary_err =
+            match align_bidirectional(&ctx_last, min_dy, max_dy_last, self.last_delta_y) {
+                Ok(matched) => {
+                    let delta_y = matched.delta_y;
+                    if let Some(prev_dy) = self.last_delta_y
+                        && prev_dy.signum() != delta_y.signum()
+                    {
+                        self.direction_flips += 1;
+                    }
+                    self.last_delta_y = Some(delta_y);
 
-            if new_y > self.max_y {
-                let add = (new_y - self.max_y) as u32;
-                let footer_h = region_last.sticky_footer_h;
-                return self.commit_downward(&next.rgba, add, new_y, footer_h);
-            }
-            if new_y < self.min_y {
-                let add = (self.min_y - new_y) as u32;
-                let header_h = region_last.sticky_header_h;
-                return self.commit_upward(&next.rgba, add, new_y, header_h);
-            }
-            return ScrollAppendOutcome::NoScroll;
-        }
+                    let new_y = self.cursor_y + delta_y;
+                    self.cursor_y = new_y;
 
-        // 3. Sub-threshold slow scroll check: wait for motion to accumulate
-        //    relative to `last_frame` instead of reporting Mismatch.
+                    self.overlay_tracker
+                        .observe(&self.last_frame, &next.rgba, delta_y, new_y);
+                    copy_arc_into(&mut self.last_frame, &next.rgba);
+                    self.last_bands = Arc::clone(&next_bands);
+
+                    let outcome = if new_y > self.max_y {
+                        let add = (new_y - self.max_y) as u32;
+                        let footer_h = region_last.sticky_footer_h;
+                        self.commit_downward(&next.rgba, add, new_y, footer_h)
+                    } else if new_y < self.min_y {
+                        let add = (self.min_y - new_y) as u32;
+                        let header_h = region_last.sticky_header_h;
+                        self.commit_upward(&next.rgba, add, new_y, header_h)
+                    } else {
+                        self.record_no_scroll(ScrollRejectReason::InsideCapturedRange)
+                    };
+                    self.apply_overlay_heals(&next.rgba, new_y);
+                    return outcome;
+                }
+                Err(reason) => reason,
+            };
+
+        // 3. Sub-threshold slow scroll check: accumulate instead of Mismatch.
         if min_dy > 4 && has_small_shift_match(&ctx_last, min_dy) {
-            return ScrollAppendOutcome::NoScroll;
+            return self.record_no_scroll(ScrollRejectReason::SubThreshold);
         }
 
-        // 4. Fallback to boundary frames (`bottom_frame` / `top_frame`) when
-        //    `cursor_y` is not at that boundary (e.g. jumping back to an edge
-        //    or recovering after a skipped frame).
+        // 4. Historical relocalization against boundary frames (`bottom_frame` /
+        //    `top_frame`) when `cursor_y` is not at that boundary.
         let mut best_boundary: Option<(bool, u32, f64, u32)> = None;
 
         if self.cursor_y != self.max_y {
-            let region_bot = detect_dynamic_region(&self.bottom_frame, &next.rgba, w, h);
-            let zero_mad_bot = zero_shift_mad(&self.bottom_frame, &next.rgba, w, &region_bot);
-            if zero_mad_bot < ZERO_SCROLL_MAD {
+            let region_bot = analyze_motion_region(
+                &self.bottom_frame,
+                &next.rgba,
+                &self.bottom_bands,
+                &next_bands,
+                w,
+                h,
+            );
+            let zero_mae_bot = zero_shift_mae(&self.bottom_frame, &next.rgba, w, &region_bot);
+            if zero_mae_bot < ZERO_SCROLL_MAE {
                 self.cursor_y = self.max_y;
                 self.last_frame = Arc::clone(&self.bottom_frame);
-                return ScrollAppendOutcome::NoScroll;
+                self.last_bands = Arc::clone(&self.bottom_bands);
+                return self.record_no_scroll(ScrollRejectReason::InsideCapturedRange);
             }
             let max_dy_bot = region_bot
-                .y_end
-                .saturating_sub(region_bot.y_start)
+                .usable_height()
                 .saturating_sub(12)
                 .min((h * 9) / 10)
                 .max(min_dy);
             let ctx_bot = AlignCtx {
                 prev: &self.bottom_frame,
                 next: &next.rgba,
+                prev_bands: &self.bottom_bands,
+                next_bands: &next_bands,
                 width: w,
-                frame_h: h,
                 region: &region_bot,
-                zero_mad: zero_mad_bot,
+                zero_mae: zero_mae_bot,
             };
-            if let Some((dy, mad)) = align_one_way(&ctx_bot, min_dy, max_dy_bot) {
-                best_boundary = Some((true, dy, mad, region_bot.sticky_footer_h));
+            if let Ok((dy, mae)) = align_one_way(&ctx_bot, min_dy, max_dy_bot, None) {
+                best_boundary = Some((true, dy, mae, region_bot.sticky_footer_h));
             }
         }
 
         if self.cursor_y != self.min_y {
-            let region_top = detect_dynamic_region(&self.top_frame, &next.rgba, w, h);
-            let zero_mad_top = zero_shift_mad(&self.top_frame, &next.rgba, w, &region_top);
-            if zero_mad_top < ZERO_SCROLL_MAD {
+            let region_top = analyze_motion_region(
+                &self.top_frame,
+                &next.rgba,
+                &self.top_bands,
+                &next_bands,
+                w,
+                h,
+            );
+            let zero_mae_top = zero_shift_mae(&self.top_frame, &next.rgba, w, &region_top);
+            if zero_mae_top < ZERO_SCROLL_MAE {
                 self.cursor_y = self.min_y;
                 self.last_frame = Arc::clone(&self.top_frame);
-                return ScrollAppendOutcome::NoScroll;
+                self.last_bands = Arc::clone(&self.top_bands);
+                return self.record_no_scroll(ScrollRejectReason::InsideCapturedRange);
             }
             let max_dy_top = region_top
-                .y_end
-                .saturating_sub(region_top.y_start)
+                .usable_height()
                 .saturating_sub(12)
                 .min((h * 9) / 10)
                 .max(min_dy);
             let ctx_top = AlignCtx {
                 prev: &next.rgba,
                 next: &self.top_frame,
+                prev_bands: &next_bands,
+                next_bands: &self.top_bands,
                 width: w,
-                frame_h: h,
                 region: &region_top,
-                zero_mad: zero_mad_top,
+                zero_mae: zero_mae_top,
             };
-            if let Some((dy, mad)) = align_one_way(&ctx_top, min_dy, max_dy_top)
-                && best_boundary.is_none_or(|(_, _, prev_mad, _)| mad < prev_mad)
+            if let Ok((dy, mae)) = align_one_way(&ctx_top, min_dy, max_dy_top, None)
+                && best_boundary.is_none_or(|(_, _, prev_mae, _)| mae < prev_mae)
             {
-                best_boundary = Some((false, dy, mad, region_top.sticky_header_h));
+                best_boundary = Some((false, dy, mae, region_top.sticky_header_h));
             }
         }
 
-        if let Some((is_down, dy, _mad, sticky_h)) = best_boundary {
+        if let Some((is_down, dy, _mae, sticky_h)) = best_boundary {
+            let signed_dy = if is_down {
+                i64::from(dy)
+            } else {
+                -i64::from(dy)
+            };
+            let new_y = if is_down {
+                self.max_y + i64::from(dy)
+            } else {
+                self.min_y - i64::from(dy)
+            };
+            self.last_delta_y = Some(signed_dy);
+            let prev_ref: &[u8] = if is_down {
+                &self.bottom_frame
+            } else {
+                &self.top_frame
+            };
+            self.overlay_tracker
+                .observe(prev_ref, &next.rgba, signed_dy, new_y);
             copy_arc_into(&mut self.last_frame, &next.rgba);
-            if is_down {
-                let new_y = self.max_y + i64::from(dy);
-                self.cursor_y = new_y;
-                return self.commit_downward(&next.rgba, dy, new_y, sticky_h);
-            }
-            let new_y = self.min_y - i64::from(dy);
+            self.last_bands = Arc::clone(&next_bands);
             self.cursor_y = new_y;
-            return self.commit_upward(&next.rgba, dy, new_y, sticky_h);
+
+            let outcome = if is_down {
+                self.commit_downward(&next.rgba, dy, new_y, sticky_h)
+            } else {
+                self.commit_upward(&next.rgba, dy, new_y, sticky_h)
+            };
+            self.apply_overlay_heals(&next.rgba, new_y);
+            return outcome;
         }
 
+        self.last_reason = primary_err;
         self.mismatch_count += 1;
         ScrollAppendOutcome::Mismatch
+    }
+
+    #[inline]
+    fn record_no_scroll(&mut self, reason: ScrollRejectReason) -> ScrollAppendOutcome {
+        self.last_reason = reason;
+        self.no_scroll_count += 1;
+        ScrollAppendOutcome::NoScroll
+    }
+
+    /// Backfills previously occluded canvas rows with authentic unoccluded
+    /// pixels from `frame` positioned at `frame_origin_y`.
+    fn apply_overlay_heals(&mut self, frame: &[u8], frame_origin_y: i64) {
+        let heals = self.overlay_tracker.take_heal_spans(frame_origin_y);
+        if heals.is_empty() {
+            return;
+        }
+        let row_bytes = self.width as usize * 4;
+        if row_bytes == 0 {
+            return;
+        }
+        let body_start = self.leading_header_rows as usize;
+        let body_rows = self
+            .strips
+            .iter()
+            .map(|s| s.len() / row_bytes)
+            .sum::<usize>();
+
+        for (canvas_y, x0, x1, vp_y) in heals {
+            let rel = canvas_y - self.min_y;
+            if rel < 0 {
+                continue;
+            }
+            let rel_u = rel as usize;
+            if rel_u < body_start || rel_u >= body_start + body_rows {
+                continue;
+            }
+            let mut target_row = rel_u - body_start;
+            let src_start = vp_y as usize * row_bytes + x0 as usize * 4;
+            let src_end = vp_y as usize * row_bytes + x1 as usize * 4;
+            if src_end > frame.len() || src_start >= src_end {
+                continue;
+            }
+            for strip in &mut self.strips {
+                let s_rows = strip.len() / row_bytes;
+                if target_row < s_rows {
+                    let dst_start = target_row * row_bytes + x0 as usize * 4;
+                    let dst_end = target_row * row_bytes + x1 as usize * 4;
+                    if dst_end <= strip.len() {
+                        strip[dst_start..dst_end].copy_from_slice(&frame[src_start..src_end]);
+                    }
+                    break;
+                }
+                target_row -= s_rows;
+            }
+        }
     }
 
     fn commit_downward(
@@ -842,7 +1091,7 @@ impl ScrollStitcher {
     ) -> ScrollAppendOutcome {
         let remaining = MAX_SCROLL_HEIGHT_PX.saturating_sub(self.total_height);
         if remaining == 0 {
-            return ScrollAppendOutcome::NoScroll;
+            return self.record_no_scroll(ScrollRejectReason::MaxHeightReached);
         }
         let add_rows = requested_rows.min(remaining);
         let row_bytes = self.width as usize * 4;
@@ -901,7 +1150,9 @@ impl ScrollStitcher {
         self.max_y = new_max_y;
         self.last_stitch_edge = StitchEdge::Bottom;
         self.bottom_frame = Arc::clone(&self.last_frame);
+        self.bottom_bands = Arc::clone(&self.last_bands);
         self.frame_count += 1;
+        self.last_reason = ScrollRejectReason::None;
 
         debug_assert_eq!(
             self.leading_header.len()
@@ -925,7 +1176,7 @@ impl ScrollStitcher {
     ) -> ScrollAppendOutcome {
         let remaining = MAX_SCROLL_HEIGHT_PX.saturating_sub(self.total_height);
         if remaining == 0 {
-            return ScrollAppendOutcome::NoScroll;
+            return self.record_no_scroll(ScrollRejectReason::MaxHeightReached);
         }
         let add_rows = requested_rows.min(remaining);
         let row_bytes = self.width as usize * 4;
@@ -973,7 +1224,9 @@ impl ScrollStitcher {
         self.min_y = new_min_y;
         self.last_stitch_edge = StitchEdge::Top;
         self.top_frame = Arc::clone(&self.last_frame);
+        self.top_bands = Arc::clone(&self.last_bands);
         self.frame_count += 1;
+        self.last_reason = ScrollRejectReason::None;
 
         debug_assert_eq!(
             self.leading_header.len()
