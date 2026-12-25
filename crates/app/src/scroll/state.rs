@@ -69,10 +69,19 @@ impl ScrollHudState {
 
     /// Applies an incremental [`ScrollProgress`] snapshot to the reactive HUD signals.
     pub fn apply_progress(&self, progress: ScrollProgress) {
+        if self.phase.get_untracked() == ScrollPhase::Completed {
+            return;
+        }
         batch(|| {
+            let recovered = progress.frames > self.frame_count.get_untracked()
+                || progress.size != self.stitched_size.get_untracked();
             self.stitched_size.set(progress.size);
             self.frame_count.set(progress.frames);
-            self.last_mismatch.set(progress.mismatch);
+            if progress.mismatch {
+                self.last_mismatch.set(true);
+            } else if recovered {
+                self.last_mismatch.set(false);
+            }
             self.last_edge_top.set(progress.edge_top);
             if let Some(preview) = progress.preview {
                 let preview_size = preview.size;

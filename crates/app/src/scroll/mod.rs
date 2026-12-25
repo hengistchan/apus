@@ -31,7 +31,7 @@ use nsh_core::prelude::{
     AnyElement, Cursor, Element, Interactive, IntoElement, KeyEvent, MacOsBackdrop,
     MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, ParentElement, ReadSignal,
     ResizeMode, Signal, Styled, cleanup, computed, dynamic, each, effect, element_ref, image,
-    point, px, scroll, set_interval, signal, size, text, view,
+    point, px, scroll, set_interval, signal, size, text, view, when,
 };
 
 use crate::bridge::{AppBridge, ScrollSession};
@@ -40,9 +40,9 @@ use crate::icons::{
     ICON_CLOSE, ICON_DOWNLOAD, ICON_PAUSE, ICON_PIN, ICON_PLAY, IconMask, stroke_icon,
 };
 use crate::scroll::pipeline::{
-    CARD_GAP, CONTROLS_H, HUD_CHROME_PAD, HUD_OUTER_RADIUS, HUD_WIDTH, PREVIEW_WELL_H, ScrollPhase,
-    ScrollPipeline, compute_preview_presentation, compute_scroll_guide_bounds,
-    compute_scroll_hud_bounds,
+    ACTIONS_H, CARD_GAP, CONTROLS_H, FOOTER_GAP, HUD_CHROME_PAD, HUD_OUTER_RADIUS, HUD_WIDTH,
+    METRICS_H, PREVIEW_WELL_H, ScrollPhase, ScrollPipeline, compute_preview_presentation,
+    compute_scroll_guide_bounds, compute_scroll_hud_bounds,
 };
 use crate::theme::{SurfaceTheme, metrics, reduced_motion_enabled, reduced_transparency_enabled};
 use crate::ui::transparent_1x1_src;
@@ -133,7 +133,9 @@ fn mount_scroll_session(bridge: AppBridge, session: ScrollSession) -> AnyElement
     let reduce_motion = reduced_motion_enabled();
     let tick_counter = std::cell::Cell::new(0_u32);
     drop(set_interval(UI_POLL_INTERVAL, move || {
-        if let Some(progress) = state_poll.pipeline.take_latest_progress() {
+        if state_poll.phase.get_untracked() != ScrollPhase::Completed
+            && let Some(progress) = state_poll.pipeline.take_latest_progress()
+        {
             state_poll.apply_progress(progress);
         }
         if !reduce_motion && state_poll.phase.get_untracked() == ScrollPhase::Capturing {
@@ -234,7 +236,6 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
     let theme_pref_sig = bridge.theme_pref_signal();
     let phase_sig = state.phase;
     let size_sig = state.stitched_size;
-    let frames_sig = state.frame_count;
     let mismatch_sig = state.last_mismatch;
     let edge_top_sig = state.last_edge_top;
     let preview_src_sig = state.preview_src;
@@ -302,6 +303,7 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
         // 1. Live stitched preview well (auto-switches to vertical scroll for tall captures)
         .child(
             view()
+                .relative()
                 .flex_shrink_0()
                 .w_full()
                 .h(px(PREVIEW_WELL_H as f32))
@@ -310,6 +312,7 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                 .justify_center()
                 .rounded(px(metrics::CAPSULE_INNER_RADIUS))
                 .overflow_hidden()
+                .window_drag(false)
                 .bg(move || {
                     SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).bg_subtle)
                 })
@@ -399,7 +402,8 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                             .test_id("scroll-hud-preview-scroll")
                             .window_drag(false)
                             .element_ref(&scroll_ref_well)
-                            .size_full()
+                            .w_full()
+                            .h(px(PREVIEW_WELL_H as f32))
                             .child(
                                 view()
                                     .w_full()
@@ -413,86 +417,136 @@ pub fn scroll_hud_content(bridge: AppBridge, state: ScrollHudState) -> AnyElemen
                     } else {
                         img_el.into_element()
                     }
-                })),
+                }))
+                .child(when(
+                    move || mismatch_sig.get() && phase_sig.get() == ScrollPhase::Capturing,
+                    move || {
+                        view()
+                            .test_id("scroll-hud-too-fast")
+                            .absolute()
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .bottom(px(0.0))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .bg(move || {
+                                SurfaceTheme::hsla(SurfaceTheme::resolve(theme_pref_sig.get()).bg)
+                            })
+                            .child(
+                                text(move || {
+                                    let lang = resolve_language(settings_sig.get().language);
+                                    strings(lang).scroll_too_fast
+                                })
+                                .text_xs()
+                                .text_color(move || SurfaceTheme::hsla(0xF59E0BFF)),
+                            )
+                    },
+                )),
         )
-        // 2. Status / metrics + phase-aware controls row
+        // 2. Metrics row + phase-aware controls
         .child(
             view()
                 .flex_shrink_0()
                 .w_full()
                 .h(px(CONTROLS_H as f32))
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .overflow_hidden()
-                // Left: status dot + metrics / state label (shrinks gracefully without pushing buttons)
+                .flex_col()
+                .gap(px(FOOTER_GAP as f32))
                 .child(
                     view()
-                        .flex_1()
-                        .min_w(px(0.0))
+                        .w_full()
+                        .h(px(METRICS_H as f32))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
-                        .overflow_hidden()
+                        .justify_between()
+                        .gap(px(8.0))
                         .child(
                             view()
-                                .flex_shrink_0()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded_full()
-                                .bg(move || {
-                                    let dot_color = if error_sig.get().is_some() {
-                                        0xF87171FF
-                                    } else {
-                                        match phase_sig.get() {
-                                            ScrollPhase::Capturing => {
-                                                if mismatch_sig.get() {
-                                                    0xF59E0BFF
-                                                } else {
-                                                    0xEF4444FF
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .bg(move || {
+                                            let dot_color = if error_sig.get().is_some() {
+                                                0xF87171FF
+                                            } else {
+                                                match phase_sig.get() {
+                                                    ScrollPhase::Capturing => {
+                                                        if mismatch_sig.get() {
+                                                            0xF59E0BFF
+                                                        } else {
+                                                            0xEF4444FF
+                                                        }
+                                                    }
+                                                    ScrollPhase::Paused => 0xF59E0BFF,
+                                                    ScrollPhase::Completed => 0x34C759FF,
                                                 }
-                                            }
-                                            ScrollPhase::Paused => 0xF59E0BFF,
-                                            ScrollPhase::Completed => 0x34C759FF,
+                                            };
+                                            SurfaceTheme::hsla(dot_color)
+                                        }),
+                                )
+                                .child(
+                                    text(move || {
+                                        let lang = resolve_language(settings_sig.get().language);
+                                        format_status_line(
+                                            lang,
+                                            phase_sig.get(),
+                                            size_sig.get(),
+                                            0,
+                                            mismatch_sig.get(),
+                                            exporting_sig.get(),
+                                            error_sig.get().as_deref(),
+                                        )
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_xs()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_color(move || {
+                                        let theme = SurfaceTheme::resolve(theme_pref_sig.get());
+                                        if error_sig.get().is_some() {
+                                            SurfaceTheme::hsla(0xF87171FF)
+                                        } else {
+                                            SurfaceTheme::hsla(theme.ink_primary)
                                         }
-                                    };
-                                    SurfaceTheme::hsla(dot_color)
-                                }),
+                                    }),
+                                ),
                         )
                         .child(
-                            text(move || {
-                                let lang = resolve_language(settings_sig.get().language);
-                                format_status_line(
-                                    lang,
-                                    phase_sig.get(),
-                                    size_sig.get(),
-                                    frames_sig.get(),
-                                    mismatch_sig.get(),
-                                    exporting_sig.get(),
-                                    error_sig.get().as_deref(),
-                                )
-                            })
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .font_family("Menlo")
-                            .text_xs()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_color(move || {
-                                let theme = SurfaceTheme::resolve(theme_pref_sig.get());
-                                if error_sig.get().is_some() {
-                                    SurfaceTheme::hsla(0xF87171FF)
-                                } else {
-                                    SurfaceTheme::hsla(theme.ink_primary)
-                                }
-                            }),
+                            text(move || format_resolution(size_sig.get()))
+                                .test_id("scroll-hud-resolution")
+                                .flex_shrink_0()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .whitespace_nowrap()
+                                .text_color(move || {
+                                    SurfaceTheme::hsla(
+                                        SurfaceTheme::resolve(theme_pref_sig.get()).ink_muted,
+                                    )
+                                }),
                         ),
                 )
-                // Right: phase-dependent action controls (never compressed or pushed off-screen)
-                .child(build_controls_cluster(bridge, state)),
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(ACTIONS_H as f32))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .child(build_controls_cluster(bridge, state)),
+                ),
         )
         .into_element()
 }
@@ -784,12 +838,20 @@ fn handle_hud_key_down(event: &KeyEvent, bridge: &AppBridge, state: &ScrollHudSt
     }
 }
 
+fn format_resolution(size: PhysicalSize) -> String {
+    if size.width == 0 || size.height == 0 {
+        String::new()
+    } else {
+        format!("{} × {}", size.width, size.height)
+    }
+}
+
 fn format_status_line(
     lang: ResolvedLanguage,
     phase: ScrollPhase,
-    size: PhysicalSize,
-    frames: usize,
-    mismatch: bool,
+    _size: PhysicalSize,
+    _frames: usize,
+    _mismatch: bool,
     exporting: bool,
     error: Option<&str>,
 ) -> String {
@@ -800,20 +862,12 @@ fn format_status_line(
     if exporting {
         return t.rec_saving.to_string();
     }
-    let state_tag = match phase {
+    match phase {
         ScrollPhase::Capturing => capturing_label(lang),
         ScrollPhase::Paused => paused_label(lang),
         ScrollPhase::Completed => completed_label(lang),
-    };
-    if size.width == 0 || size.height == 0 {
-        return state_tag.to_string();
     }
-    let mut s = format!("{state_tag} · {}×{}px · {frames}", size.width, size.height);
-    if mismatch && phase == ScrollPhase::Capturing {
-        s.push_str(" · ");
-        s.push_str(t.scroll_too_fast);
-    }
-    s
+    .to_string()
 }
 
 const fn done_label(lang: ResolvedLanguage) -> &'static str {
@@ -924,25 +978,21 @@ mod tests {
         assert!(f64::from(tall.height) > PREVIEW_WELL_H);
         let tall_aspect = f64::from(tall.width) / f64::from(tall.height);
         assert!((tall_aspect - 600.0 / 9000.0).abs() < 0.01);
+
+        // A moderately tall preview that still fits at readable width must scroll
+        // once width-fitting makes it taller than the well.
+        let medium =
+            compute_preview_presentation(PhysicalSize::new(400, 800), well_w, PREVIEW_WELL_H)
+                .expect("medium presentation");
+        assert!(medium.scrollable);
+        assert!((f64::from(medium.width) - well_w).abs() < 1.0);
+        assert!(f64::from(medium.height) > PREVIEW_WELL_H);
     }
 
     #[test]
-    fn status_line_formats_all_phases_and_mismatch() {
+    fn status_line_formats_phase_without_clipping_metrics_into_the_warning() {
         let sz = PhysicalSize::new(800, 2400);
         let cap = format_status_line(
-            ResolvedLanguage::En,
-            ScrollPhase::Capturing,
-            sz,
-            5,
-            false,
-            false,
-            None,
-        );
-        assert!(cap.contains("Scrolling"));
-        assert!(cap.contains("800×2400px"));
-        assert!(cap.contains("5"));
-
-        let fast = format_status_line(
             ResolvedLanguage::En,
             ScrollPhase::Capturing,
             sz,
@@ -951,7 +1001,10 @@ mod tests {
             false,
             None,
         );
-        assert!(fast.contains("Scroll slower"));
+        assert_eq!(cap, "Scrolling");
+        assert!(!cap.contains("Scroll slower"));
+        assert!(!cap.contains("800"));
+        assert_eq!(format_resolution(sz), "800 × 2400");
 
         let done = format_status_line(
             ResolvedLanguage::En,
@@ -962,7 +1015,7 @@ mod tests {
             false,
             None,
         );
-        assert!(done.contains("Ready"));
+        assert_eq!(done, "Ready");
     }
 
     struct HeadlessScrollHudFixture;
@@ -1002,10 +1055,13 @@ mod tests {
                 HeadlessScrollHudFixture,
             >()))?;
 
-        app.wait_for("Scrolling · 64×128px · 3")?;
+        app.wait_for("Scrolling")?;
+        app.wait_for("id:scroll-hud-resolution")?;
+        app.wait_for("64 × 128")?;
         app.wait_for("Done")?;
         app.press("Done")?;
-        app.wait_for("Ready · 64×128px · 1")?;
+        app.wait_for("Ready")?;
+        app.wait_for("64 × 128")?;
         app.wait_for("Copy")?;
         Ok(())
     }
@@ -1048,9 +1104,173 @@ mod tests {
             >()))?;
 
         app.wait_for("id:scroll-hud-preview-scroll")?;
+        app.wait_for("id:scroll-hud-too-fast")?;
+        app.wait_for("滚动过快，请放慢并回滚一点")?;
+        app.wait_for("1280 × 24500")?;
         app.wait_for("完成")?;
         app.press("完成")?;
         app.wait_for("复制")?;
+        app.wait_for("id:scroll-hud-preview-scroll")?;
+        app.wait_for("400 × 4000")?;
+        app.wait_for_gone("id:scroll-hud-too-fast", std::time::Duration::from_secs(1))?;
+        Ok(())
+    }
+
+    struct HeadlessMismatchLatchFixture;
+
+    impl Component for HeadlessMismatchLatchFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let settings = AppSettings {
+                language: LanguagePreference::English,
+                ..AppSettings::default()
+            };
+            let bridge = AppBridge::headless(settings);
+            let seed = RgbaImageData {
+                size: PhysicalSize::new(160, 240),
+                rgba: vec![90_u8; 160 * 240 * 4],
+            };
+            let pipeline = ScrollPipeline::with_seed_frame(seed.clone());
+            let state = ScrollHudState::new(pipeline, 2.0, LogicalPoint::new(100.0, 100.0));
+            state.apply_progress(ScrollProgress {
+                size: seed.size,
+                frames: 4,
+                mismatch: true,
+                edge_top: false,
+                preview: Some(seed.clone()),
+            });
+
+            let step = std::cell::Cell::new(0_u8);
+            let state_step = state.clone();
+            view()
+                .relative()
+                .size_full()
+                .child(scroll_hud_content(bridge, state))
+                .child(
+                    view()
+                        .test_id("scroll-test-clear-mismatch-frame")
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w(px(40.0))
+                        .h(px(24.0))
+                        .on_press(move || {
+                            let next = step.get().saturating_add(1);
+                            step.set(next);
+                            if next == 1 {
+                                state_step.apply_progress(ScrollProgress {
+                                    size: seed.size,
+                                    frames: 4,
+                                    mismatch: false,
+                                    edge_top: false,
+                                    preview: None,
+                                });
+                            } else {
+                                state_step.apply_progress(ScrollProgress {
+                                    size: PhysicalSize::new(160, 300),
+                                    frames: 5,
+                                    mismatch: false,
+                                    edge_top: false,
+                                    preview: None,
+                                });
+                            }
+                        })
+                        .child(text("Latch")),
+                )
+        }
+    }
+
+    #[test]
+    fn headless_too_fast_banner_stays_until_a_successful_stitch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                HeadlessMismatchLatchFixture,
+            >()))?;
+
+        app.wait_for("id:scroll-hud-too-fast")?;
+        app.wait_for("Scrolling too fast. Slow down and scroll back a little.")?;
+        app.press("id:scroll-test-clear-mismatch-frame")?;
+        app.wait_for("id:scroll-hud-too-fast")?;
+        app.press("id:scroll-test-clear-mismatch-frame")?;
+        app.wait_for_gone("id:scroll-hud-too-fast", std::time::Duration::from_secs(1))?;
+        Ok(())
+    }
+
+    struct HeadlessReviewPreviewFixture;
+
+    impl Component for HeadlessReviewPreviewFixture {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: (), _cx: Scope<Self::Event>) -> impl IntoElement {
+            let settings = AppSettings {
+                language: LanguagePreference::English,
+                ..AppSettings::default()
+            };
+            let bridge = AppBridge::headless(settings);
+            let tall = RgbaImageData {
+                size: PhysicalSize::new(400, 4000),
+                rgba: vec![160_u8; 400 * 4000 * 4],
+            };
+            let pipeline = ScrollPipeline::with_seed_frame(tall.clone());
+            let state = ScrollHudState::new(pipeline, 2.0, LogicalPoint::new(100.0, 100.0));
+            state.apply_progress(ScrollProgress {
+                size: PhysicalSize::new(400, 4000),
+                frames: 8,
+                mismatch: false,
+                edge_top: false,
+                preview: Some(tall),
+            });
+            state.finish_capture();
+
+            let state_late = state.clone();
+            view()
+                .relative()
+                .size_full()
+                .child(scroll_hud_content(bridge, state))
+                .child(
+                    view()
+                        .test_id("scroll-test-late-tail-preview")
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w(px(40.0))
+                        .h(px(24.0))
+                        .on_press(move || {
+                            let tail = RgbaImageData {
+                                size: PhysicalSize::new(284, 380),
+                                rgba: vec![40_u8; 284 * 380 * 4],
+                            };
+                            state_late.apply_progress(ScrollProgress {
+                                size: PhysicalSize::new(400, 4000),
+                                frames: 8,
+                                mismatch: false,
+                                edge_top: false,
+                                preview: Some(tail),
+                            });
+                        })
+                        .child(text("Tail")),
+                )
+        }
+    }
+
+    #[test]
+    fn headless_review_preview_ignores_late_tail_frames_and_stays_scrollable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+                HeadlessReviewPreviewFixture,
+            >()))?;
+
+        app.wait_for("Ready")?;
+        app.wait_for("400 × 4000")?;
+        app.wait_for("id:scroll-hud-preview-scroll")?;
+        app.press("id:scroll-test-late-tail-preview")?;
+        app.wait_for("id:scroll-hud-preview-scroll")?;
+        app.wait_for("400 × 4000")?;
         Ok(())
     }
 
@@ -1104,7 +1324,7 @@ mod tests {
                                 let next = step.get().saturating_add(1);
                                 step.set(next);
                                 let (w, h, fill, frames) = match next {
-                                    2 => (160, 220, 120_u8, 2),
+                                    2 => (160, 180, 120_u8, 2),
                                     3 => (400, 4000, 60_u8, 3),
                                     _ => (400, 4400, 90_u8, 4),
                                 };
@@ -1152,7 +1372,7 @@ mod tests {
         });
 
         app.press("id:scroll-test-next-frame")?;
-        app.wait_for("Scrolling · 160×220px · 2")?;
+        app.wait_for("160 × 180")?;
         assert_eq!(
             app.screen().id("id:scroll-hud-preview-image")?,
             non_scroll_id,
@@ -1163,7 +1383,7 @@ mod tests {
         app.wait_for("id:scroll-hud-preview-scroll")?;
         let scroll_img_id = app.screen().id("id:scroll-hud-preview-image")?;
         app.press("id:scroll-test-next-frame")?;
-        app.wait_for("Scrolling · 400×4400px · 4")?;
+        app.wait_for("400 × 4400")?;
         assert_eq!(
             app.screen().id("id:scroll-hud-preview-image")?,
             scroll_img_id,

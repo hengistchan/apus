@@ -38,10 +38,6 @@ const MAX_PREVIEW_EDGE_PX: u32 = 1280;
 /// Maximum preview texture height (physical pixels), safely below Metal's
 /// `16384px` 2D limit while preserving full Retina width for tall captures.
 const MAX_PREVIEW_TEX_HEIGHT: u32 = 4096;
-/// Minimum comfortable preview width (logical points) before switching the
-/// Scroll HUD preview well to vertical scrolling instead of squeezing text
-/// into a narrow vertical sliver.
-const MIN_READABLE_PREVIEW_W: f64 = 140.0;
 
 /// Logical width of the floating vertical Scroll HUD side-pane.
 pub const HUD_WIDTH: f64 = 300.0;
@@ -57,8 +53,14 @@ pub const HUD_OUTER_RADIUS: f32 = metrics::CAPSULE_INNER_RADIUS + HUD_CHROME_PAD
 pub const CARD_GAP: f64 = 6.0;
 /// Logical height of the live stitched preview well.
 pub const PREVIEW_WELL_H: f64 = 380.0;
-/// Logical height of the status/controls row.
-pub const CONTROLS_H: f64 = 42.0;
+/// Logical height of the status / resolution row.
+pub const METRICS_H: f64 = 22.0;
+/// Gap between the metrics row and the action buttons.
+pub const FOOTER_GAP: f64 = 4.0;
+/// Logical height of the phase-aware action button row.
+pub const ACTIONS_H: f64 = 36.0;
+/// Combined footer height: metrics, gap, and actions.
+pub const CONTROLS_H: f64 = METRICS_H + FOOTER_GAP + ACTIONS_H;
 /// Total logical height of the floating Scroll HUD panel.
 pub const HUD_HEIGHT: f64 = HUD_CHROME_PAD * 2.0 + PREVIEW_WELL_H + CARD_GAP + CONTROLS_H;
 
@@ -304,7 +306,9 @@ fn run_scroll_worker(
     }
 
     let mut last_preview_at: Option<Instant> = None;
+    let mut last_mismatch_log_at: Option<Instant> = None;
     let mut preview_dirty = false;
+    let mut lost_tracking = false;
     let stream_started = Instant::now();
     // Seed frames cover t=0 HUD state, but they are not SCStream samples.
     let mut received_stream_frame = false;
@@ -374,7 +378,30 @@ fn run_scroll_worker(
                 }
                 (Some(st), Some(frame)) => {
                     let outcome = st.append_frame(&frame);
-                    let mismatch = outcome == ScrollAppendOutcome::Mismatch;
+                    match outcome {
+                        ScrollAppendOutcome::Mismatch => {
+                            lost_tracking = true;
+                            if last_mismatch_log_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                            {
+                                last_mismatch_log_at = Some(Instant::now());
+                                let d = st.diagnostics();
+                                tracing::debug!(
+                                    target: "apus::scroll",
+                                    reason = d.last_reason.as_str(),
+                                    stitched = d.stitched_frames,
+                                    mismatches = d.mismatch_frames,
+                                    no_scroll = d.no_scroll_frames,
+                                    sticky_h = d.sticky_header_h,
+                                    sticky_f = d.sticky_footer_h,
+                                    "scroll_frame_mismatch"
+                                );
+                            }
+                        }
+                        ScrollAppendOutcome::Stitched { .. } => lost_tracking = false,
+                        ScrollAppendOutcome::NoScroll => {}
+                    }
+                    let mismatch = lost_tracking;
                     let stitched = matches!(outcome, ScrollAppendOutcome::Stitched { .. });
                     if stitched {
                         preview_dirty = true;
@@ -422,7 +449,7 @@ fn run_scroll_worker(
                         Some(ScrollProgress {
                             size: st.size(),
                             frames: st.frame_count(),
-                            mismatch: false,
+                            mismatch: lost_tracking,
                             edge_top: st.is_last_edge_top(),
                             preview: Some(live_tail_preview(st, max_preview_w)),
                         })
@@ -453,6 +480,24 @@ fn run_scroll_worker(
 
     if let Some(s) = stream {
         s.stop();
+    }
+    if let Ok(guard) = stitcher.lock()
+        && let Some(st) = guard.as_ref()
+    {
+        let d = st.diagnostics();
+        tracing::info!(
+            target: "apus::scroll",
+            stitched = d.stitched_frames,
+            no_scroll = d.no_scroll_frames,
+            mismatch = d.mismatch_frames,
+            dir_flips = d.direction_flips,
+            overlays = d.confirmed_overlays,
+            healed = d.healed_patches,
+            sticky_h = d.sticky_header_h,
+            sticky_f = d.sticky_footer_h,
+            last_reason = d.last_reason.as_str(),
+            "scroll_worker_summary"
+        );
     }
 }
 
@@ -589,10 +634,9 @@ pub fn preview_viewport_budget(scale_factor: f64) -> (u32, u32) {
 
 /// Computes how a preview image should be sized inside `(well_w, well_h)`.
 ///
-/// Short/medium captures are aspect-fitted completely inside `well_w × well_h`.
-/// Super-tall captures (where fitting total height into `well_h` would shrink
-/// width below [`MIN_READABLE_PREVIEW_W`]) switch to proportional width-fitted
-/// scrolling so content stays crisp and readable without distortion.
+/// Short captures are aspect-fitted completely inside `well_w × well_h`.
+/// Captures whose width-fitted height exceeds the well switch to vertical
+/// scrolling so the full stitch stays readable.
 #[must_use]
 pub fn compute_preview_presentation(
     phys: PhysicalSize,
@@ -604,19 +648,17 @@ pub fn compute_preview_presentation(
     }
     let pw = f64::from(phys.width);
     let ph = f64::from(phys.height);
-    let fit_scale = (well_w / pw).min(well_h / ph);
-    let fit_w = pw * fit_scale;
-    let fit_h = ph * fit_scale;
-
-    if fit_h >= well_h - 1.0 && fit_w < MIN_READABLE_PREVIEW_W && well_w >= MIN_READABLE_PREVIEW_W {
-        let display_w = well_w.min(MIN_READABLE_PREVIEW_W.max(well_w * 0.72));
-        let display_h = (display_w * (ph / pw)).max(well_h);
+    let width_fit_h = well_w * (ph / pw);
+    if width_fit_h > well_h + 1.0 {
         Some(PreviewPresentation {
-            width: display_w as f32,
-            height: display_h as f32,
+            width: well_w as f32,
+            height: width_fit_h as f32,
             scrollable: true,
         })
     } else {
+        let fit_scale = (well_w / pw).min(well_h / ph);
+        let fit_w = pw * fit_scale;
+        let fit_h = ph * fit_scale;
         Some(PreviewPresentation {
             width: fit_w.clamp(1.0, well_w) as f32,
             height: fit_h.clamp(1.0, well_h) as f32,
