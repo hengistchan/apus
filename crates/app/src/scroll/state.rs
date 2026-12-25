@@ -6,12 +6,12 @@ use apus_core::coords::{LogicalPoint, PhysicalSize};
 use apus_core::pin::{PinState, fit_scroll_pin_size};
 use apus_core::settings::ImageExportFormat;
 use nsh_core::element::ImageSrc;
-use nsh_core::prelude::{Signal, batch, blocking, signal, spawn};
+use nsh_core::prelude::{Signal, batch, blocking, signal};
 
 use super::pipeline::{ScrollPhase, ScrollPipeline, ScrollProgress, reserve_scroll_save_path};
 use crate::bridge::{AppBridge, SaveTarget, save_rgba_to_target};
 use crate::i18n::strings;
-use crate::ui::rgba_preview_src;
+use crate::ui::{rgba_preview_src, spawn_if_live};
 
 /// Reactive state shared between the Scroll Guide border, Scroll HUD, and
 /// action handlers for a single [`ScrollSession`].
@@ -59,12 +59,7 @@ impl ScrollHudState {
     }
 
     fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
-        if !self.owner.is_live() {
-            return;
-        }
-        self.owner.run(|| {
-            drop(spawn(future));
-        });
+        spawn_if_live(self.owner, future);
     }
 
     /// Applies an incremental [`ScrollProgress`] snapshot to the reactive HUD signals.

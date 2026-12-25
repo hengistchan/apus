@@ -18,11 +18,12 @@ use apus_core::recording::RecordingOptions;
 use apus_core::selection::SelectionHit;
 use apus_core::window::WindowSnapshot;
 use apus_platform::CapturedFrame;
-use nsh_core::prelude::{Cursor, Owner, Signal, SignalEquals, signal, signal_with, spawn, timer};
+use nsh_core::prelude::{Cursor, Owner, Signal, SignalEquals, signal, signal_with, timer};
 
 use super::blur_preview::{BlurPreviewLayer, BlurPreviewState, BlurPreviewTexture};
 use crate::bridge::{AppBridge, OverlayMode};
 use crate::i18n::fmt_copied_hex;
+use crate::ui::spawn_if_live;
 
 /// Preset annotation color palette matching Apus's monochrome + high-signal accents.
 pub const COLOR_PALETTE: &[RgbaColor] = &[
@@ -237,12 +238,7 @@ impl OverlayController {
 
     /// Spawns an overlay-scoped async task under the window-root [`Owner`].
     pub(crate) fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
-        if !self.owner.is_live() {
-            return;
-        }
-        self.owner.run(|| {
-            drop(spawn(future));
-        });
+        spawn_if_live(self.owner, future);
     }
 
     /// Shows a floating toast message that auto-dismisses after `duration_ms`

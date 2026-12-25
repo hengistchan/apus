@@ -16,7 +16,7 @@ use crate::bridge::OverlayMode;
 use crate::i18n::{resolve_language, strings};
 use crate::icons::{ICON_ARROW_UP_RIGHT, ICON_CLOSE, ICON_COPY, stroke_icon};
 use crate::theme::{floating_capsule_shadow_for, metrics, reduced_transparency_enabled};
-use crate::ui::tooltip_pill;
+use crate::ui::{openable_barcode_url, tooltip_pill};
 
 const MAX_VISIBLE_BARCODES: usize = 3;
 const MAX_PAYLOAD_PREVIEW_CHARS: usize = 44;
@@ -51,11 +51,11 @@ fn barcode_kind_badge(kind: &str) -> &str {
 }
 
 /// Returns `true` only when `barcode`'s trimmed payload passes
-/// [`apus_core::ocr::is_safe_https_url`] (matching `DetectedBarcode::is_url()`
+/// [`openable_barcode_url`] (matching `DetectedBarcode::is_url()`
 /// and `open_url_in_browser`).
 #[must_use]
 pub(super) fn is_openable_barcode_url(barcode: &DetectedBarcode) -> bool {
-    apus_core::ocr::is_safe_https_url(barcode.payload.trim())
+    openable_barcode_url(barcode).is_some()
 }
 
 /// Computes the bottom offset (in logical points) for the floating barcode pill,
