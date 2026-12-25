@@ -120,8 +120,27 @@ pub struct MacRegionStream {
 // whose stop/remove methods are thread-safe, and `rx` is protected by a `Mutex`.
 unsafe impl Send for MacRegionStream {}
 
+/// Maximum bytes buffered in the sequential `SCStream` FIFO queue.
+/// Keeps short scroll regions from dropping intermediate frames during fast
+/// flicks while bounding worst-case memory on 5K displays.
+const MAX_STREAM_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const MIN_STREAM_QUEUE_FRAMES: usize = 2;
+const MAX_STREAM_QUEUE_FRAMES: usize = 6;
+
+fn stream_queue_capacity(output_size: PhysicalSize) -> usize {
+    let frame_bytes = (output_size.width as usize)
+        .saturating_mul(output_size.height as usize)
+        .saturating_mul(4)
+        .max(1);
+    (MAX_STREAM_QUEUE_BYTES / frame_bytes).clamp(MIN_STREAM_QUEUE_FRAMES, MAX_STREAM_QUEUE_FRAMES)
+}
+
 impl MacRegionStream {
     /// Starts a scroll-capture stream in the same color space as screenshots.
+    ///
+    /// Runs up to 60 fps (push-based — only fires when pixels inside
+    /// `sourceRect` actually change) so fast trackpad flicks keep higher
+    /// overlap between consecutive frames.
     pub(crate) fn start_with_color_profile(
         filter: &SCContentFilter,
         phys_rect: PhysicalRect,
@@ -133,7 +152,7 @@ impl MacRegionStream {
             phys_rect,
             scale_factor,
             PhysicalSize::new(phys_rect.width, phys_rect.height),
-            30,
+            60,
             false,
             use_display_p3,
         )
@@ -176,7 +195,8 @@ impl MacRegionStream {
         let needs_scale =
             output_size.width != phys_rect.width || output_size.height != phys_rect.height;
 
-        let (tx, rx) = mpsc::sync_channel::<RawBgraSample>(1);
+        let queue_cap = stream_queue_capacity(output_size);
+        let (tx, rx) = mpsc::sync_channel::<RawBgraSample>(queue_cap);
         let stopped = Arc::new(AtomicBool::new(false));
         let output = StreamOutputDelegate::new(tx, Arc::clone(&stopped));
 
@@ -290,19 +310,14 @@ impl RegionFrameStream for MacRegionStream {
             return None;
         }
         let rx = self.rx.lock().ok()?;
-        let first = rx.recv_timeout(timeout).ok()?;
-        // Drain any stale queued frame so the stitcher always processes the
-        // freshest sample if a burst arrived while stitching.
-        let mut latest = first;
-        while let Ok(newer) = rx.try_recv() {
-            latest = newer;
-        }
-        // Swizzle BGRA -> RGBA in-place only on the winning frame returned to
-        // the stitcher, skipping dropped/stale frames completely.
-        swap_red_blue_in_place(&mut latest.bgra);
+        // Consume frames sequentially in FIFO order so fast scrolls on short
+        // viewports are stitched as small overlapping steps instead of being
+        // collapsed into a single huge jump.
+        let mut frame = rx.recv_timeout(timeout).ok()?;
+        swap_red_blue_in_place(&mut frame.bgra);
         Some(RgbaImageData {
-            size: latest.size,
-            rgba: latest.bgra,
+            size: frame.size,
+            rgba: frame.bgra,
         })
     }
 
@@ -372,5 +387,20 @@ fn extract_bgra_from_sample_buffer(sample_buffer: &CMSampleBuffer) -> Option<Raw
 
         let _ = CVPixelBufferUnlockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags::ReadOnly);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_queue_capacity_scales_with_frame_size_within_budget() {
+        // Small scroll strip (~1.5 MB/frame) buffers up to 6 sequential frames.
+        assert_eq!(stream_queue_capacity(PhysicalSize::new(1184, 320)), 6);
+        // Medium viewport (~8.3 MB/frame) stays at minimum 2 frames.
+        assert_eq!(stream_queue_capacity(PhysicalSize::new(1216, 1710)), 2);
+        // Huge 5K frame still clamps to minimum 2 frames.
+        assert_eq!(stream_queue_capacity(PhysicalSize::new(5120, 2880)), 2);
     }
 }
