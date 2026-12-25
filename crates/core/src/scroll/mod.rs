@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::coords::PhysicalSize;
-use crate::image::RgbaImageData;
+use crate::image::{RgbaImageData, resample_rgba_lanczos3_rows};
 
 use self::align::{
     AlignCtx, ZERO_SCROLL_MAE, align_bidirectional, align_one_way, has_small_shift_match,
@@ -382,152 +382,22 @@ impl ScrollStitcher {
         let src_w = self.width;
         let spans = self.strip_spans();
         let row_bytes = src_w as usize * 4;
-        let mut rgba = vec![0_u8; dst_w as usize * dst_h as usize * 4];
         if src_w == 0 || src_h == 0 || spans.is_empty() || row_bytes == 0 {
             return RgbaImageData {
                 size: PhysicalSize::new(dst_w, dst_h),
-                rgba,
+                rgba: vec![0_u8; dst_w as usize * dst_h as usize * 4],
             };
         }
 
-        let sw = src_w as usize;
-        let sh = src_h as usize;
-        let dw = dst_w as usize;
-        let dh = dst_h as usize;
-
-        let lanczos3 = |x: f64| -> f64 {
-            let ax = x.abs();
-            if ax < 1e-9 {
-                1.0
-            } else if ax >= 3.0 {
-                0.0
-            } else {
-                let pi_x = std::f64::consts::PI * ax;
-                let pi_x3 = pi_x / 3.0;
-                (pi_x.sin() / pi_x) * (pi_x3.sin() / pi_x3)
-            }
-        };
-
-        let scale_x = sw as f64 / dw as f64;
-        let support_x = 3.0 * scale_x.max(1.0);
-        let mut x_taps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dw);
-        for dx in 0..dw {
-            let center = (dx as f64 + 0.5) * scale_x - 0.5;
-            let left = (center - support_x).floor().max(0.0) as usize;
-            let right = (center + support_x).ceil().min((sw - 1) as f64) as usize;
-            let mut weights = Vec::with_capacity(right - left + 1);
-            let mut sum = 0.0;
-            for sx in left..=right {
-                let w = lanczos3((sx as f64 - center) / scale_x.max(1.0));
-                if w.abs() > 1e-6 {
-                    weights.push((sx, w as f32));
-                    sum += w;
-                }
-            }
-            let inv = if sum.abs() > 1e-9 {
-                (1.0 / sum) as f32
-            } else {
-                1.0
-            };
-            for (_, w) in &mut weights {
-                *w *= inv;
-            }
-            x_taps.push(weights);
-        }
-
-        let scale_y = sh as f64 / dh as f64;
-        let support_y = 3.0 * scale_y.max(1.0);
-        let mut horiz_ring: VecDeque<(usize, Vec<f32>)> = VecDeque::new();
-        let mut spare_rows: Vec<Vec<f32>> = Vec::new();
-        let mut next_sy_to_fill = 0_usize;
-
-        for dy in 0..dh {
-            let center = (dy as f64 + 0.5) * scale_y - 0.5;
-            let top = (center - support_y).floor().max(0.0) as usize;
-            let bottom = (center + support_y).ceil().min((sh - 1) as f64) as usize;
-
-            while let Some(&(front_sy, _)) = horiz_ring.front() {
-                if front_sy < top {
-                    if let Some((_, buf)) = horiz_ring.pop_front() {
-                        spare_rows.push(buf);
-                    }
-                } else {
-                    break;
-                }
-            }
-            if next_sy_to_fill < top {
-                next_sy_to_fill = top;
-            }
-            while next_sy_to_fill <= bottom {
-                let sy = next_sy_to_fill;
-                next_sy_to_fill += 1;
-                let mut hrow = spare_rows.pop().unwrap_or_else(|| vec![0.0_f32; dw * 4]);
-                if let Some((span_start, bytes)) = span_at(&spans, start_y + sy as u32) {
-                    let local = (start_y + sy as u32 - span_start) as usize;
-                    let rows = bytes.len() / row_bytes;
-                    if local < rows {
-                        let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
-                        for (dx, weights) in x_taps.iter().enumerate() {
-                            let mut acc = [0.0_f32; 4];
-                            for &(sx, w) in weights {
-                                let off = sx * 4;
-                                acc[0] += f32::from(src_row[off]) * w;
-                                acc[1] += f32::from(src_row[off + 1]) * w;
-                                acc[2] += f32::from(src_row[off + 2]) * w;
-                                acc[3] += f32::from(src_row[off + 3]) * w;
-                            }
-                            let out_off = dx * 4;
-                            hrow[out_off..out_off + 4].copy_from_slice(&acc);
-                        }
-                    } else {
-                        hrow.fill(0.0);
-                    }
-                } else {
-                    hrow.fill(0.0);
-                }
-                horiz_ring.push_back((sy, hrow));
-            }
-
-            let mut y_weights = Vec::with_capacity(bottom - top + 1);
-            let mut y_sum = 0.0;
-            for sy in top..=bottom {
-                let w = lanczos3((sy as f64 - center) / scale_y.max(1.0));
-                if w.abs() > 1e-6 {
-                    y_weights.push((sy - top, w as f32));
-                    y_sum += w;
-                }
-            }
-            let y_inv = if y_sum.abs() > 1e-9 {
-                (1.0 / y_sum) as f32
-            } else {
-                1.0
-            };
-
-            let dst_row = dy * dw * 4;
-            for dx in 0..dw {
-                let mut acc = [0.0_f32; 4];
-                for &(ring_idx, w) in &y_weights {
-                    if let Some((_, hrow)) = horiz_ring.get(ring_idx) {
-                        let off = dx * 4;
-                        let nw = w * y_inv;
-                        acc[0] += hrow[off] * nw;
-                        acc[1] += hrow[off + 1] * nw;
-                        acc[2] += hrow[off + 2] * nw;
-                        acc[3] += hrow[off + 3] * nw;
-                    }
-                }
-                let out_off = dst_row + dx * 4;
-                rgba[out_off] = acc[0].round().clamp(0.0, 255.0) as u8;
-                rgba[out_off + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
-                rgba[out_off + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
-                rgba[out_off + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
-            }
-        }
-
-        RgbaImageData {
+        resample_rgba_lanczos3_rows(
+            PhysicalSize::new(src_w, src_h),
+            PhysicalSize::new(dst_w, dst_h),
+            |sy| span_row(&spans, start_y.checked_add(sy)?, row_bytes),
+        )
+        .unwrap_or_else(|| RgbaImageData {
             size: PhysicalSize::new(dst_w, dst_h),
-            rgba,
-        }
+            rgba: vec![0_u8; dst_w as usize * dst_h as usize * 4],
+        })
     }
 
     fn preview_with_filter(
@@ -555,26 +425,20 @@ impl ScrollStitcher {
 
         let spans = self.strip_spans();
         let row_bytes = src_w as usize * 4;
-        let mut rgba = vec![0_u8; dst_w as usize * dst_h as usize * 4];
         if spans.is_empty() || row_bytes == 0 {
             return RgbaImageData {
                 size: PhysicalSize::new(dst_w, dst_h),
-                rgba,
+                rgba: vec![0_u8; dst_w as usize * dst_h as usize * 4],
             };
         }
 
         if !area_filter || (dst_w == src_w && dst_h == src_h) {
+            let mut rgba = vec![0_u8; dst_w as usize * dst_h as usize * 4];
             for dy in 0..dst_h {
                 let src_y = sample_index(dy, dst_h, src_h);
-                let Some((start, bytes)) = span_at(&spans, src_y) else {
+                let Some(src_row) = span_row(&spans, src_y, row_bytes) else {
                     continue;
                 };
-                let local = (src_y - start) as usize;
-                let rows = bytes.len() / row_bytes;
-                if local >= rows {
-                    continue;
-                }
-                let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
                 let dst_row = dy as usize * dst_w as usize * 4;
                 for dx in 0..dst_w {
                     let src_x = sample_index(dx, dst_w, src_w) as usize;
@@ -583,148 +447,23 @@ impl ScrollStitcher {
                     rgba[dst_off..dst_off + 4].copy_from_slice(&src_row[src_off..src_off + 4]);
                 }
             }
-        } else {
-            // Streaming separable Lanczos-3 directly across `spans` so tall
-            // completed previews stay sharp without cloning the full canvas.
-            let sw = src_w as usize;
-            let sh = src_h as usize;
-            let dw = dst_w as usize;
-            let dh = dst_h as usize;
-
-            let lanczos3 = |x: f64| -> f64 {
-                let ax = x.abs();
-                if ax < 1e-9 {
-                    1.0
-                } else if ax >= 3.0 {
-                    0.0
-                } else {
-                    let pi_x = std::f64::consts::PI * ax;
-                    let pi_x3 = pi_x / 3.0;
-                    (pi_x.sin() / pi_x) * (pi_x3.sin() / pi_x3)
-                }
+            return RgbaImageData {
+                size: PhysicalSize::new(dst_w, dst_h),
+                rgba,
             };
-
-            let scale_x = sw as f64 / dw as f64;
-            let support_x = 3.0 * scale_x.max(1.0);
-            let mut x_taps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dw);
-            for dx in 0..dw {
-                let center = (dx as f64 + 0.5) * scale_x - 0.5;
-                let left = (center - support_x).floor().max(0.0) as usize;
-                let right = (center + support_x).ceil().min((sw - 1) as f64) as usize;
-                let mut weights = Vec::with_capacity(right - left + 1);
-                let mut sum = 0.0;
-                for sx in left..=right {
-                    let w = lanczos3((sx as f64 - center) / scale_x.max(1.0));
-                    if w.abs() > 1e-6 {
-                        weights.push((sx, w as f32));
-                        sum += w;
-                    }
-                }
-                let inv = if sum.abs() > 1e-9 {
-                    (1.0 / sum) as f32
-                } else {
-                    1.0
-                };
-                for (_, w) in &mut weights {
-                    *w *= inv;
-                }
-                x_taps.push(weights);
-            }
-
-            let scale_y = sh as f64 / dh as f64;
-            let support_y = 3.0 * scale_y.max(1.0);
-            let mut horiz_ring: VecDeque<(usize, Vec<f32>)> = VecDeque::new();
-            let mut spare_rows: Vec<Vec<f32>> = Vec::new();
-            let mut next_sy_to_fill = 0_usize;
-
-            for dy in 0..dh {
-                let center = (dy as f64 + 0.5) * scale_y - 0.5;
-                let top = (center - support_y).floor().max(0.0) as usize;
-                let bottom = (center + support_y).ceil().min((sh - 1) as f64) as usize;
-
-                while let Some(&(front_sy, _)) = horiz_ring.front() {
-                    if front_sy < top {
-                        if let Some((_, buf)) = horiz_ring.pop_front() {
-                            spare_rows.push(buf);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if next_sy_to_fill < top {
-                    next_sy_to_fill = top;
-                }
-                while next_sy_to_fill <= bottom {
-                    let sy = next_sy_to_fill;
-                    next_sy_to_fill += 1;
-                    let mut hrow = spare_rows.pop().unwrap_or_else(|| vec![0.0_f32; dw * 4]);
-                    if let Some((span_start, bytes)) = span_at(&spans, sy as u32) {
-                        let local = (sy as u32 - span_start) as usize;
-                        let rows = bytes.len() / row_bytes;
-                        if local < rows {
-                            let src_row = &bytes[local * row_bytes..(local + 1) * row_bytes];
-                            for (dx, weights) in x_taps.iter().enumerate() {
-                                let mut acc = [0.0_f32; 4];
-                                for &(sx, w) in weights {
-                                    let off = sx * 4;
-                                    acc[0] += f32::from(src_row[off]) * w;
-                                    acc[1] += f32::from(src_row[off + 1]) * w;
-                                    acc[2] += f32::from(src_row[off + 2]) * w;
-                                    acc[3] += f32::from(src_row[off + 3]) * w;
-                                }
-                                let out_off = dx * 4;
-                                hrow[out_off..out_off + 4].copy_from_slice(&acc);
-                            }
-                        } else {
-                            hrow.fill(0.0);
-                        }
-                    } else {
-                        hrow.fill(0.0);
-                    }
-                    horiz_ring.push_back((sy, hrow));
-                }
-
-                let mut y_weights = Vec::with_capacity(bottom - top + 1);
-                let mut y_sum = 0.0;
-                for sy in top..=bottom {
-                    let w = lanczos3((sy as f64 - center) / scale_y.max(1.0));
-                    if w.abs() > 1e-6 {
-                        y_weights.push((sy - top, w as f32));
-                        y_sum += w;
-                    }
-                }
-                let y_inv = if y_sum.abs() > 1e-9 {
-                    (1.0 / y_sum) as f32
-                } else {
-                    1.0
-                };
-
-                let dst_row = dy * dw * 4;
-                for dx in 0..dw {
-                    let mut acc = [0.0_f32; 4];
-                    for &(ring_idx, w) in &y_weights {
-                        if let Some((_, hrow)) = horiz_ring.get(ring_idx) {
-                            let off = dx * 4;
-                            let nw = w * y_inv;
-                            acc[0] += hrow[off] * nw;
-                            acc[1] += hrow[off + 1] * nw;
-                            acc[2] += hrow[off + 2] * nw;
-                            acc[3] += hrow[off + 3] * nw;
-                        }
-                    }
-                    let out_off = dst_row + dx * 4;
-                    rgba[out_off] = acc[0].round().clamp(0.0, 255.0) as u8;
-                    rgba[out_off + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
-                    rgba[out_off + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
-                    rgba[out_off + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
-                }
-            }
         }
 
-        RgbaImageData {
+        // Streaming separable Lanczos-3 directly across `spans` so tall
+        // completed previews stay sharp without cloning the full canvas.
+        resample_rgba_lanczos3_rows(
+            PhysicalSize::new(src_w, src_h),
+            PhysicalSize::new(dst_w, dst_h),
+            |sy| span_row(&spans, sy, row_bytes),
+        )
+        .unwrap_or_else(|| RgbaImageData {
             size: PhysicalSize::new(dst_w, dst_h),
-            rgba,
-        }
+            rgba: vec![0_u8; dst_w as usize * dst_h as usize * 4],
+        })
     }
 
     /// `(start_row, tightly packed RGBA)` for the sticky header (if present),
@@ -1272,4 +1011,12 @@ fn sample_index(dst: u32, dst_len: u32, src_len: u32) -> u32 {
 fn span_at<'a>(spans: &[(u32, &'a [u8])], src_y: u32) -> Option<(u32, &'a [u8])> {
     let idx = spans.partition_point(|(start, _)| *start <= src_y);
     if idx == 0 { None } else { Some(spans[idx - 1]) }
+}
+
+/// Tightly packed RGBA8 row slice for `src_y` within `spans`, if in bounds.
+fn span_row<'a>(spans: &[(u32, &'a [u8])], src_y: u32, row_bytes: usize) -> Option<&'a [u8]> {
+    let (span_start, bytes) = span_at(spans, src_y)?;
+    let local = (src_y - span_start) as usize;
+    let rows = bytes.len() / row_bytes;
+    (local < rows).then(|| &bytes[local * row_bytes..(local + 1) * row_bytes])
 }

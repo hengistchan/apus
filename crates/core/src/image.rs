@@ -587,22 +587,39 @@ pub fn resize_bgra_strided_to_rgba(
     })
 }
 
-/// High-quality separable Lanczos-3 downsampler for RGBA8 buffers (used to
-/// produce crisp 0.5x mipmaps for downscaled Smart Pin windows without GPU
-/// bilinear aliasing).
+/// Evaluates the Lanczos-3 reconstruction kernel at distance `x`.
+#[inline]
+fn lanczos3(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-9 {
+        1.0
+    } else if ax >= 3.0 {
+        0.0
+    } else {
+        let pi_x = std::f64::consts::PI * ax;
+        let pi_x3 = pi_x / 3.0;
+        (pi_x.sin() / pi_x) * (pi_x3.sin() / pi_x3)
+    }
+}
+
+/// Streaming separable Lanczos-3 resampler for tightly packed RGBA8 rows.
+///
+/// Calls `read_row(sy)` for each required source row `sy` in `0..src.height`
+/// while keeping a bounded ring buffer of `~ceil(6 * scale_y)` horizontally
+/// filtered rows in memory so large Retina/5K downscales avoid allocating a
+/// full-height intermediate `f32` buffer. Rows for which `read_row` returns
+/// `None` (or a slice shorter than `src.width * 4` bytes) are treated as
+/// transparent black.
 #[must_use]
-pub fn downsample_rgba_lanczos3(
-    rgba: &[u8],
+pub(crate) fn resample_rgba_lanczos3_rows<'a, F>(
     src: PhysicalSize,
     dst: PhysicalSize,
-) -> Option<RgbaImageData> {
+    mut read_row: F,
+) -> Option<RgbaImageData>
+where
+    F: FnMut(u32) -> Option<&'a [u8]>,
+{
     if src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 {
-        return None;
-    }
-    let expected = (src.width as usize)
-        .checked_mul(src.height as usize)?
-        .checked_mul(4)?;
-    if rgba.len() < expected {
         return None;
     }
 
@@ -610,24 +627,13 @@ pub fn downsample_rgba_lanczos3(
     let sh = src.height as usize;
     let dw = dst.width as usize;
     let dh = dst.height as usize;
-
-    let lanczos3 = |x: f64| -> f64 {
-        let ax = x.abs();
-        if ax < 1e-9 {
-            1.0
-        } else if ax >= 3.0 {
-            0.0
-        } else {
-            let pi_x = std::f64::consts::PI * ax;
-            let pi_x3 = pi_x / 3.0;
-            (pi_x.sin() / pi_x) * (pi_x3.sin() / pi_x3)
-        }
-    };
+    let row_bytes = sw.checked_mul(4)?;
+    let out_len = dw.checked_mul(dh)?.checked_mul(4)?;
 
     // Precompute horizontal tap tables.
     let scale_x = sw as f64 / dw as f64;
     let support_x = 3.0 * scale_x.max(1.0);
-    let mut x_taps: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(dw);
+    let mut x_taps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dw);
     for dx in 0..dw {
         let center = (dx as f64 + 0.5) * scale_x - 0.5;
         let left = (center - support_x).floor().max(0.0) as usize;
@@ -649,19 +655,16 @@ pub fn downsample_rgba_lanczos3(
         for (_, w) in &mut weights {
             *w *= inv;
         }
-        x_taps.push((dx, weights));
+        x_taps.push(weights);
     }
 
-    // Streaming separable Lanczos-3 using a bounded row ring-buffer so large
-    // Retina/5K downscales keep only `~ceil(6 * scale_y)` horizontal rows in
-    // memory instead of allocating a full-height `dw * sh * 4` f32 buffer.
     let scale_y = sh as f64 / dh as f64;
     let support_y = 3.0 * scale_y.max(1.0);
     let mut horiz_ring: VecDeque<(usize, Vec<f32>)> = VecDeque::new();
     let mut spare_rows: Vec<Vec<f32>> = Vec::new();
     let mut next_sy_to_fill = 0_usize;
 
-    let mut out = vec![0u8; dw * dh * 4];
+    let mut out = vec![0u8; out_len];
     for dy in 0..dh {
         let center = (dy as f64 + 0.5) * scale_y - 0.5;
         let top = (center - support_y).floor().max(0.0) as usize;
@@ -683,18 +686,23 @@ pub fn downsample_rgba_lanczos3(
             let sy = next_sy_to_fill;
             next_sy_to_fill += 1;
             let mut hrow = spare_rows.pop().unwrap_or_else(|| vec![0.0_f32; dw * 4]);
-            let src_row = sy * sw * 4;
-            for (dx, weights) in &x_taps {
-                let mut acc = [0.0_f32; 4];
-                for &(sx, w) in weights {
-                    let off = src_row + sx * 4;
-                    acc[0] += f32::from(rgba[off]) * w;
-                    acc[1] += f32::from(rgba[off + 1]) * w;
-                    acc[2] += f32::from(rgba[off + 2]) * w;
-                    acc[3] += f32::from(rgba[off + 3]) * w;
+            if let Some(src_row) = read_row(sy as u32)
+                && src_row.len() >= row_bytes
+            {
+                for (dx, weights) in x_taps.iter().enumerate() {
+                    let mut acc = [0.0_f32; 4];
+                    for &(sx, w) in weights {
+                        let off = sx * 4;
+                        acc[0] += f32::from(src_row[off]) * w;
+                        acc[1] += f32::from(src_row[off + 1]) * w;
+                        acc[2] += f32::from(src_row[off + 2]) * w;
+                        acc[3] += f32::from(src_row[off + 3]) * w;
+                    }
+                    let out_off = dx * 4;
+                    hrow[out_off..out_off + 4].copy_from_slice(&acc);
                 }
-                let out_off = *dx * 4;
-                hrow[out_off..out_off + 4].copy_from_slice(&acc);
+            } else {
+                hrow.fill(0.0);
             }
             horiz_ring.push_back((sy, hrow));
         }
@@ -738,6 +746,27 @@ pub fn downsample_rgba_lanczos3(
     Some(RgbaImageData {
         size: dst,
         rgba: out,
+    })
+}
+
+/// High-quality separable Lanczos-3 downsampler for RGBA8 buffers (used to
+/// produce crisp 0.5x mipmaps for downscaled Smart Pin windows without GPU
+/// bilinear aliasing).
+#[must_use]
+pub fn downsample_rgba_lanczos3(
+    rgba: &[u8],
+    src: PhysicalSize,
+    dst: PhysicalSize,
+) -> Option<RgbaImageData> {
+    let row_bytes = (src.width as usize).checked_mul(4)?;
+    let expected = row_bytes.checked_mul(src.height as usize)?;
+    if rgba.len() < expected {
+        return None;
+    }
+
+    resample_rgba_lanczos3_rows(src, dst, |sy| {
+        let start = sy as usize * row_bytes;
+        rgba.get(start..start + row_bytes)
     })
 }
 
@@ -1004,5 +1033,53 @@ mod tests {
         let out_odd = downsample_bgra_2x_box(&odd, PhysicalSize::new(5, 3)).unwrap();
         assert_eq!(out_odd.size, PhysicalSize::new(2, 1));
         assert_eq!(out_odd.rgba, vec![80, 80, 80, 80, 80, 80, 80, 80]);
+    }
+
+    #[test]
+    fn lanczos3_kernel_and_row_resampler_match_contiguous_path() {
+        assert!((lanczos3(0.0) - 1.0).abs() < 1e-12);
+        assert!(lanczos3(1.0).abs() < 1e-12);
+        assert!(lanczos3(-2.0).abs() < 1e-12);
+        assert_eq!(lanczos3(3.0), 0.0);
+        assert_eq!(lanczos3(-4.5), 0.0);
+
+        let src = PhysicalSize::new(16, 12);
+        let dst = PhysicalSize::new(7, 5);
+        let mut rgba = Vec::with_capacity((src.width * src.height * 4) as usize);
+        for y in 0..src.height {
+            for x in 0..src.width {
+                rgba.extend_from_slice(&[
+                    ((x * 17 + y * 5) & 0xFF) as u8,
+                    ((x * 3 + y * 23) & 0xFF) as u8,
+                    (((x * 11) ^ (y * 13)) & 0xFF) as u8,
+                    255,
+                ]);
+            }
+        }
+        let contiguous = downsample_rgba_lanczos3(&rgba, src, dst).unwrap();
+        let row_bytes = src.width as usize * 4;
+        let streamed = resample_rgba_lanczos3_rows(src, dst, |sy| {
+            let start = sy as usize * row_bytes;
+            rgba.get(start..start + row_bytes)
+        })
+        .unwrap();
+        assert_eq!(streamed, contiguous);
+
+        // Zero dimensions and short buffers return None.
+        assert!(downsample_rgba_lanczos3(&rgba, PhysicalSize::new(0, 1), dst).is_none());
+        assert!(downsample_rgba_lanczos3(&rgba, src, PhysicalSize::new(1, 0)).is_none());
+        assert!(downsample_rgba_lanczos3(&rgba[..10], src, dst).is_none());
+
+        // Missing or short rows are treated as transparent black.
+        let missing =
+            resample_rgba_lanczos3_rows(
+                src,
+                dst,
+                |sy| {
+                    if sy == 5 { Some(&rgba[..4]) } else { None }
+                },
+            )
+            .unwrap();
+        assert!(missing.rgba.iter().all(|&b| b == 0));
     }
 }
