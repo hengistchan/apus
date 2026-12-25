@@ -165,6 +165,18 @@ impl Component for ApusApp {
 #[must_use]
 pub fn apus_root() -> Root {
     let mut capabilities = Capabilities::all();
+    // Grant read access to the OS temp directory so NSH's native `video()`
+    // element (`AVPlayerLayer`) can stream recorded temp `.mp4` files.
+    let temp_dir = std::env::temp_dir();
+    if let Some(s) = temp_dir.to_str() {
+        capabilities.fs.read.push(s.to_string());
+    }
+    if let Ok(canon) = std::fs::canonicalize(&temp_dir)
+        && let Some(s) = canon.to_str()
+        && !capabilities.fs.read.iter().any(|existing| existing == s)
+    {
+        capabilities.fs.read.push(s.to_string());
+    }
     if let Some(windows) = capabilities.windows.as_mut() {
         windows.overlay = true;
         windows.levels = vec![
@@ -236,6 +248,25 @@ mod tests {
                     0,
                 )
                 .is_ok()
+        );
+        // Verify NSH native `video()` can read recorded temp `.mp4` files.
+        let temp_mp4 = std::env::temp_dir().join("apus-caps-video-test.mp4");
+        let _ = std::fs::write(&temp_mp4, b"test");
+        let files = nsh_core::access::MediaFiles::new(
+            &access,
+            None,
+            &nsh_core::access::TrustedPaths::default(),
+            true,
+        );
+        let temp_mp4_str = temp_mp4.to_string_lossy();
+        let granted_url = access
+            .media_url(&temp_mp4_str, None, Some(&files))
+            .map(std::borrow::Cow::into_owned);
+        let _ = std::fs::remove_file(&temp_mp4);
+        assert!(
+            granted_url.is_some(),
+            "apus_root must grant fs.read for temp dir recording previews: {}",
+            temp_mp4.display()
         );
     }
 

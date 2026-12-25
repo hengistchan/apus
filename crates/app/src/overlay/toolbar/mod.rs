@@ -20,8 +20,8 @@ use nsh_core::prelude::{
 };
 
 use self::components::{
-    ButtonState, capsule_container, cta_button, divider, icon_button, icon_label_button,
-    tool_button,
+    ButtonState, capsule_container, cta_button, divider, icon_button, icon_label_button_reactive,
+    tool_button_reactive,
 };
 use self::record_bar::render_recording_setup_bar;
 use self::subbars::build_secondary_options_bar;
@@ -142,8 +142,6 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         let active_tool = tool_sig.get();
         let style = style_sig.get();
         let stack = ann_sig.get();
-        let ocr_state = ocr_sig.get();
-        let has_barcodes = !barcodes_sig.get().is_empty();
         let selected_shape = ctrl.selected_shape();
         let selected_shape_tool = selected_shape.as_ref().map(AnnotationShape::tool_kind);
 
@@ -172,42 +170,61 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         let primary_w =
             estimate_primary_toolbar_width(visible_tools.len(), s.tb_ocr, s.tb_copy).min(max_w);
 
-        let secondary_w = if let OcrUiState::Ready(ref layer) = ocr_state {
-            let count_label = if layer.has_selection() {
+        // Keep `ocr_sig` and `barcodes_sig` out of this primary toolbar closure
+        // so clicking OCR updates the active button style and secondary OCR bar
+        // in place without tearing down and flashing the frosted-glass capsule.
+        let ocr_active = computed(move || {
+            !matches!(ocr_sig.get(), OcrUiState::Idle) || !barcodes_sig.get().is_empty()
+        });
+        let ocr_ready = computed(move || matches!(ocr_sig.get(), OcrUiState::Ready(_)));
+        let ocr_count_label = computed(move || match ocr_sig.get() {
+            OcrUiState::Ready(ref layer) if layer.has_selection() => {
                 format!("{}/{}", layer.selected_count(), layer.len())
-            } else {
-                format!("{}", layer.len())
-            };
-            let all_selected = !layer.is_empty() && layer.selected_count() == layer.len();
-            estimate_ocr_subbar_width(
-                &count_label,
-                ocr_select_toggle_label(lang, all_selected),
-                s.tb_copy_text,
-            )
-            .min(max_w)
-        } else {
-            match subbar_tool {
-                AnnotationTool::Mosaic => estimate_mosaic_subbar_width(
-                    s.tb_mosaic_pixel,
-                    s.tb_mosaic_blur,
-                    s.tb_mosaic_area,
-                    s.tb_mosaic_brush,
-                )
-                .min(max_w),
-                AnnotationTool::Spotlight => estimate_spotlight_subbar_width().min(max_w),
-                AnnotationTool::Select => 0.0,
-                _ => estimate_style_subbar_width(show_fill_modes).min(max_w),
             }
-        };
-        let secondary_h = if secondary_w > 0.0 { toolbar_h } else { 0.0 };
-
-        let layout = compute_toolbar_layout_with_insets(
-            sel_rect,
-            display_size,
-            LogicalSize::new(primary_w, toolbar_h),
-            LogicalSize::new(secondary_w, secondary_h),
-            safe_area,
+            OcrUiState::Ready(ref layer) => format!("{}", layer.len()),
+            _ => String::new(),
+        });
+        let ocr_all_selected = computed(
+            move || matches!(ocr_sig.get(), OcrUiState::Ready(ref layer) if !layer.is_empty() && layer.selected_count() == layer.len()),
         );
+        let primary_layout = computed(move || {
+            let ocr_state = ocr_sig.get();
+            let secondary_w = if let OcrUiState::Ready(ref layer) = ocr_state {
+                let count_label = if layer.has_selection() {
+                    format!("{}/{}", layer.selected_count(), layer.len())
+                } else {
+                    format!("{}", layer.len())
+                };
+                let all_selected = !layer.is_empty() && layer.selected_count() == layer.len();
+                estimate_ocr_subbar_width(
+                    &count_label,
+                    ocr_select_toggle_label(lang, all_selected),
+                    s.tb_copy_text,
+                )
+                .min(max_w)
+            } else {
+                match subbar_tool {
+                    AnnotationTool::Mosaic => estimate_mosaic_subbar_width(
+                        s.tb_mosaic_pixel,
+                        s.tb_mosaic_blur,
+                        s.tb_mosaic_area,
+                        s.tb_mosaic_brush,
+                    )
+                    .min(max_w),
+                    AnnotationTool::Spotlight => estimate_spotlight_subbar_width().min(max_w),
+                    AnnotationTool::Select => 0.0,
+                    _ => estimate_style_subbar_width(show_fill_modes).min(max_w),
+                }
+            };
+            let secondary_h = if secondary_w > 0.0 { toolbar_h } else { 0.0 };
+            compute_toolbar_layout_with_insets(
+                sel_rect,
+                display_size,
+                LogicalSize::new(primary_w, toolbar_h),
+                LogicalSize::new(secondary_w, secondary_h),
+                safe_area,
+            )
+        });
 
         let mut primary = capsule_container(theme);
 
@@ -292,16 +309,13 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
         primary = primary.child(divider(theme));
 
         // 3. OCR, Scroll, Pin, Save, Copy CTA, Close.
-        let ocr_active = !matches!(ocr_state, OcrUiState::Idle) || has_barcodes;
-        let ocr_ink = if ocr_active {
-            theme.ink_strong
-        } else {
-            theme.ink_primary
-        };
         let c_ocr = ctrl.clone();
-        primary = primary.child(icon_label_button(
+        primary = primary.child(icon_label_button_reactive(
             "action-ocr",
-            stroke_icon(ICON_SCAN_TEXT, ocr_ink, 14),
+            (
+                stroke_icon(ICON_SCAN_TEXT, theme.ink_primary, 14),
+                stroke_icon(ICON_SCAN_TEXT, theme.ink_strong, 14),
+            ),
             s.tb_ocr,
             s.tip_ocr,
             ocr_active,
@@ -361,94 +375,94 @@ pub fn overlay_toolbar(ctrl: OverlayController) -> AnyElement {
             move || c_close.bridge.close_overlay(),
         ));
 
-        let mut root = view().child(
-            view()
-                .absolute()
-                .left(px(layout.primary.x as f32))
-                .top(px(layout.primary.y as f32))
-                .z_index(50)
-                .child(primary),
-        );
-
-        // 4. Detached secondary bar (OCR actions OR active / selected-shape annotation options).
-        if let OcrUiState::Ready(ref layer) = ocr_state {
-            let mut ocr_bar = capsule_container(theme);
-            let count_label = if layer.has_selection() {
-                format!("{}/{}", layer.selected_count(), layer.len())
-            } else {
-                format!("{}", layer.len())
-            };
-            ocr_bar = ocr_bar.child(
-                view().px(px(6.0)).child(
-                    text(count_label)
-                        .text_size(px(11.0))
-                        .text_color(rgba(theme.ink_muted)),
-                ),
-            );
-            let all_selected = !layer.is_empty() && layer.selected_count() == layer.len();
-            let c_all = ctrl.clone();
-            ocr_bar = ocr_bar.child(tool_button(
-                "action-ocr-select-toggle",
-                ocr_select_toggle_label(lang, all_selected),
-                ocr_select_toggle_tip(lang, all_selected),
-                all_selected,
-                false,
-                theme,
-                move || {
-                    c_all.ocr.update(|st| {
-                        if let OcrUiState::Ready(l) = st {
-                            if !l.is_empty() && l.selected_count() == l.len() {
-                                l.clear_selection();
-                            } else {
-                                l.select_all();
+        let ctrl_sec = ctrl.clone();
+        let secondary_slot = dynamic(move || {
+            // Only branch on `ocr_ready` (not `ocr_sig`) so selecting or
+            // deselecting OCR text blocks updates the badge and toggle button
+            // in place without tearing down and flashing the OCR glass capsule.
+            if ocr_ready.get() {
+                let mut ocr_bar = capsule_container(theme);
+                ocr_bar = ocr_bar.child(
+                    view().px(px(6.0)).child(
+                        text(move || ocr_count_label.get())
+                            .text_size(px(11.0))
+                            .text_color(rgba(theme.ink_muted)),
+                    ),
+                );
+                let c_all = ctrl_sec.clone();
+                ocr_bar = ocr_bar.child(tool_button_reactive(
+                    "action-ocr-select-toggle",
+                    move || ocr_select_toggle_label(lang, ocr_all_selected.get()),
+                    move || ocr_select_toggle_tip(lang, ocr_all_selected.get()),
+                    ocr_all_selected,
+                    theme,
+                    move || {
+                        c_all.ocr.update(|st| {
+                            if let OcrUiState::Ready(l) = st {
+                                if !l.is_empty() && l.selected_count() == l.len() {
+                                    l.clear_selection();
+                                } else {
+                                    l.select_all();
+                                }
                             }
-                        }
-                    });
-                },
-            ));
-            let c_copy_txt = ctrl.clone();
-            ocr_bar = ocr_bar.child(cta_button(
-                "action-ocr-copy",
-                Some(stroke_icon(ICON_COPY, theme.cta_ink, 13)),
-                s.tb_copy_text,
-                s.tb_copy_text,
-                theme,
-                None,
-                move || c_copy_txt.copy_ocr_text(),
-            ));
-            let c_exit = ctrl.clone();
-            ocr_bar = ocr_bar.child(icon_button(
-                "action-ocr-exit",
-                stroke_icon(ICON_CLOSE, theme.ink_primary, 14),
-                14.0,
-                exit_ocr_tip(lang),
-                ButtonState::NORMAL,
-                theme,
-                move || {
-                    c_exit.cancel_ocr();
-                },
-            ));
+                        });
+                    },
+                ));
+                let c_copy_txt = ctrl_sec.clone();
+                ocr_bar = ocr_bar.child(cta_button(
+                    "action-ocr-copy",
+                    Some(stroke_icon(ICON_COPY, theme.cta_ink, 13)),
+                    s.tb_copy_text,
+                    s.tb_copy_text,
+                    theme,
+                    None,
+                    move || c_copy_txt.copy_ocr_text(),
+                ));
+                let c_exit = ctrl_sec.clone();
+                ocr_bar = ocr_bar.child(icon_button(
+                    "action-ocr-exit",
+                    stroke_icon(ICON_CLOSE, theme.ink_primary, 14),
+                    14.0,
+                    exit_ocr_tip(lang),
+                    ButtonState::NORMAL,
+                    theme,
+                    move || {
+                        c_exit.cancel_ocr();
+                    },
+                ));
 
-            root = root.child(
                 view()
                     .absolute()
-                    .left(px(layout.secondary.x as f32))
-                    .top(px(layout.secondary.y as f32))
+                    .left(move || px(primary_layout.get().secondary.x as f32))
+                    .top(move || px(primary_layout.get().secondary.y as f32))
                     .z_index(49)
-                    .child(ocr_bar),
-            );
-        } else if subbar_tool != AnnotationTool::Select {
-            let secondary = build_secondary_options_bar(&ctrl, subbar_tool, subbar_style, theme, s);
-            root = root.child(
+                    .child(ocr_bar)
+                    .into_element()
+            } else if subbar_tool != AnnotationTool::Select {
+                let secondary =
+                    build_secondary_options_bar(&ctrl_sec, subbar_tool, subbar_style, theme, s);
                 view()
                     .absolute()
-                    .left(px(layout.secondary.x as f32))
-                    .top(px(layout.secondary.y as f32))
+                    .left(move || px(primary_layout.get().secondary.x as f32))
+                    .top(move || px(primary_layout.get().secondary.y as f32))
                     .z_index(49)
-                    .child(secondary),
-            );
-        }
+                    .child(secondary)
+                    .into_element()
+            } else {
+                view().into_element()
+            }
+        });
 
-        root.into_element()
+        view()
+            .child(
+                view()
+                    .absolute()
+                    .left(move || px(primary_layout.get().primary.x as f32))
+                    .top(move || px(primary_layout.get().primary.y as f32))
+                    .z_index(50)
+                    .child(primary),
+            )
+            .child(secondary_slot)
+            .into_element()
     })
 }

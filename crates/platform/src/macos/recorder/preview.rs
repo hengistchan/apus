@@ -315,7 +315,7 @@ fn decode_mp4_preview_stream_via_reader(
             }
         }
 
-        if let Some((prev_ms, prev_size, prev_rgba)) = pending.take() {
+        if keep_going && let Some((prev_ms, prev_size, prev_rgba)) = pending.take() {
             let tail_ms = ((duration_secs * 1_000.0).round() as u64)
                 .saturating_sub(prev_ms)
                 .max(step_ms.round() as u64);

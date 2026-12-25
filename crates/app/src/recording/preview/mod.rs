@@ -1,13 +1,12 @@
 //! Post-recording Preview modal window on NSH v0.11.0.
 //!
-//! Decodes preview frames off-thread via `apus_platform::load_recording_preview_stream`
-//! into NSH `ImageSrc::rgba` and synchronizes audio playback with
-//! [`apus_platform::PreviewAudioPlayer`] (zero direct `objc2` calls in
-//! `apus-app`). Provides interactive Play/Pause, Mute, Playback Speed,
-//! scrubbing, and `TrimRange` timeline handles, supports live MP4 / GIF
-//! switching with FPS & quality presets, runs on-demand 2-pass MP4-to-GIF export
-//! with live progress, and offers Save, Save As, Copy, Open, Reveal, and Discard
-//! actions.
+//! Renders the recorded `.mp4` natively via NSH's `video()` element (`AVPlayer`
+//! / `AVPlayerLayer`) for full-resolution Retina playback with synchronized
+//! audio and zero RGBA frame-buffer heap bloat. Provides interactive
+//! Play/Pause, Mute, Playback Speed, scrubbing, and `TrimRange` timeline
+//! handles, supports live MP4 / GIF switching with FPS & quality presets, runs
+//! on-demand 2-pass MP4-to-GIF export with live progress, and offers Save, Save
+//! As, Copy, Open, Reveal, and Discard actions.
 
 pub mod export;
 pub mod player;
@@ -32,9 +31,7 @@ use nsh_core::prelude::{
 };
 
 use self::export::{GifExportState, PendingGifAction, TempFileRegistry, format_file_size};
-use self::player::{
-    AudioSyncController, DecodedPreviewFrame, build_video_stage, start_preview_playback,
-};
+use self::player::{VideoStageController, build_video_stage, register_preview_cleanup};
 use self::timeline::{TrimDragTarget, build_timeline_section};
 use crate::bridge::AppBridge;
 use crate::i18n::{Strings, resolve_language, strings};
@@ -262,7 +259,7 @@ struct PreviewController {
     playing: Signal<bool>,
     audio_muted: Signal<bool>,
     playback_rate: Signal<f32>,
-    audio: AudioSyncController,
+    player: VideoStageController,
     decoding: Signal<bool>,
     exporting: Signal<bool>,
     status_note: Signal<Option<String>>,
@@ -296,17 +293,14 @@ impl PreviewController {
                 self.seek_playhead_ms(trim.start_ms);
             }
             self.playing.set(true);
-            self.audio.set_rate(self.playback_rate.get_untracked());
-            self.audio.play();
         } else {
             self.playing.set(false);
-            self.audio.pause();
         }
     }
 
     fn seek_playhead_ms(&self, pos_ms: u64) {
         self.playhead_ms.set(pos_ms);
-        self.audio.seek_ms(pos_ms);
+        self.player.seek_ms(pos_ms);
     }
 
     fn step_playhead_by_ms(&self, delta_ms: i64) {
@@ -322,26 +316,17 @@ impl PreviewController {
         }
         .clamp(trim.start_ms, trim.end_ms);
         self.playing.set(false);
-        self.audio.pause();
         self.seek_playhead_ms(next);
     }
 
     fn toggle_mute(&self) {
         let next = !self.audio_muted.get_untracked();
         self.audio_muted.set(next);
-        self.sync_audio_mute();
-    }
-
-    fn sync_audio_mute(&self) {
-        let effective_muted =
-            self.audio_muted.get_untracked() || self.format.get_untracked() == RecordingFormat::Gif;
-        self.audio.set_muted(effective_muted);
     }
 
     fn cycle_playback_rate(&self) {
         let next = player::next_playback_rate(self.playback_rate.get_untracked());
         self.playback_rate.set(next);
-        self.audio.set_rate(next);
     }
 
     fn set_trim_bound_at_playhead(&self, is_start: bool) {
@@ -426,8 +411,10 @@ fn recording_preview_content_inner(
     let gif_export_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
     let share_export_cancels: Arc<Mutex<Vec<Arc<AtomicBool>>>> = Arc::new(Mutex::new(Vec::new()));
 
+    let owner = Owner::current();
+    let player = VideoStageController::new(owner, &rec.temp_path);
     let ctrl = PreviewController {
-        owner: Owner::current(),
+        owner,
         bridge: bridge.clone(),
         temp_path: rec.temp_path.clone(),
         scale_factor: rec.scale_factor.max(1.0),
@@ -441,7 +428,7 @@ fn recording_preview_content_inner(
         playing,
         audio_muted,
         playback_rate,
-        audio: AudioSyncController::default(),
+        player,
         decoding,
         exporting,
         status_note,
@@ -456,13 +443,11 @@ fn recording_preview_content_inner(
         discard_confirm: signal(false),
     };
 
-    let frames: Signal<Vec<DecodedPreviewFrame>> = signal(Vec::new());
-    let frame_timestamps: Signal<Vec<u64>> = signal(Vec::new());
     let track_width = signal(480.0_f32);
     let drag_target: Signal<Option<TrimDragTarget>> = signal(None);
     let drag_initial_trim: Signal<Option<TrimRange>> = signal(None);
 
-    start_preview_playback(&ctrl, frames, frame_timestamps, drag_target);
+    register_preview_cleanup(&ctrl);
 
     // Clear any stale GIF export state if opened in GIF mode; encoding itself
     // runs on demand when Save or Copy is triggered.
@@ -562,8 +547,8 @@ fn recording_preview_content_inner(
         move || build_gif_options_bar(&c, settings_sig)
     });
 
-    // 3. Video preview stage (`ImageSrc::rgba` frame stream with Play/Pause click).
-    let stage = build_video_stage(&ctrl, frames, frame_timestamps, settings_sig);
+    // 3. Native hardware-decoded video preview stage (`AVPlayerLayer`).
+    let stage = build_video_stage(&ctrl, drag_target, settings_sig);
 
     // 4. Playback controls & interactive timeline trim scrubber.
     let timeline = build_timeline_section(
