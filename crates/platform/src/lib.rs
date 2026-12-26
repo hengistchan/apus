@@ -71,10 +71,10 @@ pub use release::{
 pub use services::{PlatformServices, default_services, system_locale};
 pub use system::{
     ProcessMemorySnapshot, RECORDING_EFFECTS_WINDOW_TITLE, enable_vision_worker_subprocess,
-    local_utc_offset_secs, open_file_in_default_app, open_url_in_browser, prefers_reduced_motion,
-    prefers_reduced_transparency, probe_stuck_pin_overlay, process_memory_snapshot,
-    reclaim_idle_memory, recover_unresponsive_pins, run_vision_worker, schedule_memory_relief,
-    shutdown_vision_worker,
+    local_utc_offset_secs, open_file_in_default_app, open_url_in_browser, post_https_bytes,
+    prefers_reduced_motion, prefers_reduced_transparency, probe_stuck_pin_overlay,
+    process_memory_snapshot, reclaim_idle_memory, recover_unresponsive_pins, run_vision_worker,
+    schedule_memory_relief, shutdown_vision_worker,
 };
 pub use traits::{
     ActiveRecording, BarcodeDetection, CapturedFrame, ClipboardImage, ClipboardProvider,

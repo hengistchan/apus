@@ -10,6 +10,7 @@ pub mod accessibility;
 pub(crate) mod av_compat;
 pub mod capture;
 pub mod clipboard;
+pub(crate) mod export;
 pub mod filter;
 pub mod input_monitor;
 pub mod login_item;

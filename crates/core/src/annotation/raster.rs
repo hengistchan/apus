@@ -825,13 +825,30 @@ fn draw_rect_outline(
     thickness: i32,
     color: RgbaColor,
 ) {
-    if x2 <= x1 || y2 <= y1 {
+    let w = x2.saturating_sub(x1);
+    let h = y2.saturating_sub(y1);
+    if w <= 0 || h <= 0 || thickness <= 0 {
         return;
     }
-    fill_rect(image, x1, y1, x2, y1 + thickness, color);
-    fill_rect(image, x1, y2 - thickness, x2, y2, color);
-    fill_rect(image, x1, y1, x1 + thickness, y2, color);
-    fill_rect(image, x2 - thickness, y1, x2, y2, color);
+    let tx = thickness.min(w);
+    let ty = thickness.min(h);
+    // Top edge
+    fill_rect(image, x1, y1, x2, y1 + ty, color);
+    // Bottom edge (skip when overlapping top edge)
+    let bottom_y1 = (y2 - ty).max(y1 + ty);
+    if bottom_y1 < y2 {
+        fill_rect(image, x1, bottom_y1, x2, y2, color);
+    }
+    // Left and right edges strictly between top and bottom to avoid corner double-blending.
+    let mid_y1 = y1 + ty;
+    let mid_y2 = bottom_y1;
+    if mid_y1 < mid_y2 {
+        fill_rect(image, x1, mid_y1, x1 + tx, mid_y2, color);
+        let right_x1 = (x2 - tx).max(x1 + tx);
+        if right_x1 < x2 {
+            fill_rect(image, right_x1, mid_y1, x2, mid_y2, color);
+        }
+    }
 }
 
 fn fill_rect(image: &mut RgbaImageData, x1: i32, y1: i32, x2: i32, y2: i32, color: RgbaColor) {

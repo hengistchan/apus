@@ -131,27 +131,40 @@ impl AppBridge {
                     return;
                 }
                 let pin_frames = bridge.pin_frames_snapshot();
-                let probe = probe_stuck_pin_overlay_hook(&pin_frames);
-                let is_blocking = probe
-                    .as_ref()
-                    .is_some_and(|p| !p.affected_pin_ids.is_empty());
-                let transition = tracker.lock().ok().map(|mut t| t.observe(is_blocking));
-                if let (Some(probe), Some(transition)) = (probe, transition)
-                    && transition.should_report
-                {
-                    tracing::warn!(
-                        target: "apus::pin",
-                        os_version = %probe.os_version,
-                        window_manager_present = probe.window_manager_present,
-                        consecutive_hits = transition.consecutive_hits,
-                        display_count = probe.displays.len(),
-                        affected_pin_ids = ?probe.affected_pin_ids,
-                        blocking_overlays = ?probe.blocking_overlay_frames,
-                        pin_frames = ?probe.pin_frames,
-                        "pin_stuck_overlay detected; user can recover via tray 'Fix Unresponsive Pins'"
-                    );
-                    diagnostics::report_pin_stuck_overlay(&probe, transition.consecutive_hits);
-                }
+                let bridge_bg = bridge.clone();
+                let tracker_bg = Arc::clone(&tracker);
+                crate::ui::spawn_if_live(bridge.owner, async move {
+                    let pin_frames_bg = pin_frames.clone();
+                    let Ok(probe) =
+                        nsh_core::prelude::blocking(move || probe_stuck_pin_overlay_hook(&pin_frames_bg))
+                            .await
+                    else {
+                        return;
+                    };
+                    if !bridge_bg.owner.is_live() {
+                        return;
+                    }
+                    let is_blocking = probe
+                        .as_ref()
+                        .is_some_and(|p| !p.affected_pin_ids.is_empty());
+                    let transition = tracker_bg.lock().ok().map(|mut t| t.observe(is_blocking));
+                    if let (Some(probe), Some(transition)) = (probe, transition)
+                        && transition.should_report
+                    {
+                        tracing::warn!(
+                            target: "apus::pin",
+                            os_version = %probe.os_version,
+                            window_manager_present = probe.window_manager_present,
+                            consecutive_hits = transition.consecutive_hits,
+                            display_count = probe.displays.len(),
+                            affected_pin_ids = ?probe.affected_pin_ids,
+                            blocking_overlays = ?probe.blocking_overlay_frames,
+                            pin_frames = ?probe.pin_frames,
+                            "pin_stuck_overlay detected; user can recover via tray 'Fix Unresponsive Pins'"
+                        );
+                        diagnostics::report_pin_stuck_overlay(&probe, transition.consecutive_hits);
+                    }
+                });
             }));
         });
     }

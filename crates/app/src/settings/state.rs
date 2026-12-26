@@ -784,31 +784,47 @@ impl PrefsState {
     pub(crate) fn reset_permission_records(&self) {
         let lang = self.bridge.current_language();
         let t = strings(lang);
-        let Some(services) = &self.bridge.services else {
+        let Some(services) = self.bridge.services.clone() else {
             self.status_note.set(Some(t.perm_reset_failed.to_string()));
             return;
         };
-        match services.permissions.reset_permission_records() {
-            Ok(()) => {
-                // Re-register the current bundle with Screen Recording (and
-                // Accessibility if Smart Snap is enabled) right after clearing
-                // stale entries so System Settings displays the fresh app.
-                let _ = services.permissions.request_screen_recording();
-                if self
-                    .bridge
-                    .settings_signal()
-                    .get_untracked()
-                    .ui_element_snap
-                {
-                    let _ = services.permissions.request_accessibility();
+        let want_a11y = self
+            .bridge
+            .settings_signal()
+            .get_untracked()
+            .ui_element_snap;
+        let state = self.clone();
+        let owner = self.owner;
+        self.spawn_in_window(async move {
+            let perms = Arc::clone(&services.permissions);
+            let res = blocking(move || {
+                let out = perms.reset_permission_records();
+                if out.is_ok() {
+                    // Re-register the current bundle with Screen Recording (and
+                    // Accessibility if Smart Snap is enabled) right after clearing
+                    // stale entries so System Settings displays the fresh app.
+                    let _ = perms.request_screen_recording();
+                    if want_a11y {
+                        let _ = perms.request_accessibility();
+                    }
                 }
-                self.status_note.set(Some(t.perm_reset_done.to_string()));
+                out
+            })
+            .await;
+            if !owner.is_live() {
+                return;
             }
-            Err(err) => self
-                .status_note
-                .set(Some(format!("{}: {err}", t.perm_reset_failed))),
-        }
-        self.refresh_permission_statuses();
+            match res {
+                Ok(Ok(())) => state.status_note.set(Some(t.perm_reset_done.to_string())),
+                Ok(Err(err)) => state
+                    .status_note
+                    .set(Some(format!("{}: {err}", t.perm_reset_failed))),
+                Err(err) => state
+                    .status_note
+                    .set(Some(format!("{}: {err}", t.perm_reset_failed))),
+            }
+            state.refresh_permission_statuses();
+        });
     }
 
     /// Relaunches Apus after permission changes.

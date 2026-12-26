@@ -324,6 +324,7 @@ impl OcrLayerState {
         if dist >= OCR_DRAG_THRESHOLD_PX {
             self.finish_marquee();
         } else if let Some(idx) = self.hit_test(point) {
+            self.finish_marquee();
             self.toggle_box(idx);
         } else {
             self.clear_selection();

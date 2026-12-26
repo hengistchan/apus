@@ -858,15 +858,16 @@ impl GifPaletteQuantizer {
     pub fn map_rgba(&mut self, rgba: &[u8], width: u16, height: u16) -> QuantizedGifFrame {
         let w = usize::from(width);
         let h = usize::from(height);
-        let pixel_count = w.saturating_mul(h);
-        let mut indices = vec![GIF_TRANSPARENT_INDEX; pixel_count];
-        if pixel_count == 0 || rgba.len() < pixel_count * 4 {
+        let pixel_count = w.checked_mul(h).unwrap_or(0);
+        let expected_bytes = pixel_count.checked_mul(4);
+        if pixel_count == 0 || expected_bytes.is_none_or(|n| rgba.len() < n) {
             return QuantizedGifFrame {
-                indices,
+                indices: Vec::new(),
                 mean_oklab_sq_error: 0.0,
                 has_transparency: false,
             };
         }
+        let mut indices = vec![GIF_TRANSPARENT_INDEX; pixel_count];
 
         let (has_transparency, err_sum, err_samples) =
             if pixel_count >= PARALLEL_MAP_THRESHOLD_PIXELS && h >= 8 {

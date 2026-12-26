@@ -859,15 +859,16 @@ impl OverlayController {
                 let Ok(mut st) = blur_state.lock() else {
                     return;
                 };
+                if st.seq != my_seq {
+                    return;
+                }
                 st.running = false;
                 let pending = st.pending;
                 let p_force = st.pending_force;
                 st.pending = false;
                 st.pending_force = false;
 
-                let resolved = if st.seq == my_seq
-                    && let Ok((entries, _)) = &result
-                {
+                let resolved = if let Ok((entries, _)) = &result {
                     let mut next_cache: Vec<(String, BlurPreviewLayer)> =
                         Vec::with_capacity(entries.len());
                     let mut out_layers: Vec<BlurPreviewLayer> = Vec::with_capacity(entries.len());

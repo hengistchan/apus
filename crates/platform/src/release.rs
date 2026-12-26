@@ -105,6 +105,12 @@ fn curl_get_text(url: &str, accept: &str, proxy: Option<&str>) -> Result<String,
     let mut cmd = std::process::Command::new("/usr/bin/curl");
     cmd.args([
         "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-filesize",
+        "2097152",
         "--max-time",
         "15",
         "-H",
@@ -180,6 +186,10 @@ fn resolve_latest_tag_via_redirect(
     let mut cmd = std::process::Command::new("/usr/bin/curl");
     cmd.args([
         "-sSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
         "--max-time",
         "15",
         "-o",
@@ -218,8 +228,9 @@ fn fetch_release_meta_from_api(
             "update check response missing tag_name".into(),
         ));
     };
+    let expected_prefix = format!("https://github.com/{repo}/");
     let html_url = extract_top_level_json_string(&body, "html_url")
-        .filter(|u| u.starts_with("https://"))
+        .filter(|u| apus_core::ocr::is_safe_https_url(u) && u.starts_with(&expected_prefix))
         .unwrap_or_else(|| format!("https://github.com/{repo}/releases/tag/{tag_name}"));
     Ok((tag_name, html_url))
 }
@@ -308,54 +319,86 @@ fn extract_json_string_at_depth(
     let mut i = 0usize;
     let mut depth = 0usize;
 
+    let parse_hex4 = |idx: &mut usize| -> Option<u16> {
+        let end = idx.checked_add(4)?;
+        if end > len {
+            return None;
+        }
+        let s = json.get(*idx..end)?;
+        let val = u16::from_str_radix(s, 16).ok()?;
+        *idx = end;
+        Some(val)
+    };
+
     let parse_string = |idx: &mut usize| -> Option<String> {
-        if *idx >= len || bytes[*idx] != b'"' {
+        if *idx >= len || !json.is_char_boundary(*idx) || bytes[*idx] != b'"' {
             return None;
         }
         *idx += 1;
         let mut out = String::new();
         while *idx < len {
-            let b = bytes[*idx];
-            *idx += 1;
-            if b == b'\\' {
-                if *idx >= len {
-                    return None;
-                }
-                let esc = bytes[*idx];
-                *idx += 1;
+            let slice = json.get(*idx..)?;
+            let ch = slice.chars().next()?;
+            *idx += ch.len_utf8();
+            if ch == '\\' {
+                let esc_slice = json.get(*idx..)?;
+                let esc = esc_slice.chars().next()?;
+                *idx += esc.len_utf8();
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    _ => out.push(char::from(esc)),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let code = parse_hex4(idx)?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // High surrogate: require a paired low surrogate `\uXXXX`.
+                            let next = json.get(*idx..)?;
+                            if !next.starts_with("\\u") {
+                                return None;
+                            }
+                            *idx += 2;
+                            let low = parse_hex4(idx)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let combined = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10)
+                                + (u32::from(low) - 0xDC00);
+                            out.push(char::from_u32(combined)?);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(u32::from(code))?);
+                        }
+                    }
+                    other => out.push(other),
                 }
-            } else if b == b'"' {
+            } else if ch == '"' {
                 return Some(out);
             } else {
-                // Safe UTF-8 slice advance for multi-byte chars: backtrack 1 and decode char.
-                let slice = &json[(*idx - 1)..];
-                let ch = slice.chars().next()?;
                 out.push(ch);
-                *idx += ch.len_utf8() - 1;
             }
         }
         None
     };
 
     while i < len {
-        match bytes[i] {
-            b'{' | b'[' => {
+        let ch = json.get(i..).and_then(|s| s.chars().next())?;
+        match ch {
+            '{' | '[' => {
                 depth += 1;
                 i += 1;
             }
-            b'}' | b']' => {
+            '}' | ']' => {
                 depth = depth.saturating_sub(1);
                 i += 1;
             }
-            b'"' => {
+            '"' => {
                 let s = parse_string(&mut i)?;
                 if depth == target_depth {
                     let mut j = i;
@@ -375,7 +418,7 @@ fn extract_json_string_at_depth(
                 }
             }
             _ => {
-                i += 1;
+                i += ch.len_utf8();
             }
         }
     }
@@ -408,6 +451,44 @@ mod tests {
     fn ungh_release_tag_parses_nested_release_object_and_ignores_markdown() {
         let sample = r#"{"release":{"id":473292152,"tag":"v0.0.8","markdown":"Mentions \"tag\":\"v9.9.9\""}}"#;
         assert_eq!(extract_ungh_release_tag(sample).as_deref(), Some("v0.0.8"));
+    }
+
+    #[test]
+    fn json_parser_handles_multibyte_escapes_unicode_and_truncation() {
+        let escaped_utf8 = r#"{"body":"\\\u00e9\\中","tag_name":"v1.2.3\u002drc.1"}"#;
+        assert_eq!(
+            extract_top_level_json_string(escaped_utf8, "body").as_deref(),
+            Some("\\é\\中")
+        );
+        assert_eq!(
+            extract_top_level_json_string(escaped_utf8, "tag_name").as_deref(),
+            Some("v1.2.3-rc.1")
+        );
+
+        let surrogate = r#"{"body":"emoji \uD83D\uDE00","tag_name":"v2.0.0"}"#;
+        assert_eq!(
+            extract_top_level_json_string(surrogate, "body").as_deref(),
+            Some("emoji 😀")
+        );
+
+        // Truncated or malformed escapes must return None without panicking.
+        assert_eq!(
+            extract_top_level_json_string(r#"{"tag_name":"\"#, "tag_name"),
+            None
+        );
+        assert_eq!(
+            extract_top_level_json_string(r#"{"tag_name":"\u12"#, "tag_name"),
+            None
+        );
+        assert_eq!(
+            extract_top_level_json_string(r#"{"tag_name":"\uD83D"}"#, "tag_name"),
+            None
+        );
+        assert_eq!(
+            extract_top_level_json_string(r#"{"tag_name":"\uDC00"}"#, "tag_name"),
+            None
+        );
+        assert_eq!(extract_top_level_json_string(r#"{"a":"中"#, "a"), None);
     }
 
     #[test]

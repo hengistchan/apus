@@ -834,34 +834,44 @@ impl ScrollStitcher {
         }
         let add_rows = requested_rows.min(remaining);
         let row_bytes = self.width as usize * 4;
+        let frame_rows_bytes = self.frame_height as usize * row_bytes;
+        let frame_rgba = &next_rgba[..frame_rows_bytes];
+        let trimmed_rows = requested_rows - add_rows;
 
         // Preserve the exact row-count invariant across consecutive downward
         // scrolls: `sum(strips_rows) + trailing_footer_rows == total_height`.
         if self.trailing_footer_rows > 0 {
             let locked_footer = self.trailing_footer_rows;
-            if add_rows + locked_footer <= self.frame_height {
+            if requested_rows + locked_footer <= self.frame_height {
                 // Keep the locked footer height consistent so consecutive scrolls
                 // never desync `total_height` or stamp the footer into the body.
-                let body_end = (self.frame_height - locked_footer) as usize * row_bytes;
                 let body_start =
-                    (self.frame_height - locked_footer - add_rows) as usize * row_bytes;
+                    (self.frame_height - locked_footer - requested_rows) as usize * row_bytes;
+                let body_end = body_start + add_rows as usize * row_bytes;
                 self.strips
-                    .push_back(next_rgba[body_start..body_end].to_vec());
-                copy_slice_into(&mut self.trailing_footer, &next_rgba[body_end..]);
+                    .push_back(frame_rgba[body_start..body_end].to_vec());
+                let footer_start = (self.frame_height - locked_footer) as usize * row_bytes;
+                copy_slice_into(&mut self.trailing_footer, &frame_rgba[footer_start..]);
             } else {
-                // Huge jump where `add_rows + locked_footer > frame_height`:
+                // Huge jump where `requested_rows + locked_footer > frame_height`:
                 // `trailing_footer` is already counted in `total_height`, so
-                // moving it into `strips` adds 0 net rows; append the full
-                // `add_rows` newly revealed rows to preserve the invariant.
+                // moving it into `strips` adds 0 net rows; append `add_rows`
+                // contiguous rows starting adjacent to the previous frame.
                 self.strips
                     .push_back(std::mem::take(&mut self.trailing_footer));
                 self.trailing_footer_rows = 0;
-                let src_start = self.frame_height.saturating_sub(add_rows) as usize * row_bytes;
-                self.strips.push_back(next_rgba[src_start..].to_vec());
+                let start_row = self
+                    .frame_height
+                    .saturating_sub(requested_rows)
+                    .min(self.frame_height.saturating_sub(add_rows));
+                let src_start = start_row as usize * row_bytes;
+                let src_end = src_start + add_rows as usize * row_bytes;
+                self.strips
+                    .push_back(frame_rgba[src_start..src_end].to_vec());
             }
         } else if detected_footer_h >= 8
             && detected_footer_h <= self.frame_height / 3
-            && add_rows + detected_footer_h <= self.frame_height
+            && requested_rows + detected_footer_h <= self.frame_height
             && self
                 .strips
                 .back()
@@ -873,20 +883,30 @@ impl ScrollStitcher {
             if let Some(last_strip) = self.strips.back_mut() {
                 last_strip.truncate(last_strip.len() - footer_bytes);
             }
-            let body_end = (self.frame_height - detected_footer_h) as usize * row_bytes;
             let body_start =
-                (self.frame_height - detected_footer_h - add_rows) as usize * row_bytes;
+                (self.frame_height - detected_footer_h - requested_rows) as usize * row_bytes;
+            let body_end = body_start + add_rows as usize * row_bytes;
             self.strips
-                .push_back(next_rgba[body_start..body_end].to_vec());
-            copy_slice_into(&mut self.trailing_footer, &next_rgba[body_end..]);
+                .push_back(frame_rgba[body_start..body_end].to_vec());
+            let footer_start = (self.frame_height - detected_footer_h) as usize * row_bytes;
+            copy_slice_into(&mut self.trailing_footer, &frame_rgba[footer_start..]);
             self.trailing_footer_rows = detected_footer_h;
         } else {
-            let src_start = (self.frame_height - add_rows) as usize * row_bytes;
-            self.strips.push_back(next_rgba[src_start..].to_vec());
+            let start_row = self
+                .frame_height
+                .saturating_sub(requested_rows)
+                .min(self.frame_height.saturating_sub(add_rows));
+            let src_start = start_row as usize * row_bytes;
+            let src_end = src_start + add_rows as usize * row_bytes;
+            self.strips
+                .push_back(frame_rgba[src_start..src_end].to_vec());
         }
 
         self.total_height += add_rows;
-        self.max_y = new_max_y;
+        self.max_y = new_max_y - i64::from(trimmed_rows);
+        if trimmed_rows > 0 {
+            self.cursor_y = self.max_y;
+        }
         self.last_stitch_edge = StitchEdge::Bottom;
         self.bottom_frame = Arc::clone(&self.last_frame);
         self.bottom_bands = Arc::clone(&self.last_bands);
@@ -919,27 +939,34 @@ impl ScrollStitcher {
         }
         let add_rows = requested_rows.min(remaining);
         let row_bytes = self.width as usize * 4;
+        let frame_rows_bytes = self.frame_height as usize * row_bytes;
+        let frame_rgba = &next_rgba[..frame_rows_bytes];
+        let trimmed_rows = requested_rows - add_rows;
 
         // Mirror `commit_downward`'s sticky-footer invariant for sticky headers:
         // `leading_header + sum(strips) + trailing_footer == total_height`.
         if self.leading_header_rows > 0 {
             let locked_header = self.leading_header_rows;
-            if add_rows + locked_header <= self.frame_height {
-                let body_start = locked_header as usize * row_bytes;
-                let body_end = (locked_header + add_rows) as usize * row_bytes;
-                copy_slice_into(&mut self.leading_header, &next_rgba[..body_start]);
+            if requested_rows + locked_header <= self.frame_height {
+                let header_end = locked_header as usize * row_bytes;
+                let body_start = (locked_header + trimmed_rows) as usize * row_bytes;
+                let body_end = body_start + add_rows as usize * row_bytes;
+                copy_slice_into(&mut self.leading_header, &frame_rgba[..header_end]);
                 self.strips
-                    .push_front(next_rgba[body_start..body_end].to_vec());
+                    .push_front(frame_rgba[body_start..body_end].to_vec());
             } else {
                 self.strips
                     .push_front(std::mem::take(&mut self.leading_header));
                 self.leading_header_rows = 0;
-                let add_bytes = add_rows as usize * row_bytes;
-                self.strips.push_front(next_rgba[..add_bytes].to_vec());
+                let start_row = trimmed_rows.min(self.frame_height.saturating_sub(add_rows));
+                let src_start = start_row as usize * row_bytes;
+                let src_end = src_start + add_rows as usize * row_bytes;
+                self.strips
+                    .push_front(frame_rgba[src_start..src_end].to_vec());
             }
         } else if detected_header_h >= 8
             && detected_header_h <= self.frame_height / 3
-            && add_rows + detected_header_h <= self.frame_height
+            && requested_rows + detected_header_h <= self.frame_height
             && self
                 .strips
                 .front()
@@ -949,18 +976,25 @@ impl ScrollStitcher {
             if let Some(first_strip) = self.strips.front_mut() {
                 first_strip.drain(..header_bytes);
             }
-            let body_end = (detected_header_h + add_rows) as usize * row_bytes;
-            copy_slice_into(&mut self.leading_header, &next_rgba[..header_bytes]);
+            let body_start = (detected_header_h + trimmed_rows) as usize * row_bytes;
+            let body_end = body_start + add_rows as usize * row_bytes;
+            copy_slice_into(&mut self.leading_header, &frame_rgba[..header_bytes]);
             self.strips
-                .push_front(next_rgba[header_bytes..body_end].to_vec());
+                .push_front(frame_rgba[body_start..body_end].to_vec());
             self.leading_header_rows = detected_header_h;
         } else {
-            let new_top_bytes = add_rows as usize * row_bytes;
-            self.strips.push_front(next_rgba[..new_top_bytes].to_vec());
+            let start_row = trimmed_rows.min(self.frame_height.saturating_sub(add_rows));
+            let src_start = start_row as usize * row_bytes;
+            let src_end = src_start + add_rows as usize * row_bytes;
+            self.strips
+                .push_front(frame_rgba[src_start..src_end].to_vec());
         }
 
         self.total_height += add_rows;
-        self.min_y = new_min_y;
+        self.min_y = new_min_y + i64::from(trimmed_rows);
+        if trimmed_rows > 0 {
+            self.cursor_y = self.min_y;
+        }
         self.last_stitch_edge = StitchEdge::Top;
         self.top_frame = Arc::clone(&self.last_frame);
         self.top_bands = Arc::clone(&self.last_bands);

@@ -468,7 +468,12 @@ pub fn compute_gif_delta_patch_into(
         }
     }
 
-    Some((min_x as u16, min_y as u16, dirty_w as u16, dirty_h as u16))
+    Some((
+        u16::try_from(min_x).ok()?,
+        u16::try_from(min_y).ok()?,
+        u16::try_from(dirty_w).ok()?,
+        u16::try_from(dirty_h).ok()?,
+    ))
 }
 
 /// Computes the tight changed sub-rectangle between `prev` and `curr` (both

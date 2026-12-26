@@ -8,8 +8,8 @@ use apus_core::pin::rect_intersects;
 use apus_core::window::{WindowInfo, WindowSnapshot};
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CGRect,
-    ConcreteType,
+    CFArray, CFBoolean, CFDictionary, CFGetTypeID, CFNumber, CFNumberType, CFRetained, CFString,
+    CFType, CGRect, ConcreteType,
 };
 use objc2_core_graphics::{
     CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
@@ -67,8 +67,11 @@ impl WindowDetector for MacWindowDetector {
             if raw_ptr.is_null() {
                 continue;
             }
-            // SAFETY: Each entry in `CGWindowListCopyWindowInfo` is a valid `CFDictionary`.
-            let dict = unsafe { &*raw_ptr.cast::<CFDictionary>() };
+            // SAFETY: `raw_ptr` is non-null from `CGWindowListCopyWindowInfo`;
+            // verify runtime `CFTypeID` before constructing `&CFDictionary`.
+            let Some(dict) = (unsafe { as_cf_type::<CFDictionary>(raw_ptr) }) else {
+                continue;
+            };
 
             let layer = dict_i32(dict, "kCGWindowLayer").unwrap_or(0);
             if !(0..=MAX_SNAP_WINDOW_LAYER).contains(&layer) {
@@ -188,6 +191,21 @@ fn should_include_window(
     true
 }
 
+/// Verifies a non-null CoreFoundation object pointer's runtime `CFTypeID`
+/// before constructing a concrete shared reference `&T`.
+///
+/// # Safety
+/// `ptr` must be non-null and point to a valid, live CoreFoundation object.
+unsafe fn as_cf_type<'a, T: ConcreteType>(ptr: *const c_void) -> Option<&'a T> {
+    // SAFETY: Caller guarantees `ptr` is a valid CoreFoundation object.
+    let cf_type = unsafe { &*ptr.cast::<CFType>() };
+    if CFGetTypeID(Some(cf_type)) != T::type_id() {
+        return None;
+    }
+    // SAFETY: `CFGetTypeID` matched `T::type_id()`, so `ptr` is an instance of `T`.
+    Some(unsafe { &*ptr.cast::<T>() })
+}
+
 fn dict_value(dict: &CFDictionary, key: &'static str) -> Option<*const c_void> {
     let cf_key = CFString::from_static_str(key);
     // SAFETY: `cf_key` is a valid `CFString` key; `dict` is a valid `CFDictionary`.
@@ -197,12 +215,8 @@ fn dict_value(dict: &CFDictionary, key: &'static str) -> Option<*const c_void> {
 
 fn dict_i32(dict: &CFDictionary, key: &'static str) -> Option<i32> {
     let ptr = dict_value(dict, key)?;
-    // SAFETY: Caller requests an integer property from the CGWindow dictionary;
-    // verify the CoreFoundation runtime type ID before reading as `CFNumber`.
-    let num = unsafe { &*ptr.cast::<CFNumber>() };
-    if objc2_core_foundation::CFGetTypeID(Some(num)) != CFNumber::type_id() {
-        return None;
-    }
+    // SAFETY: `dict_value` returns a non-null CoreFoundation value owned by `dict`.
+    let num = unsafe { as_cf_type::<CFNumber>(ptr) }?;
     let mut out: i32 = 0;
     // SAFETY: `out` is a valid mutable `i32` matching `CFNumberType::SInt32Type`.
     let ok = unsafe {
@@ -216,12 +230,8 @@ fn dict_i32(dict: &CFDictionary, key: &'static str) -> Option<i32> {
 
 fn dict_f64(dict: &CFDictionary, key: &'static str) -> Option<f64> {
     let ptr = dict_value(dict, key)?;
-    // SAFETY: Caller requests a floating-point property (`kCGWindowAlpha`);
-    // verify the CoreFoundation runtime type ID before reading as `CFNumber`.
-    let num = unsafe { &*ptr.cast::<CFNumber>() };
-    if objc2_core_foundation::CFGetTypeID(Some(num)) != CFNumber::type_id() {
-        return None;
-    }
+    // SAFETY: `dict_value` returns a non-null CoreFoundation value owned by `dict`.
+    let num = unsafe { as_cf_type::<CFNumber>(ptr) }?;
     let mut out: f64 = 0.0;
     // SAFETY: `out` is a valid mutable `f64` matching `CFNumberType::Float64Type`.
     let ok = unsafe {
@@ -235,33 +245,22 @@ fn dict_f64(dict: &CFDictionary, key: &'static str) -> Option<f64> {
 
 fn dict_bool(dict: &CFDictionary, key: &'static str) -> Option<bool> {
     let ptr = dict_value(dict, key)?;
-    // SAFETY: Caller requests a boolean property (`kCGWindowIsOnscreen`);
-    // verify runtime type ID before reading as `CFBoolean`.
-    let boolean = unsafe { &*ptr.cast::<CFBoolean>() };
-    if objc2_core_foundation::CFGetTypeID(Some(boolean)) != CFBoolean::type_id() {
-        return None;
-    }
+    // SAFETY: `dict_value` returns a non-null CoreFoundation value owned by `dict`.
+    let boolean = unsafe { as_cf_type::<CFBoolean>(ptr) }?;
     Some(boolean.value())
 }
 
 pub(crate) fn dict_string(dict: &CFDictionary, key: &'static str) -> Option<String> {
     let ptr = dict_value(dict, key)?;
-    // SAFETY: Caller requests a string property (`kCGWindowOwnerName` / `kCGWindowName`);
-    // verify runtime type ID before reading as `CFString`.
-    let cf_str = unsafe { &*ptr.cast::<CFString>() };
-    if objc2_core_foundation::CFGetTypeID(Some(cf_str)) != CFString::type_id() {
-        return None;
-    }
+    // SAFETY: `dict_value` returns a non-null CoreFoundation value owned by `dict`.
+    let cf_str = unsafe { as_cf_type::<CFString>(ptr) }?;
     Some(cf_str.to_string())
 }
 
 pub(crate) fn dict_rect(dict: &CFDictionary, key: &'static str) -> Option<LogicalRect> {
     let ptr = dict_value(dict, key)?;
-    // SAFETY: `kCGWindowBounds` is a `CFDictionary` representing a `CGRect`.
-    let bounds_dict = unsafe { &*ptr.cast::<CFDictionary>() };
-    if objc2_core_foundation::CFGetTypeID(Some(bounds_dict)) != CFDictionary::type_id() {
-        return None;
-    }
+    // SAFETY: `dict_value` returns a non-null CoreFoundation value owned by `dict`.
+    let bounds_dict = unsafe { as_cf_type::<CFDictionary>(ptr) }?;
     let mut rect = CGRect::default();
     // SAFETY: `rect` is a valid mutable `CGRect` out-pointer.
     let ok = unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds_dict), &mut rect) };
@@ -298,8 +297,11 @@ pub fn probe_stuck_pin_overlay(pin_bounds: &[LogicalRect]) -> bool {
         if raw_ptr.is_null() {
             continue;
         }
-        // SAFETY: Each entry in `CGWindowListCopyWindowInfo` is a valid `CFDictionary`.
-        let dict = unsafe { &*raw_ptr.cast::<CFDictionary>() };
+        // SAFETY: `raw_ptr` is non-null from `CGWindowListCopyWindowInfo`;
+        // verify runtime `CFTypeID` before constructing `&CFDictionary`.
+        let Some(dict) = (unsafe { as_cf_type::<CFDictionary>(raw_ptr) }) else {
+            continue;
+        };
         let Some(owner) = dict_string(dict, "kCGWindowOwnerName") else {
             continue;
         };

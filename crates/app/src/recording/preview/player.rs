@@ -151,6 +151,7 @@ pub(super) fn register_preview_cleanup(ctrl: &PreviewController) {
         alive_cleanup.store(false, Ordering::SeqCst);
         ctrl_cleanup.player.close();
         ctrl_cleanup.cancel_gif_export_background_only();
+        ctrl_cleanup.cancel_share_gif_exports();
         ctrl_cleanup.temp_files.cleanup_all();
     });
 }
