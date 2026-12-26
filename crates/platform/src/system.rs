@@ -196,6 +196,61 @@ pub fn open_file_in_default_app(path: &std::path::Path) -> Result<(), PlatformEr
     }
 }
 
+/// Sends a best-effort HTTPS POST request with a binary payload (used by
+/// anonymous diagnostics transport so `apus-app` never invokes `/usr/bin/curl`
+/// directly).
+pub fn post_https_bytes(
+    url: &str,
+    content_type: &str,
+    headers: &[(&str, &str)],
+    user_agent: &str,
+    payload: &[u8],
+) {
+    if !apus_core::ocr::is_safe_https_url(url) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.args([
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "10",
+            "-X",
+            "POST",
+            "-H",
+            &format!("Content-Type: {content_type}"),
+        ]);
+        for &(name, value) in headers {
+            cmd.args(["-H", &format!("{name}: {value}")]);
+        }
+        cmd.args(["-A", user_agent, "--data-binary", "@-", url])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let Ok(mut child) = cmd.spawn() else {
+            return;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload);
+        }
+        let _ = child.wait();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (content_type, headers, user_agent, payload);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
