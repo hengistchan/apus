@@ -21,6 +21,12 @@ const STAGING_DIR_PREFIX: &str = "apus-update-";
 /// Upper bound for a single package download.
 const DOWNLOAD_TIMEOUT_SECS: &str = "900";
 
+/// Maximum allowed size of a detached Ed25519 signature file (bytes).
+const MAX_SIG_BYTES: u64 = 1024;
+
+/// Maximum allowed size of an update ZIP archive (200 MiB).
+const MAX_UPDATE_ZIP_BYTES: u64 = 200 * 1024 * 1024;
+
 /// Swaps the app bundle once the running process has exited, restoring the
 /// previous bundle if the move fails, then relaunches. Aborts cleanly without
 /// touching the running app if the old process does not exit within 15s.
@@ -40,6 +46,7 @@ if mv "$target" "$bak"; then
     rm -rf "$bak"
     /usr/bin/xattr -cr "$target" 2>/dev/null || true
   else
+    rm -rf "$target"
     mv "$bak" "$target"
   fi
 fi
@@ -73,9 +80,20 @@ fn backend(msg: impl Into<String>) -> PlatformError {
 }
 
 fn staging_root(app_path: &Path) -> Option<&Path> {
+    if app_path.file_name()? != std::ffi::OsStr::new("Apus.app") {
+        return None;
+    }
     let root = app_path.parent()?.parent()?;
     let name = root.file_name()?.to_str()?;
-    name.starts_with(STAGING_DIR_PREFIX).then_some(root)
+    if !name.starts_with(STAGING_DIR_PREFIX) {
+        return None;
+    }
+    let temp_dir = std::env::temp_dir();
+    let root_parent = root.parent()?;
+    let in_temp = root_parent == temp_dir
+        || (std::fs::canonicalize(root_parent).ok() == std::fs::canonicalize(&temp_dir).ok()
+            && std::fs::canonicalize(&temp_dir).is_ok());
+    in_temp.then_some(root)
 }
 
 fn cleanup_staging_dir(app_path: &Path) {
@@ -84,17 +102,49 @@ fn cleanup_staging_dir(app_path: &Path) {
     }
 }
 
-fn curl_command(proxy: Option<&str>) -> Command {
+fn curl_command(proxy: Option<&str>, enforce_https: bool) -> Command {
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.args(["-fsSL", "-A", "Apus"]);
+    if enforce_https {
+        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
+    }
     if let Some(p) = proxy {
         cmd.args(["--proxy", p]);
     }
     cmd
 }
 
-fn remote_content_length(url: &str, proxy: Option<&str>) -> Option<u64> {
-    let out = curl_command(proxy)
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PlatformError> {
+    use std::io::Read;
+    let file =
+        std::fs::File::open(path).map_err(|e| backend(format!("cannot open package: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| backend(format!("cannot stat package: {e}")))?;
+    if meta.len() == 0 {
+        return Err(backend("update package is empty"));
+    }
+    if meta.len() > max_bytes {
+        return Err(backend(format!(
+            "update package exceeds maximum allowed size ({} bytes)",
+            max_bytes
+        )));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| backend(format!("cannot read package: {e}")))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(backend(format!(
+            "update package exceeds maximum allowed size ({} bytes)",
+            max_bytes
+        )));
+    }
+    Ok(buf)
+}
+
+fn remote_content_length(url: &str, proxy: Option<&str>, enforce_https: bool) -> Option<u64> {
+    let out = curl_command(proxy, enforce_https)
         .args(["-I", "--max-time", "15", url])
         .output()
         .ok()?;
@@ -144,6 +194,7 @@ pub fn download_update(
         &zip_url,
         &sig_url,
         proxy,
+        true,
         on_progress,
         cancel,
     );
@@ -161,6 +212,7 @@ fn stage_update(
     zip_url: &str,
     sig_url: &str,
     proxy: Option<&str>,
+    enforce_https: bool,
     on_progress: &mut dyn FnMut(UpdateProgress),
     cancel: &AtomicBool,
 ) -> Result<StagedUpdate, PlatformError> {
@@ -169,12 +221,21 @@ fn stage_update(
     }
 
     // Fail fast before downloading the full archive if this release has no signature.
-    let signature = curl_command(proxy)
-        .args(["--max-time", "30", sig_url])
+    let signature = curl_command(proxy, enforce_https)
+        .args([
+            "--max-time",
+            "30",
+            "--max-filesize",
+            &MAX_SIG_BYTES.to_string(),
+            sig_url,
+        ])
         .output()
         .map_err(|e| backend(format!("cannot fetch signature: {e}")))?;
     if !signature.status.success() {
         return Err(backend("update signature is not published"));
+    }
+    if signature.stdout.len() as u64 > MAX_SIG_BYTES {
+        return Err(backend("update signature exceeds maximum allowed size"));
     }
     let sig_hex = String::from_utf8_lossy(&signature.stdout)
         .trim()
@@ -184,10 +245,23 @@ fn stage_update(
     }
 
     let zip_path = work_dir.join("update.zip");
-    let total = remote_content_length(zip_url, proxy);
+    let total = remote_content_length(zip_url, proxy, enforce_https);
+    if let Some(len) = total
+        && len > MAX_UPDATE_ZIP_BYTES
+    {
+        return Err(backend(format!(
+            "update package exceeds maximum allowed size ({MAX_UPDATE_ZIP_BYTES} bytes)"
+        )));
+    }
 
-    let mut child = curl_command(proxy)
-        .args(["--max-time", DOWNLOAD_TIMEOUT_SECS, "-o"])
+    let mut child = curl_command(proxy, enforce_https)
+        .args([
+            "--max-time",
+            DOWNLOAD_TIMEOUT_SECS,
+            "--max-filesize",
+            &MAX_UPDATE_ZIP_BYTES.to_string(),
+            "-o",
+        ])
         .arg(&zip_path)
         .arg(zip_url)
         .stdout(Stdio::null())
@@ -231,8 +305,7 @@ fn stage_update(
     });
 
     // Authenticate before touching the archive contents.
-    let zip_bytes =
-        std::fs::read(&zip_path).map_err(|e| backend(format!("cannot read package: {e}")))?;
+    let zip_bytes = read_file_bounded(&zip_path, MAX_UPDATE_ZIP_BYTES)?;
     verify_update_signature(public_key_hex, &zip_bytes, &sig_hex)?;
     drop(zip_bytes);
 
@@ -348,8 +421,7 @@ pub fn install_update(staged: &StagedUpdate) -> Result<(), PlatformError> {
         ensure_writable(parent)?;
         verify_bundle(&staged.app_path, &staged.tag, env!("CARGO_PKG_VERSION"))?;
         let work_dir = staging_root(&staged.app_path)
-            .or_else(|| staged.app_path.parent())
-            .ok_or_else(|| backend("staged update has no parent folder"))?;
+            .ok_or_else(|| backend("staged update is outside the Apus staging directory"))?;
         spawn_detached(INSTALL_SCRIPT, &[&staged.app_path, &target, work_dir])
     })();
     if result.is_err() {
@@ -446,6 +518,7 @@ mod tests {
             zip,
             sig,
             None,
+            false,
             &mut |_| {},
             &AtomicBool::new(false),
         )
@@ -500,10 +573,37 @@ mod tests {
             "file:///dev/null",
             "file:///dev/null",
             None,
+            true,
             &mut |_| {},
             &AtomicBool::new(true),
         );
         assert!(err.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn https_policy_rejects_file_urls_and_staging_root_refuses_arbitrary_paths() {
+        let dir = std::env::temp_dir().join(format!("apus-updater-proto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = stage_update(
+            &dir,
+            "00",
+            "v9.9.9",
+            "file:///etc/hosts",
+            "file:///etc/hosts",
+            None,
+            true,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        );
+        assert!(err.is_err());
+        assert!(staging_root(Path::new("/Applications/Apus.app")).is_none());
+        let valid_root = std::env::temp_dir().join(format!("{STAGING_DIR_PREFIX}test-1"));
+        assert_eq!(
+            staging_root(&valid_root.join("extracted/Apus.app")),
+            Some(valid_root.as_path())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

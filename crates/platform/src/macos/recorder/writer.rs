@@ -907,8 +907,27 @@ impl MacMp4Recording {
             };
         }
 
+        // Check writer status before finalizing: calling `markAsFinished` or
+        // `finishWritingWithCompletionHandler` on a failed/non-writing
+        // `AVAssetWriter` raises `NSInternalInconsistencyException`.
+        // SAFETY: `AVAssetWriter::status` and `error` are read-only getters.
+        let writer_status = unsafe { self.writer.status() };
+        if writer_status != AVAssetWriterStatus::Writing {
+            // SAFETY: `AVAssetWriter::error` is a read-only getter.
+            let msg = unsafe {
+                self.writer.error().map_or_else(
+                    || format!("unexpected AVAssetWriter status {writer_status:?}"),
+                    |e| e.localizedDescription().to_string(),
+                )
+            };
+            return Err(PlatformError::Backend(format!(
+                "MP4 recording failed before finalizing: {msg}"
+            )));
+        }
+
         // SAFETY: `AVAssetWriter` inputs and `finishWritingWithCompletionHandler`
-        // are called after `SCStream` has stopped delivering buffers.
+        // are called after `SCStream` has stopped delivering buffers and status
+        // is verified to be `Writing`.
         unsafe {
             self.video_input.markAsFinished();
             if let Some(ref input) = self.sys_audio_input {

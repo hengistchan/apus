@@ -97,8 +97,6 @@ fn trim_mp4_inner(
 
     let src_ns = NSString::from_str(&src_path.to_string_lossy());
     let src_url = NSURL::fileURLWithPath(&src_ns);
-    let dst_ns = NSString::from_str(&dst_path.to_string_lossy());
-    let dst_url = NSURL::fileURLWithPath(&dst_ns);
 
     let start = CMTime {
         value: (start_ms as i64) * 600 / 1000,
@@ -115,12 +113,20 @@ fn trim_mp4_inner(
     let range = CMTimeRange { start, duration };
 
     let run_export = |asset_ref: &AVAsset, preset: &NSString| -> Result<(), PlatformError> {
-        if dst_path.exists() {
-            let _ = std::fs::remove_file(dst_path);
+        let parent = dst_path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = dst_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("trim.mp4");
+        let tmp_path = parent.join(format!(".{stem}.apus-trim-{}.mp4", std::process::id()));
+        if tmp_path.exists() {
+            let _ = std::fs::remove_file(&tmp_path);
         }
+        let tmp_ns = NSString::from_str(&tmp_path.to_string_lossy());
+        let tmp_url = NSURL::fileURLWithPath(&tmp_ns);
         // SAFETY: Standard AVFoundation `AVAssetExportSession` usage on a
         // background thread; completion block signals via `sync_channel`.
-        unsafe {
+        let export_res = unsafe {
             let session =
                 AVAssetExportSession::exportSessionWithAsset_presetName(asset_ref, preset)
                     .ok_or_else(|| {
@@ -129,7 +135,7 @@ fn trim_mp4_inner(
                         )
                     })?;
 
-            session.setOutputURL(Some(&dst_url));
+            session.setOutputURL(Some(&tmp_url));
             session.setOutputFileType(AVFileTypeMPEG4);
             session.setShouldOptimizeForNetworkUse(true);
             session.setTimeRange(range);
@@ -147,17 +153,27 @@ fn trim_mp4_inner(
 
             if rx.recv_timeout(Duration::from_secs(60)).is_err() {
                 session.cancelExport();
-                return Err(PlatformError::Backend("MP4 trim export timed out".into()));
-            }
-
-            let status = session.status();
-            if status == AVAssetExportSessionStatus::Completed {
-                Ok(())
+                Err(PlatformError::Backend("MP4 trim export timed out".into()))
             } else {
-                let reason = session
-                    .error()
-                    .map_or_else(|| format!("status {:?}", status), |e| e.to_string());
-                Err(PlatformError::Backend(format!("MP4 trim failed: {reason}")))
+                let status = session.status();
+                if status == AVAssetExportSessionStatus::Completed {
+                    Ok(())
+                } else {
+                    let reason = session
+                        .error()
+                        .map_or_else(|| format!("status {:?}", status), |e| e.to_string());
+                    Err(PlatformError::Backend(format!("MP4 trim failed: {reason}")))
+                }
+            }
+        };
+        match export_res {
+            Ok(()) => std::fs::rename(&tmp_path, dst_path).map_err(|err| {
+                let _ = std::fs::remove_file(&tmp_path);
+                PlatformError::Backend(format!("failed to finalize trimmed MP4: {err}"))
+            }),
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(err)
             }
         }
     };

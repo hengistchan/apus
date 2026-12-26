@@ -24,11 +24,28 @@ fn run() -> Result<(), String> {
         .as_slice()
     {
         ["keygen", out] => {
+            use std::io::Write;
             let mut seed = [0_u8; 32];
             std::fs::File::open("/dev/urandom")
                 .and_then(|mut f| f.read_exact(&mut seed))
                 .map_err(|e| format!("cannot read /dev/urandom: {e}"))?;
-            std::fs::write(out, format!("{}\n", to_hex(&seed)))
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(out)
+                .map_err(|e| format!("cannot create {out}: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("cannot chmod {out}: {e}"))?;
+            }
+            file.write_all(format!("{}\n", to_hex(&seed)).as_bytes())
                 .map_err(|e| format!("cannot write {out}: {e}"))?;
             let key = SigningKey::from_bytes(&seed);
             println!("{}", to_hex(key.verifying_key().as_bytes()));
