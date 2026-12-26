@@ -459,6 +459,13 @@ impl PrefsState {
             .update_settings_without_shortcut_resync(|s| s.save_notifications = enabled);
     }
 
+    /// Updates the delayed screenshot capture wait duration (`1..=30` seconds).
+    pub(crate) fn select_capture_delay_secs(&self, secs: u8) {
+        let normalized = apus_core::settings::normalize_capture_delay_secs(secs);
+        self.bridge
+            .update_settings_without_shortcut_resync(|s| s.capture_delay_secs = normalized);
+    }
+
     /// Updates the pre-recording countdown duration (`0` = Off, `3` = 3s).
     pub(crate) fn select_recording_countdown(&self, secs: u8) {
         let normalized = if secs >= 3 { 3 } else { 0 };
@@ -1172,6 +1179,13 @@ mod tests {
                 assert_eq!(bridge.settings_snapshot().jpeg_quality, MIN_JPEG_QUALITY);
                 state.select_jpeg_quality(250);
                 assert_eq!(bridge.settings_snapshot().jpeg_quality, MAX_JPEG_QUALITY);
+                state.select_capture_delay_secs(0);
+                assert_eq!(bridge.settings_snapshot().capture_delay_secs, 1);
+                state.select_capture_delay_secs(7);
+                assert_eq!(bridge.settings_snapshot().capture_delay_secs, 7);
+                state.select_capture_delay_secs(99);
+                assert_eq!(bridge.settings_snapshot().capture_delay_secs, 30);
+
                 state.select_recording_countdown(2);
                 assert_eq!(bridge.settings_snapshot().recording_countdown_secs, 0);
                 state.select_recording_countdown(5);

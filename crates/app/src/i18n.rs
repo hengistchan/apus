@@ -220,6 +220,8 @@ pub struct Strings {
     pub filename_preset_unix: &'static str,
     pub save_notifications_label: &'static str,
     pub save_notifications_desc: &'static str,
+    pub capture_delay_label: &'static str,
+    pub capture_delay_desc: &'static str,
     pub rec_countdown_label: &'static str,
     pub rec_countdown_desc: &'static str,
     pub rec_countdown_off: &'static str,
@@ -467,6 +469,8 @@ const EN: Strings = Strings {
     filename_preset_unix: "Timestamp",
     save_notifications_label: "Notifications",
     save_notifications_desc: "Show a notification after saving a screenshot",
+    capture_delay_label: "Capture delay",
+    capture_delay_desc: "Wait time used by the menu-bar delayed screenshot item (1–30s)",
     rec_countdown_label: "Countdown",
     rec_countdown_desc: "Optional delay before screen recording begins",
     rec_countdown_off: "Off",
@@ -710,6 +714,8 @@ const ZH_CN: Strings = Strings {
     filename_preset_unix: "时间戳",
     save_notifications_label: "保存通知",
     save_notifications_desc: "保存截图后显示系统通知",
+    capture_delay_label: "延时截图等待",
+    capture_delay_desc: "顶部菜单栏延时截取区域使用的等待秒数（1–30 秒）",
     rec_countdown_label: "录制倒计时",
     rec_countdown_desc: "开始录屏前的倒计时缓冲",
     rec_countdown_off: "关闭",
@@ -851,6 +857,26 @@ pub fn fmt_copied_hex(lang: ResolvedLanguage, hex: &str) -> String {
         ResolvedLanguage::En => format!("Copied {hex}"),
         ResolvedLanguage::ZhCn => format!("已复制 {hex}"),
     }
+}
+
+/// Formats localized whole-second duration label (e.g. `"3s"` / `"3 秒"`).
+#[must_use]
+pub fn fmt_duration_secs(lang: ResolvedLanguage, secs: u8) -> String {
+    match lang {
+        ResolvedLanguage::En => format!("{secs}s"),
+        ResolvedLanguage::ZhCn => format!("{secs} 秒"),
+    }
+}
+
+/// Formats the single menu-bar delayed screenshot item with the configured wait seconds.
+#[must_use]
+pub fn fmt_tray_capture_area_delayed(lang: ResolvedLanguage, secs: u8) -> String {
+    let t = strings(lang);
+    format!(
+        "{} ({})",
+        t.tray_capture_area,
+        fmt_duration_secs(lang, secs)
+    )
 }
 
 /// Formats localized Smart Pin opacity toast.
@@ -1181,6 +1207,8 @@ mod tests {
                 ("filename_preset_unix", catalog.filename_preset_unix),
                 ("save_notifications_label", catalog.save_notifications_label),
                 ("save_notifications_desc", catalog.save_notifications_desc),
+                ("capture_delay_label", catalog.capture_delay_label),
+                ("capture_delay_desc", catalog.capture_delay_desc),
                 ("rec_countdown_label", catalog.rec_countdown_label),
                 ("rec_countdown_desc", catalog.rec_countdown_desc),
                 ("rec_countdown_off", catalog.rec_countdown_off),

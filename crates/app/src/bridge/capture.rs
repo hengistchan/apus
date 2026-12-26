@@ -94,20 +94,25 @@ impl AppBridge {
     }
 
     /// Starts a capture session after waiting for `delay`.
+    pub fn start_capture_delayed(&self, mode: OverlayMode, delay: CaptureDelay) {
+        self.start_capture_delayed_secs(mode, delay.seconds());
+    }
+
+    /// Starts a capture session after waiting `delay_secs` whole seconds.
     ///
     /// Timers run under the root [`AppBridge`] [`Owner`](nsh_core::prelude::Owner)
     /// and check `owner.is_live()` before firing so app teardown cancels pending
     /// delayed captures cleanly.
-    pub fn start_capture_delayed(&self, mode: OverlayMode, delay: CaptureDelay) {
+    pub fn start_capture_delayed_secs(&self, mode: OverlayMode, delay_secs: u8) {
         let generation = self.capture_delay_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        if delay == CaptureDelay::None {
+        if delay_secs == 0 {
             self.start_capture(mode);
             return;
         }
         if !self.owner.is_live() {
             return;
         }
-        let secs = u64::from(delay.seconds());
+        let secs = u64::from(delay_secs);
         tracing::info!(mode = ?mode, delay_secs = secs, "scheduled delayed capture");
         let bridge = self.clone();
         self.owner.run(|| {

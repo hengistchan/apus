@@ -379,6 +379,7 @@ impl AppBridge {
         if prev.language != updated.language
             || prev.capture_hotkey != updated.capture_hotkey
             || prev.record_hotkey != updated.record_hotkey
+            || prev.capture_delay_secs != updated.capture_delay_secs
         {
             self.sync_tray();
         }

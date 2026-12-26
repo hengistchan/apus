@@ -295,6 +295,25 @@ impl LanguagePreference {
 }
 
 /// Persisted Apus user preferences.
+/// Minimum configurable delayed-capture wait time (in seconds).
+pub const MIN_CAPTURE_DELAY_SECS: u8 = 1;
+/// Maximum configurable delayed-capture wait time (in seconds).
+pub const MAX_CAPTURE_DELAY_SECS: u8 = 30;
+/// Default delayed-capture wait time (in seconds).
+pub const DEFAULT_CAPTURE_DELAY_SECS: u8 = 3;
+
+/// Clamps `secs` to the supported delayed-capture range (`1..=30`).
+#[must_use]
+pub const fn normalize_capture_delay_secs(secs: u8) -> u8 {
+    if secs < MIN_CAPTURE_DELAY_SECS {
+        MIN_CAPTURE_DELAY_SECS
+    } else if secs > MAX_CAPTURE_DELAY_SECS {
+        MAX_CAPTURE_DELAY_SECS
+    } else {
+        secs
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
     /// Global shortcut used to trigger capture.
@@ -328,6 +347,8 @@ pub struct AppSettings {
     pub filename_template: String,
     /// Show a confirmation notification after saving a screenshot or recording.
     pub save_notifications: bool,
+    /// Delayed screenshot capture wait time in seconds (`1..=30`, default `3`).
+    pub capture_delay_secs: u8,
     /// Pre-recording countdown in seconds (`0` or `3`).
     pub recording_countdown_secs: u8,
     /// Persisted screen-recording preferences (format, codec, FPS, audio, overlays).
@@ -352,6 +373,7 @@ impl Default for AppSettings {
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_string(),
             save_notifications: true,
+            capture_delay_secs: DEFAULT_CAPTURE_DELAY_SECS,
             recording_countdown_secs: 0,
             recording_options: RecordingOptions::default(),
         }
@@ -555,7 +577,7 @@ impl AppSettings {
             &safe_template
         };
         let mut out = format!(
-            "# Apus user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\ncolor_profile={}\nui_element_snap={}\ndiagnostics_enabled={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\nsave_format={}\njpeg_quality={}\nfilename_template={}\nsave_notifications={}\nrecording_countdown_secs={}\nrecording_format={}\nrecording_codec={}\nrecording_fps={}\nrecording_system_audio={}\nrecording_microphone={}\nrecording_shows_cursor={}\nrecording_click_highlight={}\nrecording_keystrokes={}\n",
+            "# Apus user settings\ncapture_hotkey={}\nrecord_hotkey={}\nsave_location={}\ntheme={}\nlanguage={}\ncolor_profile={}\nui_element_snap={}\ndiagnostics_enabled={}\nannotation_color={}\nannotation_stroke_width={}\nannotation_fill_mode={}\nhighlighter_width={}\nannotation_font_size={}\nmosaic_style={}\nmosaic_draw_mode={}\nmosaic_block_size={}\nmosaic_brush_radius={}\nspotlight_dim={}\ntoolbar_tools={}\nsave_format={}\njpeg_quality={}\nfilename_template={}\nsave_notifications={}\ncapture_delay_secs={}\nrecording_countdown_secs={}\nrecording_format={}\nrecording_codec={}\nrecording_fps={}\nrecording_system_audio={}\nrecording_microphone={}\nrecording_shows_cursor={}\nrecording_click_highlight={}\nrecording_keystrokes={}\n",
             self.capture_hotkey.id(),
             self.record_hotkey.id(),
             self.save_location.id(),
@@ -579,6 +601,7 @@ impl AppSettings {
             self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
             template_value,
             self.save_notifications,
+            normalize_capture_delay_secs(self.capture_delay_secs),
             normalize_countdown_secs(self.recording_countdown_secs),
             self.recording_options.format.id(),
             self.recording_options.codec.id(),
@@ -753,6 +776,11 @@ impl AppSettings {
                         settings.save_notifications = flag;
                     }
                 }
+                "capture_delay_secs" => {
+                    if let Ok(secs) = value.parse::<u8>() {
+                        settings.capture_delay_secs = normalize_capture_delay_secs(secs);
+                    }
+                }
                 "recording_countdown_secs" => {
                     if let Ok(secs) = value.parse::<u8>()
                         && matches!(secs, 0 | 3)
@@ -910,6 +938,7 @@ mod tests {
             jpeg_quality: 92,
             filename_template: "{prefix}_{date}_{time}".to_string(),
             save_notifications: false,
+            capture_delay_secs: 5,
             recording_countdown_secs: 3,
             recording_options: RecordingOptions {
                 format: RecordingFormat::Gif,
@@ -971,10 +1000,19 @@ mod tests {
 
         // Clamping JPEG quality and rejecting unsupported countdown/FPS values.
         let parsed = AppSettings::from_config_string(
-            "jpeg_quality=10\nrecording_countdown_secs=7\nrecording_fps=45\nfilename_template=   \n",
+            "jpeg_quality=10\ncapture_delay_secs=0\nrecording_countdown_secs=7\nrecording_fps=45\nfilename_template=   \n",
         );
         assert_eq!(parsed.jpeg_quality, MIN_JPEG_QUALITY);
+        assert_eq!(parsed.capture_delay_secs, MIN_CAPTURE_DELAY_SECS);
         assert_eq!(parsed.recording_countdown_secs, 0);
+        assert_eq!(
+            AppSettings::from_config_string("capture_delay_secs=99\n").capture_delay_secs,
+            MAX_CAPTURE_DELAY_SECS
+        );
+        assert_eq!(
+            AppSettings::from_config_string("capture_delay_secs=7\n").capture_delay_secs,
+            7
+        );
         assert_eq!(
             parsed.recording_options.fps,
             RecordingOptions::default().fps
