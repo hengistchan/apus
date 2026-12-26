@@ -587,7 +587,7 @@ impl ScrollStitcher {
             w,
             h,
         );
-        if region_last.changed_row_ratio < 0.06 {
+        if region_last.changed_row_ratio < 0.03 {
             return self.record_no_scroll(ScrollRejectReason::Stationary);
         }
         let zero_mae_last = zero_shift_mae(&self.last_frame, &next.rgba, w, &region_last);

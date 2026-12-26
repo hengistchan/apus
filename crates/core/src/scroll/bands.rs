@@ -179,9 +179,12 @@ pub(super) fn analyze_motion_region(
     let band_count = prev_bands.band_count.min(next_bands.band_count);
     let w = width as usize;
     let margin_y = (frame_h / 8).max(1);
-    let probe_start = margin_y;
-    let probe_end = frame_h.saturating_sub(margin_y).max(probe_start + 1);
-    let probe_step = ((probe_end - probe_start) / 32).max(1);
+    // Probe nearly the full height (excluding only the 2px edge guard) so a
+    // single paragraph near the top or bottom of a large blank gap is never
+    // clipped out of `active_bands` or `changed_row_ratio`.
+    let probe_start = 2_u32.min(frame_h.saturating_sub(1));
+    let probe_end = frame_h.saturating_sub(2).max(probe_start + 1);
+    let probe_step = ((probe_end - probe_start) / 64).max(1);
 
     // 1. Identify which vertical bands moved across interior rows.
     let mut active_bands = [false; NUM_BANDS];

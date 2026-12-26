@@ -311,7 +311,10 @@ fn coarse_band_score(ctx: &AlignCtx<'_>, dy: u32) -> f64 {
     if overlap_end <= y_start + 8 {
         return f64::INFINITY;
     }
-    let row_step = ((overlap_end - y_start) / 64).max(1);
+    // Keep coarse sampling dense enough (~128 samples, max stride ~13px on a
+    // 1710px Retina window) so a single text line flanked by huge blank gaps
+    // is never stepped over.
+    let row_step = ((overlap_end - y_start) / 128).max(1);
     let band_count = ctx.region.band_count;
     let active = &ctx.region.active_bands;
 
@@ -366,14 +369,23 @@ fn verify_candidate(
     let mut active_rows = 0_u32;
     let mut outlier_rows = 0_u32;
     let mut fg_diff_sum = 0_f64;
+    let mut fg_vert_sum = 0_f64;
 
     for y in y_start..overlap_end {
         let prev_row = (y + dy) as usize * row_bytes;
         let next_row = y as usize * row_bytes;
-        let prev_vert = y > y_start
-            && row_diff_pair(ctx.prev, prev_row, ctx.prev, prev_row - row_bytes, xs) >= 2.0;
-        let next_vert = y > y_start
-            && row_diff_pair(ctx.next, next_row, ctx.next, next_row - row_bytes, xs) >= 2.0;
+        let prev_vert_diff = if y > y_start {
+            row_diff_pair(ctx.prev, prev_row, ctx.prev, prev_row - row_bytes, xs)
+        } else {
+            0.0
+        };
+        let next_vert_diff = if y > y_start {
+            row_diff_pair(ctx.next, next_row, ctx.next, next_row - row_bytes, xs)
+        } else {
+            0.0
+        };
+        let prev_vert = prev_vert_diff >= 2.0;
+        let next_vert = next_vert_diff >= 2.0;
         let textured = prev_vert
             || next_vert
             || row_is_textured(ctx.prev, prev_row, xs)
@@ -382,6 +394,7 @@ fn verify_candidate(
         if textured || rdiff > OUTLIER_ROW_DIFF * 0.5 {
             active_rows += 1;
             fg_diff_sum += rdiff;
+            fg_vert_sum += prev_vert_diff.max(next_vert_diff);
             if rdiff > OUTLIER_ROW_DIFF {
                 outlier_rows += 1;
             }
@@ -426,7 +439,13 @@ fn verify_candidate(
             true,
         );
     }
-    if tex_next < MIN_TEXTURE_ENERGY && tex_prev < MIN_TEXTURE_ENERGY {
+    // Sparse pages with large blank gaps between paragraphs dilute global
+    // `vertical_texture_energy` below `MIN_TEXTURE_ENERGY` even when a real
+    // paragraph aligns with near-zero error; accept when foreground rows
+    // themselves carry clear vertical contrast.
+    let fg_vert_energy = fg_vert_sum / f64::from(active_rows);
+    let has_sparse_fg_texture = active_rows >= 4 && fg_vert_energy >= 2.5;
+    if tex_next < MIN_TEXTURE_ENERGY && tex_prev < MIN_TEXTURE_ENERGY && !has_sparse_fg_texture {
         return Err(ScrollRejectReason::LowTexture);
     }
 

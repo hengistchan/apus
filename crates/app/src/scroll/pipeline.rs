@@ -36,8 +36,10 @@ const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
 /// Maximum preview texture width (physical pixels) for the compact Scroll HUD well.
 const MAX_PREVIEW_EDGE_PX: u32 = 1280;
 /// Maximum preview texture height (physical pixels), safely below Metal's
-/// `16384px` 2D limit while preserving full Retina width for tall captures.
-const MAX_PREVIEW_TEX_HEIGHT: u32 = 4096;
+/// `16384px` 2D limit while keeping full Retina width (`568px` at 2×) sharp
+/// on tall full-width scrollable completed previews (up to ~26,000px tall at
+/// 1200px source width instead of crushing width to ~196–273px).
+const MAX_PREVIEW_TEX_HEIGHT: u32 = 12_288;
 
 /// Logical width of the floating vertical Scroll HUD side-pane.
 pub const HUD_WIDTH: f64 = 300.0;
