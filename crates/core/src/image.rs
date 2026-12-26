@@ -532,7 +532,9 @@ pub fn resize_bgra_strided_to_rgba(
     }
 
     let scale_y = sh as f64 / dh as f64;
-    let mut out = vec![0_u8; dw * dh * 4];
+    let dst_row_bytes = dw.checked_mul(4)?;
+    let out_len = dst_row_bytes.checked_mul(dh)?;
+    let mut out = vec![0_u8; out_len];
     for dy in 0..dh {
         let sy_f = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
         let y0 = sy_f.floor() as usize;
@@ -541,7 +543,7 @@ pub fn resize_bgra_strided_to_rgba(
         let inv_fy = 256 - fy;
         let row0 = &src_bgra[y0 * src_bytes_per_row..y0 * src_bytes_per_row + min_row_bytes];
         let row1 = &src_bgra[y1 * src_bytes_per_row..y1 * src_bytes_per_row + min_row_bytes];
-        let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+        let dst_row = &mut out[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
 
         for (dx, &(x0_off, x1_off, fx)) in x_lut.iter().enumerate() {
             let inv_fx = 256 - fx;

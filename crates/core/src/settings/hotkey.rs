@@ -362,6 +362,9 @@ impl HotkeyKey {
     /// shortcuts like `Cmd+Shift+4` record identically across keyboard handlers.
     #[must_use]
     pub fn from_token(token: &str) -> Option<Self> {
+        if token == " " {
+            return Some(Self::Space);
+        }
         match token.trim().to_ascii_lowercase().as_str() {
             "a" => Some(Self::A),
             "b" => Some(Self::B),
@@ -411,7 +414,7 @@ impl HotkeyKey {
             "f10" => Some(Self::F10),
             "f11" => Some(Self::F11),
             "f12" => Some(Self::F12),
-            "space" | " " => Some(Self::Space),
+            "space" => Some(Self::Space),
             "tab" => Some(Self::Tab),
             "enter" | "return" => Some(Self::Enter),
             "backspace" => Some(Self::Backspace),

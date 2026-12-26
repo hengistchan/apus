@@ -193,9 +193,12 @@ impl FloatingOverlayTracker {
                 continue;
             }
 
-            // Heal only rows completely outside every confirmed overlay rect.
+            // Heal only rows completely outside every confirmed overlay rect,
+            // preserving only contiguous unhealed spans (never re-queueing healed
+            // middle or trailing rows).
             let mut unhealed_start: Option<i64> = None;
             let mut healed_any = false;
+            let mut unhealed_spans: Vec<(i64, i64)> = Vec::new();
             for cy in vis_y0..vis_y1 {
                 let vp_y = (cy - frame_origin_y) as u32;
                 let probe = ViewportRect {
@@ -209,9 +212,15 @@ impl FloatingOverlayTracker {
                         unhealed_start = Some(cy);
                     }
                 } else {
+                    if let Some(sy) = unhealed_start.take() {
+                        unhealed_spans.push((sy, cy));
+                    }
                     heals.push((cy, patch.x0, patch.x1, vp_y));
                     healed_any = true;
                 }
+            }
+            if let Some(sy) = unhealed_start {
+                unhealed_spans.push((sy, vis_y1));
             }
             if healed_any {
                 self.healed_count += 1;
@@ -222,10 +231,10 @@ impl FloatingOverlayTracker {
                     ..patch
                 });
             }
-            if let Some(sy) = unhealed_start {
+            for (sy, ey) in unhealed_spans {
                 remaining.push(OccludedCanvasRect {
                     canvas_y0: sy,
-                    canvas_y1: vis_y1,
+                    canvas_y1: ey,
                     ..patch
                 });
             }

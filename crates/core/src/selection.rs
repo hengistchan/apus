@@ -193,10 +193,27 @@ impl SelectionRect {
 }
 
 fn clamp_point(point: LogicalPoint, display_size: LogicalSize) -> LogicalPoint {
-    LogicalPoint::new(
-        point.x.clamp(0.0, display_size.width),
-        point.y.clamp(0.0, display_size.height),
-    )
+    let max_w = if display_size.width.is_finite() {
+        display_size.width.max(0.0)
+    } else {
+        0.0
+    };
+    let max_h = if display_size.height.is_finite() {
+        display_size.height.max(0.0)
+    } else {
+        0.0
+    };
+    let x = if point.x.is_finite() {
+        point.x.clamp(0.0, max_w)
+    } else {
+        0.0
+    };
+    let y = if point.y.is_finite() {
+        point.y.clamp(0.0, max_h)
+    } else {
+        0.0
+    };
+    LogicalPoint::new(x, y)
 }
 
 #[cfg(test)]

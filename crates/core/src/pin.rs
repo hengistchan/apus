@@ -205,8 +205,28 @@ impl PinState {
         } else {
             0.5
         };
-        let anchor_screen_x = previous_bounds.x + local_anchor.x.clamp(0.0, previous_bounds.width);
-        let anchor_screen_y = previous_bounds.y + local_anchor.y.clamp(0.0, previous_bounds.height);
+        let max_x = if previous_bounds.width.is_finite() {
+            previous_bounds.width.max(0.0)
+        } else {
+            0.0
+        };
+        let max_y = if previous_bounds.height.is_finite() {
+            previous_bounds.height.max(0.0)
+        } else {
+            0.0
+        };
+        let lx = if local_anchor.x.is_finite() {
+            local_anchor.x.clamp(0.0, max_x)
+        } else {
+            0.0
+        };
+        let ly = if local_anchor.y.is_finite() {
+            local_anchor.y.clamp(0.0, max_y)
+        } else {
+            0.0
+        };
+        let anchor_screen_x = previous_bounds.x + lx;
+        let anchor_screen_y = previous_bounds.y + ly;
         let origin = LogicalPoint::new(
             (anchor_screen_x - new_size.width * rx).round(),
             (anchor_screen_y - new_size.height * ry).round(),

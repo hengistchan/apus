@@ -15,15 +15,33 @@ impl SemVer {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-        let (core, is_prerelease) = match trimmed.split_once('-') {
-            Some((c, _)) => (c, true),
-            None => (trimmed, false),
+        // Per SemVer 2.0.0, strip build metadata (`+...`) before pre-release (`-...`)
+        // so versions like `1.0.0+build-1` are not misclassified as pre-releases.
+        let without_build = match trimmed.split_once('+') {
+            Some((before, build)) => {
+                if build.is_empty() {
+                    return None;
+                }
+                before
+            }
+            None => trimmed,
         };
-        let core = core.split_once('+').map_or(core, |(c, _)| c);
+        let (core, is_prerelease) = match without_build.split_once('-') {
+            Some((c, pre)) => {
+                if pre.is_empty() {
+                    return None;
+                }
+                (c, true)
+            }
+            None => (without_build, false),
+        };
         let mut parts = core.split('.');
         let major = parts.next()?.parse::<u64>().ok()?;
         let minor = parts.next()?.parse::<u64>().ok()?;
         let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
         Some(Self {
             major,
             minor,
@@ -103,10 +121,19 @@ pub fn update_package_name(tag: &str, arch: UpdateArch) -> String {
 /// extra URL components.
 #[must_use]
 pub fn update_package_urls(repo: &str, tag: &str, arch: UpdateArch) -> Option<(String, String)> {
-    let repo_ok = repo.split('/').count() == 2
-        && repo
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'));
+    let mut repo_parts = repo.split('/');
+    let valid_segment = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let repo_ok = matches!(
+        (repo_parts.next(), repo_parts.next(), repo_parts.next()),
+        (Some(owner), Some(name), None) if valid_segment(owner) && valid_segment(name)
+    );
     let tag_ok = !tag.is_empty()
         && SemVer::parse(tag).is_some()
         && tag
@@ -157,6 +184,19 @@ mod tests {
         assert!(!is_newer_version("0.0.5", "v0.0.4"));
         assert!(!is_newer_version("0.0.5", "v0.0.5-beta.1"));
         assert!(!is_newer_version("invalid", "v0.0.5"));
+        let build = SemVer::parse("1.0.0+build-1").unwrap();
+        assert_eq!(
+            build,
+            SemVer {
+                major: 1,
+                minor: 0,
+                patch: 0,
+                is_prerelease: false,
+            }
+        );
+        assert!(SemVer::parse("1.2.3.4").is_none());
+        assert!(SemVer::parse("1.0.0-").is_none());
+        assert!(SemVer::parse("1.0.0+").is_none());
     }
 
     #[test]
@@ -172,6 +212,8 @@ mod tests {
         assert!(update_package_urls("a/b", "v1.0.0/../../x", UpdateArch::X64).is_none());
         assert!(update_package_urls("a/b", "latest", UpdateArch::X64).is_none());
         assert!(update_package_urls("a/b/c", "v1.0.0", UpdateArch::X64).is_none());
+        assert!(update_package_urls("../b", "v1.0.0", UpdateArch::X64).is_none());
+        assert!(update_package_urls("/b", "v1.0.0", UpdateArch::X64).is_none());
     }
 
     #[test]

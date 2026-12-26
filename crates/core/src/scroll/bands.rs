@@ -36,8 +36,25 @@ impl BandFrame {
         let w = width as usize;
         let h = height as usize;
         let band_count = w.clamp(1, NUM_BANDS);
-        let row_bytes = w * 4;
-        if w == 0 || h == 0 || rgba.len() < row_bytes * h {
+        let Some(row_bytes) = w.checked_mul(4) else {
+            return Self {
+                band_count: 0,
+                cells: Vec::new(),
+            };
+        };
+        let Some(total_bytes) = row_bytes.checked_mul(h) else {
+            return Self {
+                band_count: 0,
+                cells: Vec::new(),
+            };
+        };
+        let Some(cell_count) = h.checked_mul(band_count) else {
+            return Self {
+                band_count: 0,
+                cells: Vec::new(),
+            };
+        };
+        if w == 0 || h == 0 || rgba.len() < total_bytes {
             return Self {
                 band_count: 0,
                 cells: Vec::new(),
@@ -55,7 +72,7 @@ impl BandFrame {
             *slot = (x0, x1);
         }
 
-        let mut cells = vec![BandCell::default(); h * band_count];
+        let mut cells = vec![BandCell::default(); cell_count];
         for y in 0..h {
             let row_base = y * row_bytes;
             let out_row = &mut cells[y * band_count..(y + 1) * band_count];
