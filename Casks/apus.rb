@@ -1,9 +1,9 @@
 cask "apus" do
   arch arm: "arm64", intel: "x64"
 
-  version "0.2.1"
-  sha256 arm:   "25848327db13cb13747cfdbe8a19c2e6b2969d52e90720fc9fe592daa5e1b955",
-         intel: "8042b3d5c03b22f84a3ea256fb0e35f261ebb8dee1ea4c5a7baf2a04dfa74a9d"
+  version "0.2.2"
+  sha256 arm:   "5d0d5597e667cc1ca019fa185506d2d396561c21af8455043283dc3a0a8da8f6",
+         intel: "43a4b5bd67190af08a19024edcceb67e51a8d16c6b8fb2204a30cc88f626e6e8"
 
   url "https://github.com/hengistchan/apus/releases/download/v#{version}/Apus-v#{version}-macos-#{arch}.dmg"
   name "Apus"
