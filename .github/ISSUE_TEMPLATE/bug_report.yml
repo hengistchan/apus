@@ -15,7 +15,7 @@ body:
     id: apus_version
     attributes:
       label: Apus Version
-      placeholder: e.g. v0.2.1 (Homebrew / DMG)
+      placeholder: e.g. v0.2.2 (Homebrew / DMG)
     validations:
       required: true
 
