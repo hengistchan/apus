@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use apus_core::capture::{RecentCapture, RecentCaptureKind};
 use apus_core::recording::{RecordingFormat, TrimRange, default_recording_filename};
 use apus_platform::{
     GifExportOptions, PlatformError, export_mp4_to_gif, open_file_in_default_app,
@@ -508,11 +509,25 @@ impl PreviewController {
         }
     }
 
+    fn record_saved_recording(&self, path: &Path) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.bridge.record_recent_capture(RecentCapture {
+            path: path.to_string_lossy().into_owned(),
+            kind: RecentCaptureKind::Recording,
+            timestamp_unix_secs: ts,
+            width: 0,
+            height: 0,
+        });
+    }
+
     fn finalize_save_exported_gif(&self, gif_path: PathBuf, dest: PathBuf) {
         if std::fs::rename(&gif_path, &dest).is_ok() {
             tracing::info!(path = %dest.display(), "saved exported GIF to disk");
             self.player.close();
             self.temp_files.retain(&gif_path);
+            self.record_saved_recording(&dest);
             self.saved_output_path.set(Some(dest));
             self.bridge.close_recording();
             return;
@@ -537,6 +552,7 @@ impl PreviewController {
                     tracing::info!(path = %dest.display(), "saved exported GIF across volumes");
                     ctrl.player.close();
                     ctrl.exporting.set(false);
+                    ctrl.record_saved_recording(&dest);
                     ctrl.saved_output_path.set(Some(dest));
                     ctrl.bridge.close_recording();
                 }
@@ -555,7 +571,6 @@ impl PreviewController {
     }
 
     fn finalize_copy_file(&self, path: &Path) {
-        self.player.close();
         let copy_res = if let Some(services) = self.bridge.services.as_ref() {
             services
                 .clipboard
@@ -568,6 +583,7 @@ impl PreviewController {
 
         match copy_res {
             Ok(()) => {
+                self.player.close();
                 self.temp_files.retain(path);
                 self.bridge.close_recording();
             }
@@ -629,9 +645,10 @@ impl PreviewController {
 
         // MP4 save path
         if !trim.is_trimmed(total_ms) {
-            self.player.close();
             if std::fs::rename(&self.temp_path, &dest).is_ok() {
+                self.player.close();
                 self.temp_files.retain(&self.temp_path);
+                self.record_saved_recording(&dest);
                 self.saved_output_path.set(Some(dest));
                 self.bridge.close_recording();
                 return;
@@ -653,7 +670,9 @@ impl PreviewController {
                 }
                 match res {
                     Ok(Ok(())) => {
+                        ctrl.player.close();
                         ctrl.exporting.set(false);
+                        ctrl.record_saved_recording(&dest);
                         ctrl.saved_output_path.set(Some(dest));
                         ctrl.bridge.close_recording();
                     }
@@ -693,6 +712,7 @@ impl PreviewController {
                 Ok(Ok(())) => {
                     ctrl.player.close();
                     ctrl.exporting.set(false);
+                    ctrl.record_saved_recording(&dest);
                     ctrl.saved_output_path.set(Some(dest));
                     ctrl.bridge.close_recording();
                 }
@@ -714,7 +734,9 @@ impl PreviewController {
             .map_or(0, |d| d.as_secs());
         let format = self.format.get_untracked();
         let dir = self.bridge.shared_settings.save_directory();
-        let dest = dir.join(default_recording_filename(format, ts));
+        let filename = default_recording_filename(format, ts);
+        let reservation = crate::bridge::reserve_unique_path(&dir, &filename, format.extension());
+        let dest = reservation.path().to_path_buf();
         self.save_to_path(dest);
     }
 
@@ -903,7 +925,7 @@ impl PreviewController {
                     .map_or(0, |d| d.as_secs());
                 let pid = std::process::id();
                 let dst = std::env::temp_dir().join(format!(
-                    "apus-gif-export-{pid}-{ts}-{}.gif",
+                    "apus-gif-share-{pid}-{ts}-{}.gif",
                     snapshot.share_seq
                 ));
                 let opts = build_gif_export_options(

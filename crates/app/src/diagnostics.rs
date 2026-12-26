@@ -14,7 +14,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -95,14 +94,7 @@ pub fn init(initial_enabled: bool) -> DiagnosticsGuard {
             if !DIAGNOSTICS_ENABLED.load(Ordering::Acquire) {
                 return None;
             }
-            if let Some(msg) = event.message.take() {
-                event.message = Some(scrub_user_paths(&msg));
-            }
-            for exc in &mut event.exception.values {
-                if let Some(val) = exc.value.take() {
-                    exc.value = Some(scrub_user_paths(&val));
-                }
-            }
+            scrub_sentry_event(&mut event);
             Some(event)
         }));
         sentry::init((dsn, opts))
@@ -255,6 +247,61 @@ pub fn scrub_user_paths(input: &str) -> String {
     out
 }
 
+fn scrub_protocol_value(value: &mut sentry::protocol::Value) {
+    match value {
+        sentry::protocol::Value::String(s) => {
+            if s.contains("/Users/") || s.contains("/home/") {
+                *s = scrub_user_paths(s);
+            }
+        }
+        sentry::protocol::Value::Array(items) => {
+            for item in items {
+                scrub_protocol_value(item);
+            }
+        }
+        sentry::protocol::Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_protocol_value(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scrub_sentry_event(event: &mut sentry::protocol::Event<'_>) {
+    if let Some(msg) = event.message.take() {
+        event.message = Some(scrub_user_paths(&msg));
+    }
+    for exc in &mut event.exception.values {
+        if let Some(val) = exc.value.take() {
+            exc.value = Some(scrub_user_paths(&val));
+        }
+    }
+    for crumb in &mut event.breadcrumbs.values {
+        if let Some(msg) = crumb.message.take() {
+            crumb.message = Some(scrub_user_paths(&msg));
+        }
+        for val in crumb.data.values_mut() {
+            scrub_protocol_value(val);
+        }
+    }
+    for val in event.tags.values_mut() {
+        if val.contains("/Users/") || val.contains("/home/") {
+            *val = scrub_user_paths(val);
+        }
+    }
+    for val in event.extra.values_mut() {
+        scrub_protocol_value(val);
+    }
+    for ctx in event.contexts.values_mut() {
+        if let sentry::protocol::Context::Other(map) = ctx {
+            for val in map.values_mut() {
+                scrub_protocol_value(val);
+            }
+        }
+    }
+}
+
 /// Exports a scrubbed diagnostic log bundle into `save_dir` and returns its path.
 pub fn export_diagnostic_logs(save_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(save_dir)
@@ -312,7 +359,14 @@ struct RotatingFileWriter {
 impl Write for RotatingFileWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if let Some(ref mut f) = self.file {
-            f.write(buf)
+            if let Ok(s) = std::str::from_utf8(buf)
+                && (s.contains("/Users/") || s.contains("/home/"))
+            {
+                let scrubbed = scrub_user_paths(s);
+                f.write_all(scrubbed.as_bytes()).map(|()| buf.len())
+            } else {
+                f.write(buf)
+            }
         } else {
             Ok(buf.len())
         }
@@ -417,36 +471,13 @@ impl sentry::Transport for CurlTransport {
 }
 
 fn send_envelope_via_curl(url: &str, auth_header: &str, user_agent: &str, payload: &[u8]) {
-    let Ok(mut child) = Command::new("/usr/bin/curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "10",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/x-sentry-envelope",
-            "-H",
-            &format!("X-Sentry-Auth: {auth_header}"),
-            "-A",
-            user_agent,
-            "--data-binary",
-            "@-",
-            url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload);
-    }
-    let _ = child.wait();
+    apus_platform::post_https_bytes(
+        url,
+        "application/x-sentry-envelope",
+        &[("X-Sentry-Auth", auth_header)],
+        user_agent,
+        payload,
+    );
 }
 
 #[cfg(test)]
