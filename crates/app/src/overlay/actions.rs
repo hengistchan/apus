@@ -13,7 +13,7 @@ use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
 use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState, is_safe_https_url};
 use apus_core::pin::PinState;
 use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
-use apus_core::settings::{AppSettings, ImageExportFormat, format_filename};
+use apus_core::settings::{AppSettings, format_filename};
 use apus_platform::{PermissionStatus, open_url_in_browser};
 use nsh_core::prelude::blocking;
 
@@ -23,6 +23,7 @@ use crate::i18n::{
     fmt_copied_hex, fmt_copied_text, fmt_notify_copy_failed, fmt_notify_save_failed,
     fmt_notify_saved, strings,
 };
+use crate::ui::{resolve_save_format_for_path, save_dialog_filter};
 
 fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -65,22 +66,8 @@ pub(super) fn resolve_save_target_with_offset(
         unix_secs,
         utc_offset_secs,
     );
-    let (filter_name, extensions): (&'static str, &'static [&'static str]) = match format {
-        ImageExportFormat::Png => ("PNG Image", &["png"]),
-        ImageExportFormat::Jpeg => ("JPEG Image", &["jpg", "jpeg"]),
-        ImageExportFormat::Webp => ("WebP Image", &["webp"]),
-    };
+    let (filter_name, extensions) = save_dialog_filter(format);
     (filename, filter_name, extensions)
-}
-
-/// Resolves the effective [`ImageExportFormat`] for a chosen save path,
-/// honoring an explicit recognized extension and falling back to `fallback`.
-#[must_use]
-pub(super) fn format_for_save_path(path: &Path, fallback: ImageExportFormat) -> ImageExportFormat {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .and_then(ImageExportFormat::from_id)
-        .unwrap_or(fallback)
 }
 
 impl OverlayController {
@@ -221,7 +208,7 @@ impl OverlayController {
             };
             let (effective_format, display_name, fallback_display_path) = match &target {
                 crate::bridge::SaveTarget::Chosen(path) => (
-                    format_for_save_path(path, settings.save_format),
+                    resolve_save_format_for_path(path, settings.save_format),
                     path.file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("image")
@@ -230,7 +217,7 @@ impl OverlayController {
                 ),
                 crate::bridge::SaveTarget::Unique { dir, filename }
                 | crate::bridge::SaveTarget::Reserved { dir, filename, .. } => (
-                    format_for_save_path(Path::new(filename), settings.save_format),
+                    resolve_save_format_for_path(Path::new(filename), settings.save_format),
                     filename.clone(),
                     dir.join(filename),
                 ),
@@ -723,6 +710,8 @@ mod tests {
 
     #[test]
     fn resolve_save_target_honors_format_and_template() {
+        use apus_core::settings::ImageExportFormat;
+
         let mut settings = AppSettings {
             save_format: ImageExportFormat::Png,
             filename_template: "{prefix}-{date}".to_string(),
@@ -747,30 +736,6 @@ mod tests {
         assert_eq!(name, "Clip-1970-01-02-00-00-00.webp");
         assert_eq!(label, "WebP Image");
         assert_eq!(exts, &["webp"]);
-    }
-
-    #[test]
-    fn format_for_save_path_prefers_recognized_extension() {
-        assert_eq!(
-            format_for_save_path(Path::new("/tmp/a.jpg"), ImageExportFormat::Png),
-            ImageExportFormat::Jpeg
-        );
-        assert_eq!(
-            format_for_save_path(Path::new("/tmp/a.jpeg"), ImageExportFormat::Png),
-            ImageExportFormat::Jpeg
-        );
-        assert_eq!(
-            format_for_save_path(Path::new("/tmp/a.webp"), ImageExportFormat::Jpeg),
-            ImageExportFormat::Webp
-        );
-        assert_eq!(
-            format_for_save_path(Path::new("/tmp/a.png"), ImageExportFormat::Webp),
-            ImageExportFormat::Png
-        );
-        assert_eq!(
-            format_for_save_path(Path::new("/tmp/noext"), ImageExportFormat::Jpeg),
-            ImageExportFormat::Jpeg
-        );
     }
 
     #[test]

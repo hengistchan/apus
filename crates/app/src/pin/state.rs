@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 use apus_core::coords::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState};
 use apus_core::pin::{PinState, home_display_for_pin, pin_left_home, retain_zoomed_pin_on_home};
-use apus_core::settings::{ImageExportFormat, ResolvedLanguage};
+use apus_core::settings::ResolvedLanguage;
 use apus_platform::BarcodeDetection;
 use nsh_core::desktop::{WindowAttributes, WindowFrame, WindowPointerEvents};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::WindowRef;
 use nsh_core::prelude::{
-    Owner, Signal, SignalEquals, blocking, px, set_timeout, signal, signal_with, size, spawn,
+    Owner, Signal, SignalEquals, blocking, px, set_timeout, signal, signal_with, size,
 };
 
 use super::{
@@ -21,38 +21,8 @@ use super::{
 };
 use crate::bridge::{AppBridge, PinEntry};
 use crate::i18n::{fmt_copied_text, fmt_pin_ocr_ready, fmt_pin_opacity, strings};
-
-/// Returns the trimmed canonical `https://` payload when `barcode` is safe and
-/// supported by `apus_platform::open_url_in_browser`, or `None` otherwise.
-pub(super) fn openable_barcode_url(barcode: &DetectedBarcode) -> Option<String> {
-    let trimmed = barcode.payload.trim();
-    apus_core::ocr::is_safe_https_url(trimmed).then(|| trimmed.to_string())
-}
-
-fn save_dialog_filter(format: ImageExportFormat) -> (&'static str, &'static [&'static str]) {
-    match format {
-        ImageExportFormat::Png => ("PNG Image", &["png"]),
-        ImageExportFormat::Jpeg => ("JPEG Image", &["jpg", "jpeg"]),
-        ImageExportFormat::Webp => ("WebP Image", &["webp"]),
-    }
-}
-
-fn resolve_save_format_for_path(
-    path: &std::path::Path,
-    default_format: ImageExportFormat,
-) -> ImageExportFormat {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => ImageExportFormat::Jpeg,
-        Some("webp") => ImageExportFormat::Webp,
-        Some("png") => ImageExportFormat::Png,
-        _ => default_format,
-    }
-}
+pub(super) use crate::ui::openable_barcode_url;
+use crate::ui::{resolve_save_format_for_path, save_dialog_filter, spawn_if_live};
 
 /// Shared reactive controller for a single Smart Pin panel instance.
 ///
@@ -141,12 +111,7 @@ impl PinController {
     }
 
     fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
-        if !self.owner.is_live() {
-            return;
-        }
-        self.owner.run(|| {
-            drop(spawn(future));
-        });
+        spawn_if_live(self.owner, future);
     }
 
     fn set_timeout_in_window(&self, delay: Duration, f: impl FnOnce() + 'static) {
@@ -985,41 +950,5 @@ mod tests {
         assert!(mapped[0].is_url());
         assert_eq!(mapped[0].kind, "QR");
         assert!(!mapped[1].is_url());
-    }
-
-    #[test]
-    fn openable_barcode_url_trims_and_matches_https_only_policy() {
-        let make = |payload: &str| DetectedBarcode {
-            payload: payload.to_string(),
-            kind: "QR".to_string(),
-            normalized_bounds: LogicalRect::new(0.0, 0.0, 0.2, 0.2),
-        };
-        assert_eq!(
-            openable_barcode_url(&make("  https://example.com/path  ")).as_deref(),
-            Some("https://example.com/path")
-        );
-        assert_eq!(openable_barcode_url(&make("http://example.com")), None);
-        assert_eq!(openable_barcode_url(&make("HTTPS://example.com")), None);
-        assert_eq!(openable_barcode_url(&make("javascript:alert(1)")), None);
-    }
-
-    #[test]
-    fn resolve_save_format_respects_extension_and_default() {
-        assert_eq!(
-            resolve_save_format_for_path(std::path::Path::new("pin.jpg"), ImageExportFormat::Png),
-            ImageExportFormat::Jpeg
-        );
-        assert_eq!(
-            resolve_save_format_for_path(std::path::Path::new("pin.WEBP"), ImageExportFormat::Png),
-            ImageExportFormat::Webp
-        );
-        assert_eq!(
-            resolve_save_format_for_path(std::path::Path::new("pin.png"), ImageExportFormat::Jpeg),
-            ImageExportFormat::Png
-        );
-        assert_eq!(
-            resolve_save_format_for_path(std::path::Path::new("pin"), ImageExportFormat::Webp),
-            ImageExportFormat::Webp
-        );
     }
 }

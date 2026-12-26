@@ -27,7 +27,7 @@ use nsh_core::keymap::OverFocused;
 use nsh_core::prelude::{
     AnyElement, ComponentBuilder, FontWeight, Interactive, IntoElement, Owner, ParentElement,
     ReadSignal, Signal, Styled, effect, on_key, on_key_with, px, relative, rgba, signal, size,
-    spawn, text, view, when,
+    text, view, when,
 };
 
 use self::export::{GifExportState, PendingGifAction, TempFileRegistry, format_file_size};
@@ -276,12 +276,7 @@ struct PreviewController {
 
 impl PreviewController {
     fn spawn_in_window(&self, future: impl std::future::Future<Output = ()> + 'static) {
-        if !self.owner.is_live() {
-            return;
-        }
-        self.owner.run(|| {
-            drop(spawn(future));
-        });
+        crate::ui::spawn_if_live(self.owner, future);
     }
 
     fn toggle_play(&self) {

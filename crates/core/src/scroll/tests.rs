@@ -1167,3 +1167,131 @@ fn diagnostics_report_structured_reject_reasons() {
     assert_eq!(diag.no_scroll_frames, 2);
     assert_eq!(diag.mismatch_frames, 1);
 }
+
+#[test]
+fn large_blank_gap_between_paragraphs_stitches_downward_without_low_texture() {
+    let w = 1200_u32;
+    let fh = 800_u32;
+    let doc_h = 1800_u32;
+    let mut doc = vec![0_u8; w as usize * doc_h as usize * 4];
+    for px in doc.as_chunks_mut::<4>().0 {
+        px[0] = 248;
+        px[1] = 249;
+        px[2] = 250;
+        px[3] = 255;
+    }
+
+    let draw_line = |buf: &mut [u8], top: u32, seed: u32, len: u32| {
+        for dy in 0..20_u32 {
+            let y = top + dy;
+            if y >= doc_h {
+                break;
+            }
+            for x in 48..(48 + len).min(w) {
+                if ((x + seed * 11 + dy * 3) % 19) < 12 {
+                    let idx = (y as usize * w as usize + x as usize) * 4;
+                    buf[idx] = 24;
+                    buf[idx + 1] = 28;
+                    buf[idx + 2] = 36;
+                }
+            }
+        }
+    };
+
+    // Paragraph A at top + huge 500px blank gap + Paragraph B below.
+    // Scrolling down so only Paragraph A remains in the overlap must NOT fail
+    // with `LowTexture` or `Stationary`.
+    draw_line(&mut doc, 320, 3, 520);
+    draw_line(&mut doc, 352, 7, 460);
+    // ~500px pure blank white gap between y=372 and y=880.
+    draw_line(&mut doc, 880, 17, 680);
+    draw_line(&mut doc, 916, 23, 610);
+    draw_line(&mut doc, 952, 29, 540);
+    draw_line(&mut doc, 1020, 37, 720);
+
+    let mut st = ScrollStitcher::new(&slice_frame(&doc, w, 0, fh));
+    for y_off in [150_u32, 300] {
+        let out = st.append_frame(&slice_frame(&doc, w, y_off, fh));
+        assert_eq!(
+            out,
+            ScrollAppendOutcome::Stitched {
+                added_rows: 150,
+                total_height: fh + y_off,
+            },
+            "downward scroll across large blank gap at y={y_off} failed: {out:?} ({:?})",
+            st.last_reason()
+        );
+    }
+
+    let final_img = st.into_image();
+    assert_eq!(final_img.size, PhysicalSize::new(w, 1100));
+    assert_eq!(final_img.rgba, doc[..(1100 * w as usize * 4)]);
+}
+
+#[test]
+fn tall_retina_viewport_large_blank_gap_keeps_single_line_aligned() {
+    // Reproduces `1216x1710` Retina viewport with a single ~24px line flanked
+    // by huge blank gaps (previously coarse stride ~26px could step right over it).
+    let w = 1216_u32;
+    let fh = 1710_u32;
+    let doc_h = 2200_u32;
+    let mut doc = vec![0_u8; w as usize * doc_h as usize * 4];
+    for px in doc.as_chunks_mut::<4>().0 {
+        px[0] = 18;
+        px[1] = 19;
+        px[2] = 22;
+        px[3] = 255;
+    }
+
+    let draw_line = |buf: &mut [u8], top: u32, seed: u32, len: u32| {
+        for dy in 0..24_u32 {
+            let y = top + dy;
+            if y >= doc_h {
+                break;
+            }
+            for x in 40..(40 + len).min(w) {
+                if ((x + seed * 7 + dy * 5) % 17) < 11 {
+                    let idx = (y as usize * w as usize + x as usize) * 4;
+                    buf[idx] = 232;
+                    buf[idx + 1] = 234;
+                    buf[idx + 2] = 238;
+                }
+            }
+        }
+    };
+
+    draw_line(&mut doc, 700, 11, 640);
+    // ~1050px blank dark gap between the two paragraphs.
+    draw_line(&mut doc, 1780, 29, 760);
+    draw_line(&mut doc, 1820, 41, 620);
+
+    let mut st = ScrollStitcher::new(&slice_frame(&doc, w, 0, fh));
+    let out = st.append_frame(&slice_frame(&doc, w, 240, fh));
+    assert_eq!(
+        out,
+        ScrollAppendOutcome::Stitched {
+            added_rows: 240,
+            total_height: fh + 240,
+        },
+        "tall viewport across large blank gap failed: {out:?} ({:?})",
+        st.last_reason()
+    );
+}
+
+#[test]
+fn tall_completed_preview_preserves_full_retina_width() {
+    let w = 1200_u32;
+    let frame_h = 1800_u32;
+    let doc = synthetic_tall_page(w, frame_h);
+    let mut st = ScrollStitcher::new(&slice_frame(&doc, w, 0, frame_h));
+    // Build a 18,000px tall capture (10× frame_h).
+    for _ in 0..9 {
+        let _ = st.commit_downward(&doc, frame_h, 0, 0);
+    }
+    assert_eq!(st.size(), PhysicalSize::new(1200, 18_000));
+
+    // With `MAX_PREVIEW_TEX_HEIGHT = 12_288`, a 2× Retina preview well budget
+    // `(568, 12_288)` must retain the FULL 568px width (no horizontal blur!).
+    let preview = st.preview_for_viewport(568, 12_288);
+    assert_eq!(preview.size, PhysicalSize::new(568, 8520));
+}

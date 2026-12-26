@@ -2,7 +2,9 @@
 //! `AVAssetWriter`), progressive preview decoding, offline 2-Pass MP4-to-GIF
 //! transcoding, and lossless MP4 trimming.
 
+mod audio_meter;
 mod gif;
+mod pause;
 mod preview;
 mod trim;
 mod writer;

@@ -15,6 +15,7 @@ pub mod input_monitor;
 pub mod login_item;
 pub mod memory;
 pub mod ocr;
+mod ocr_subprocess;
 pub mod permissions;
 pub(crate) mod pixel_convert;
 pub mod player;

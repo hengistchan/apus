@@ -16,8 +16,9 @@ use nsh_core::prelude::{
 };
 
 use crate::diagnostics;
-use crate::i18n::{Strings, resolve_language, strings};
+use crate::i18n::{Strings, fmt_duration_secs, resolve_language, strings};
 use crate::icons::{ICON_FOLDER, ICON_KEYBOARD};
+use crate::theme::SurfaceTheme;
 
 use super::state::{
     HotkeyTarget, PrefsState, UpdateCheckState, format_save_display, shorten_home_path,
@@ -78,6 +79,12 @@ pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
         );
         let notify_row =
             render_save_notifications_row(state.clone(), current.save_notifications, t);
+        let capture_delay_row = render_capture_delay_row(
+            state.clone(),
+            current.capture_delay_secs,
+            resolve_language(current.language),
+            t,
+        );
         let countdown_row =
             render_recording_countdown_row(state.clone(), current.recording_countdown_secs, t);
         let rec_defaults_row =
@@ -150,6 +157,11 @@ pub(crate) fn render_general_tab(state: PrefsState) -> AnyElement {
             .child(form_row(
                 format!("{}{}", t.save_notifications_label, t.colon),
                 notify_row,
+                theme_sig,
+            ))
+            .child(form_row(
+                format!("{}{}", t.capture_delay_label, t.colon),
+                capture_delay_row,
                 theme_sig,
             ))
             .child(form_row(
@@ -564,6 +576,63 @@ fn render_save_notifications_row(
             },
         ))
         .child(caption_text(t.save_notifications_desc, theme_sig))
+        .into_element()
+}
+
+fn render_capture_delay_row(
+    state: PrefsState,
+    current_secs: u8,
+    lang: apus_core::settings::ResolvedLanguage,
+    t: &'static Strings,
+) -> AnyElement {
+    let theme_sig = state.bridge.theme_pref_signal();
+    let secs = apus_core::settings::normalize_capture_delay_secs(current_secs);
+    let mut row = view().flex_row().items_center().gap(px(6.0));
+    for preset in [3_u8, 5, 10] {
+        let st = state.clone();
+        row = row.child(segment_button(
+            format!("capture-delay-{preset}"),
+            fmt_duration_secs(lang, preset),
+            secs == preset,
+            theme_sig,
+            move || st.select_capture_delay_secs(preset),
+        ));
+    }
+    let st_dec = state.clone();
+    let st_inc = state;
+    let value_label = fmt_duration_secs(lang, secs);
+    row = row
+        .child(segment_button(
+            "capture-delay-dec".to_string(),
+            "−",
+            false,
+            theme_sig,
+            move || st_dec.select_capture_delay_secs(secs.saturating_sub(1)),
+        ))
+        .child(
+            text(value_label)
+                .test_id("capture-delay-value")
+                .min_w(px(36.0))
+                .text_xs()
+                .font_family("Menlo")
+                .text_color(move || {
+                    SurfaceTheme::hsla(SurfaceTheme::resolve(theme_sig.get()).ink_primary)
+                }),
+        )
+        .child(segment_button(
+            "capture-delay-inc".to_string(),
+            "+",
+            false,
+            theme_sig,
+            move || st_inc.select_capture_delay_secs(secs.saturating_add(1)),
+        ));
+
+    view()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .child(row)
+        .child(caption_text(t.capture_delay_desc, theme_sig))
         .into_element()
 }
 

@@ -4,8 +4,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use apus_core::capture::CaptureDelay;
-use apus_core::settings::Hotkey;
+use apus_core::settings::{Hotkey, normalize_capture_delay_secs};
 use nsh_core::element::Answer;
 use nsh_core::element::desktop::{
     MenuItem, quit, register_global_shortcut, set_tray, tray, unregister_all_global_shortcuts,
@@ -15,7 +14,9 @@ use nsh_core::prelude::{Owner, open_path, set_timeout};
 use super::AppBridge;
 use super::sessions::OverlayMode;
 use super::shortcuts::{ShortcutSuspensionGuard, hotkey_to_nsh_keystroke, tray_labels};
-use crate::i18n::{fmt_notify_open_recent_failed, resolve_language, strings};
+use crate::i18n::{
+    fmt_notify_open_recent_failed, fmt_tray_capture_area_delayed, resolve_language, strings,
+};
 
 /// Maximum Unicode scalar values shown for a recent-capture filename in the tray submenu.
 pub(super) const MAX_RECENT_LABEL_CHARS: usize = 40;
@@ -166,12 +167,11 @@ impl AppBridge {
         let recent = self.recent_captures.get_untracked();
         let (capture_text, record_text, prefs_text, updates_text, quit_text) =
             tray_labels(lang, current.capture_hotkey, current.record_hotkey);
-        let delay_3s_label = format!("{} (3s)", t.tray_capture_area);
-        let delay_5s_label = format!("{} (5s)", t.tray_capture_area);
+        let delay_secs = normalize_capture_delay_secs(current.capture_delay_secs);
+        let delayed_capture_label = fmt_tray_capture_area_delayed(lang, delay_secs);
 
         let b_capture = self.clone();
-        let b_delay3 = self.clone();
-        let b_delay5 = self.clone();
+        let b_delay = self.clone();
         let b_record = self.clone();
         let b_recover = self.clone();
         let b_prefs = self.clone();
@@ -180,11 +180,8 @@ impl AppBridge {
         let mut menu = vec![
             MenuItem::new(capture_text)
                 .on_select(move || b_capture.start_capture(OverlayMode::Screenshot)),
-            MenuItem::new(delay_3s_label).on_select(move || {
-                b_delay3.start_capture_delayed(OverlayMode::Screenshot, CaptureDelay::Secs3)
-            }),
-            MenuItem::new(delay_5s_label).on_select(move || {
-                b_delay5.start_capture_delayed(OverlayMode::Screenshot, CaptureDelay::Secs5)
+            MenuItem::new(delayed_capture_label).on_select(move || {
+                b_delay.start_capture_delayed_secs(OverlayMode::Screenshot, delay_secs)
             }),
             MenuItem::new(record_text).on_select(move || b_record.trigger_record_shortcut()),
         ];

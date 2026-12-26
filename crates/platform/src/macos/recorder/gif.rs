@@ -34,7 +34,10 @@ use crate::GifExportOptions;
 use crate::error::PlatformError;
 use crate::macos::av_compat;
 
-/// Per-channel delta threshold for skipping visually identical GIF pixels.
+/// Per-channel RGB `abs_diff` threshold for skipping visually identical GIF
+/// pixels during delta-patch extraction. A value of `2` suppresses ±1/±2
+/// H.264/VideoToolbox compression and chroma rounding noise while still
+/// emitting tight patches for `>= 3`-level UI/border updates.
 const GIF_DELTA_THRESHOLD: u8 = 2;
 
 /// Frame cache limits for skipping the Pass-2 MP4 decode on small-region or
@@ -504,4 +507,197 @@ pub fn export_mp4_to_gif(
     on_progress(1.0);
     let size = std::fs::metadata(dst_gif).map_or(0, |m| m.len());
     Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use apus_core::gif_quant::{oklab_sq_dist, srgb_to_oklab};
+
+    use super::*;
+
+    fn mean_and_max_oklab_de(src_rgba: &[u8], indices: &[u8], palette_rgb: &[u8]) -> (f64, f64) {
+        let mut sum = 0.0_f64;
+        let mut max_de = 0.0_f64;
+        let mut count = 0_usize;
+        for (px, &idx) in src_rgba.as_chunks::<4>().0.iter().zip(indices.iter()) {
+            if px[3] < 128 {
+                continue;
+            }
+            let pr = palette_rgb[usize::from(idx) * 3];
+            let pg = palette_rgb[usize::from(idx) * 3 + 1];
+            let pb = palette_rgb[usize::from(idx) * 3 + 2];
+            let de = f64::from(oklab_sq_dist(
+                srgb_to_oklab(px[0], px[1], px[2]),
+                srgb_to_oklab(pr, pg, pb),
+            ))
+            .sqrt();
+            sum += de;
+            max_de = max_de.max(de);
+            count += 1;
+        }
+        (sum / count.max(1) as f64, max_de)
+    }
+
+    fn make_dark_ui_frame(w: u16, h: u16) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+        for y in 0..h {
+            for x in 0..w {
+                if y < h / 3 {
+                    rgba.extend_from_slice(&[0x1E, 0x1F, 0x20, 255]);
+                } else if y < (h * 2) / 3 {
+                    if x == 1 || x == w - 2 {
+                        rgba.extend_from_slice(&[0x3E, 0x41, 0x45, 255]);
+                    } else {
+                        rgba.extend_from_slice(&[0x28, 0x2A, 0x2C, 255]);
+                    }
+                } else if x < w / 4 {
+                    rgba.extend_from_slice(&[34, 197, 94, 255]);
+                } else {
+                    rgba.extend_from_slice(&[0x33, 0x35, 0x37, 255]);
+                }
+            }
+        }
+        rgba
+    }
+
+    fn make_warm_scene_frame(w: u16, h: u16) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let r = 240_u8;
+                let g = (100 + (u32::from(y) * 110 / u32::from(h.max(1)))) as u8;
+                let b = (20 + (u32::from(x) * 40 / u32::from(w.max(1)))) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn gif_frame_scene_change_rebuilds_local_palette_accurately() {
+        let (w, h) = (64_u16, 48_u16);
+        let dark = make_dark_ui_frame(w, h);
+        let warm = make_warm_scene_frame(w, h);
+
+        let mut global_quant = GifPaletteQuantizer::from_rgba(&dark);
+        let global_pal = global_quant.palette_rgb().to_vec();
+
+        // Dark frame fits global palette with zero local rebuild.
+        let dark_frame = build_quantized_gif_frame(&mut global_quant, &dark, w, h, 0, 0);
+        assert!(dark_frame.palette.is_none());
+        let (dark_mean, dark_max) = mean_and_max_oklab_de(&dark, &dark_frame.buffer, &global_pal);
+        assert!(dark_mean < 1e-6, "dark frame mean dE={dark_mean}");
+        assert!(dark_max < 1e-6, "dark frame max dE={dark_max}");
+
+        // Sudden warm scene triggers local palette rebuild with tight color fidelity.
+        let warm_frame = build_quantized_gif_frame(&mut global_quant, &warm, w, h, 0, 0);
+        let local_pal = warm_frame
+            .palette
+            .as_deref()
+            .expect("scene change must emit a local palette");
+        let (warm_mean, warm_max) = mean_and_max_oklab_de(&warm, &warm_frame.buffer, local_pal);
+        eprintln!(
+            "recorder::gif scene_change: dark_mean_dE={dark_mean:.6} warm_local_mean_dE={warm_mean:.6} warm_local_max_dE={warm_max:.6}"
+        );
+        assert!(warm_mean < 0.015, "warm local mean dE={warm_mean}");
+        assert!(warm_max < 0.05, "warm local max dE={warm_max}");
+    }
+
+    #[test]
+    fn gif_delta_threshold_suppresses_noise_and_emits_transparent_patch() {
+        let (w, h) = (64_u16, 48_u16);
+        let base = make_dark_ui_frame(w, h);
+        let mut quant = GifPaletteQuantizer::from_rgba(&base);
+
+        // Identical frame is skipped.
+        assert!(
+            compute_gif_delta_patch(
+                &base,
+                &base,
+                u32::from(w),
+                u32::from(h),
+                GIF_DELTA_THRESHOLD
+            )
+            .is_none()
+        );
+
+        // ±1 and ±2 noise across the whole frame are suppressed by GIF_DELTA_THRESHOLD = 2.
+        for amp in [1_i16, 2_i16] {
+            let mut noisy = base.clone();
+            for (i, px) in noisy.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let d = if i % 2 == 0 { amp } else { -amp };
+                px[0] = (i16::from(px[0]) + d).clamp(0, 255) as u8;
+                px[1] = (i16::from(px[1]) - d).clamp(0, 255) as u8;
+                px[2] = (i16::from(px[2]) + d).clamp(0, 255) as u8;
+            }
+            assert!(
+                compute_gif_delta_patch(
+                    &base,
+                    &noisy,
+                    u32::from(w),
+                    u32::from(h),
+                    GIF_DELTA_THRESHOLD
+                )
+                .is_none(),
+                "±{amp} noise must be suppressed by GIF_DELTA_THRESHOLD={GIF_DELTA_THRESHOLD}"
+            );
+        }
+
+        // Real UI change (4×4 badge update, Δ >= 3) emits tight delta patch with transparency.
+        let mut updated = base.clone();
+        for y in 10..14_usize {
+            for x in 12..16_usize {
+                if (x + y) % 2 == 0 {
+                    let off = (y * usize::from(w) + x) * 4;
+                    updated[off] = 0x1E + 3;
+                }
+            }
+        }
+        let patch = compute_gif_delta_patch(
+            &base,
+            &updated,
+            u32::from(w),
+            u32::from(h),
+            GIF_DELTA_THRESHOLD,
+        )
+        .expect("±3 badge update must emit a delta patch");
+        assert_eq!(
+            (patch.left, patch.top, patch.width, patch.height),
+            (12, 10, 4, 4)
+        );
+        let frame = build_quantized_gif_frame(
+            &mut quant,
+            &patch.rgba,
+            patch.width,
+            patch.height,
+            patch.left,
+            patch.top,
+        );
+        assert_eq!(frame.transparent, Some(GIF_TRANSPARENT_INDEX));
+        assert!(
+            frame.buffer.contains(&GIF_TRANSPARENT_INDEX),
+            "unchanged pixels inside delta patch must stay transparent"
+        );
+        assert_eq!(frame.dispose, gif::DisposalMethod::Keep);
+    }
+
+    #[test]
+    fn gif_quantized_dark_ui_frame_preserves_exact_neutral_grays() {
+        let (w, h) = (64_u16, 48_u16);
+        let dark = make_dark_ui_frame(w, h);
+        let mut quant = GifPaletteQuantizer::from_rgba(&dark);
+        let frame = build_quantized_gif_frame(&mut quant, &dark, w, h, 0, 0);
+        let pal = quant.palette_rgb();
+        assert!(frame.palette.is_none());
+        assert!(frame.transparent.is_none());
+
+        for (px, &idx) in dark.as_chunks::<4>().0.iter().zip(frame.buffer.iter()) {
+            let got = [
+                pal[usize::from(idx) * 3],
+                pal[usize::from(idx) * 3 + 1],
+                pal[usize::from(idx) * 3 + 2],
+            ];
+            assert_eq!(got, [px[0], px[1], px[2]]);
+        }
+    }
 }
