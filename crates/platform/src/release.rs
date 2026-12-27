@@ -567,6 +567,11 @@ mod tests {
         let oversized = vec![b'b'; 129];
         let err = read_bounded_stream(oversized.as_slice(), 128).unwrap();
         assert!(err.is_err());
+
+        // An unbounded infinite stream (modeling chunked responses with no
+        // Content-Length) must be aborted at `MAX_RELEASE_API_BYTES`.
+        let infinite = read_bounded_stream(std::io::repeat(b'x'), MAX_RELEASE_API_BYTES).unwrap();
+        assert!(infinite.is_err());
     }
 
     #[test]
