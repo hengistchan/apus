@@ -6,15 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use apus_core::annotation::AnnotationTool;
+use apus_core::annotation::{AnnotationShape, AnnotationTool};
 use apus_core::capture::{RecentCapture, RecentCaptureKind};
-use apus_core::coords::LogicalPoint;
+use apus_core::coords::{LogicalPoint, PhysicalRect, PhysicalSize};
 use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
 use apus_core::ocr::{DetectedBarcode, NormalizedTextBlock, OcrLayerState, is_safe_https_url};
 use apus_core::pin::PinState;
 use apus_core::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 use apus_core::settings::{AppSettings, format_filename};
-use apus_platform::{PermissionStatus, open_url_in_browser};
+use apus_platform::{PermissionStatus, PlatformServices, open_url_in_browser};
 use nsh_core::prelude::blocking;
 
 use super::blur_preview::composite_annotations_hybrid;
@@ -70,20 +70,53 @@ pub(super) fn resolve_save_target_with_offset(
     (filename, filter_name, extensions)
 }
 
+/// Lightweight, Send-safe snapshot of everything needed to crop and composite
+/// an overlay export on a background `blocking` worker thread without touching
+/// the NSH UI thread.
+struct ExportSnapshot {
+    backdrop: Arc<[u8]>,
+    pixel_size: PhysicalSize,
+    phys_rect: PhysicalRect,
+    origin: LogicalPoint,
+    scale_factor: f64,
+    shapes: Vec<AnnotationShape>,
+    services: Option<Arc<PlatformServices>>,
+}
+
+/// Crops the selected region at physical Retina resolution and composites all
+/// annotations (vector, mosaic, blur, and thread-safe CoreText text) off-thread.
+fn render_exported_rgba(snap: ExportSnapshot) -> Option<RgbaImageData> {
+    let mut cropped = crop_to_rgba(
+        &snap.backdrop,
+        snap.pixel_size,
+        PixelFormat::Rgba8,
+        snap.phys_rect,
+    )?;
+    if !snap.shapes.is_empty() {
+        composite_annotations_hybrid(
+            &mut cropped,
+            PixelFormat::Rgba8,
+            snap.origin,
+            snap.scale_factor,
+            &snap.shapes,
+        );
+        if let Some(services) = &snap.services {
+            let _ = services.text_rasterizer.composite_text_annotations(
+                &mut cropped,
+                snap.origin,
+                snap.scale_factor,
+                &snap.shapes,
+            );
+        }
+    }
+    Some(cropped)
+}
+
 impl OverlayController {
-    /// Crops the selected region at physical Retina resolution and composites
-    /// all committed annotations (vector, mosaic, blur, and native text).
-    #[must_use]
-    pub fn build_exported_rgba(&self) -> Option<RgbaImageData> {
+    fn snapshot_for_export(&self) -> Option<ExportSnapshot> {
         let session = self.session.get_untracked();
         let sel = session.selection()?;
         let phys_rect = session.selection_physical_rect()?;
-        let mut cropped = crop_to_rgba(
-            &self.rgba_backdrop,
-            self.pixel_size,
-            PixelFormat::Rgba8,
-            phys_rect,
-        )?;
         let shapes: Vec<_> = self
             .annotations
             .get_untracked()
@@ -91,42 +124,43 @@ impl OverlayController {
             .into_iter()
             .map(|s| (*s).clone())
             .collect();
-        if !shapes.is_empty() {
-            let origin = LogicalPoint::new(sel.rect().x, sel.rect().y);
-            composite_annotations_hybrid(
-                &mut cropped,
-                PixelFormat::Rgba8,
-                origin,
-                self.display.scale_factor,
-                &shapes,
-            );
-            if let Some(services) = &self.bridge.services {
-                let _ = services.text_rasterizer.composite_text_annotations(
-                    &mut cropped,
-                    origin,
-                    self.display.scale_factor,
-                    &shapes,
-                );
-            }
-        }
-        Some(cropped)
+        Some(ExportSnapshot {
+            backdrop: Arc::clone(&self.rgba_backdrop),
+            pixel_size: self.pixel_size,
+            phys_rect,
+            origin: LogicalPoint::new(sel.rect().x, sel.rect().y),
+            scale_factor: self.display.scale_factor,
+            shapes,
+            services: self.bridge.services.clone(),
+        })
     }
 
-    /// Copies the composited selection image to the clipboard and closes the overlay.
+    /// Crops the selected region at physical Retina resolution and composites
+    /// all committed annotations (vector, mosaic, blur, and native text).
+    #[must_use]
+    pub fn build_exported_rgba(&self) -> Option<RgbaImageData> {
+        self.snapshot_for_export().and_then(render_exported_rgba)
+    }
+
+    /// Copies the composited selection image to the clipboard off-thread and
+    /// closes the overlay immediately.
     pub fn copy_to_clipboard(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
         }
-        let Some(img) = self.build_exported_rgba() else {
+        let Some(snap) = self.snapshot_for_export() else {
             return;
         };
         let bridge = self.bridge.clone();
         let bridge_task = bridge.clone();
-        let scale = self.display.scale_factor;
+        let scale = snap.scale_factor;
         let bridge_notify = bridge.clone();
         bridge.close_overlay();
         bridge.spawn_detached(async move {
             let res = blocking(move || {
+                let Some(img) = render_exported_rgba(snap) else {
+                    return Err("failed to render capture".to_string());
+                };
                 bridge_task.copy_rgba_image_with_scale(
                     img.size.width,
                     img.size.height,
@@ -160,37 +194,45 @@ impl OverlayController {
     }
 
     /// Auto-saves the composited selection directly to the configured save
-    /// directory (`Cmd+S` / Save button) using [`AppBridge::save_rgba_auto_image`],
-    /// then closes the overlay.
+    /// directory (`Cmd+S` / Save button) off-thread using
+    /// [`AppBridge::save_rgba_auto_image`], closing the overlay immediately.
     pub fn save_png(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
         }
-        let Some(img) = self.build_exported_rgba() else {
+        let Some(snap) = self.snapshot_for_export() else {
             return;
         };
-        let scale = self.display.scale_factor;
+        let scale = snap.scale_factor;
         let bridge = self.bridge.clone();
         bridge.close_overlay();
-        let _ = bridge.save_rgba_auto_image("Apus", img.size, scale, Arc::from(img.rgba));
+        let bridge_task = bridge.clone();
+        bridge.spawn_detached(async move {
+            let Ok(Some(img)) = blocking(move || render_exported_rgba(snap)).await else {
+                return;
+            };
+            if !bridge_task.is_owner_live() {
+                return;
+            }
+            let _ = bridge_task.save_rgba_auto_image("Apus", img.size, scale, Arc::from(img.rgba));
+        });
     }
 
     /// Prompts for a destination via the Save As dialog (`Shift+Cmd+S`) using
-    /// `settings.save_format` and `settings.filename_template`, writes the
-    /// composited selection off-thread, records it in recent captures, and
-    /// emits a desktop notification on completion/error.
+    /// `settings.save_format` and `settings.filename_template`, renders and
+    /// writes the composited selection off-thread, records it in recent
+    /// captures, and emits a desktop notification on completion/error.
     pub fn save_png_as(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
         }
-        let Some(img) = self.build_exported_rgba() else {
+        let Some(snap) = self.snapshot_for_export() else {
             return;
         };
         let bridge = self.bridge.clone();
         let bridge_task = bridge.clone();
         let settings = bridge.settings_snapshot();
-        let scale = self.display.scale_factor;
-        let size = img.size;
+        let scale = snap.scale_factor;
         let (default_name, filter_name, extensions) =
             resolve_save_target(&settings, "Apus", current_unix_secs());
         bridge.close_overlay();
@@ -225,7 +267,11 @@ impl OverlayController {
             let jpeg_quality = settings.jpeg_quality;
             let color_profile = settings.color_profile;
             let res = blocking(move || {
-                crate::bridge::save_rgba_to_target(
+                let Some(img) = render_exported_rgba(snap) else {
+                    return Err("failed to render capture".to_string());
+                };
+                let size = img.size;
+                let (saved_path, fell_back_to_png) = crate::bridge::save_rgba_to_target(
                     &img.rgba,
                     size,
                     scale,
@@ -233,14 +279,15 @@ impl OverlayController {
                     jpeg_quality,
                     color_profile,
                     target,
-                )
+                )?;
+                Ok((saved_path, fell_back_to_png, size))
             })
             .await;
             if !bridge_task.is_owner_live() {
                 return;
             }
             match res {
-                Ok(Ok((saved_path, fell_back_to_png))) => {
+                Ok(Ok((saved_path, fell_back_to_png, size))) => {
                     let saved_name = saved_path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -288,7 +335,8 @@ impl OverlayController {
         });
     }
 
-    /// Pins the composited selection as a floating Smart Pin window and closes the overlay.
+    /// Pins the composited selection as a floating Smart Pin window off-thread
+    /// and closes the overlay immediately.
     pub fn spawn_pin(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
@@ -296,7 +344,7 @@ impl OverlayController {
         let Some(sel) = self.session.get_untracked().selection() else {
             return;
         };
-        let Some(img) = self.build_exported_rgba() else {
+        let Some(snap) = self.snapshot_for_export() else {
             return;
         };
         let global_origin = LogicalPoint::new(
@@ -307,12 +355,21 @@ impl OverlayController {
             sel.rect().width,
             sel.rect().height,
         ));
-        let rgba: Arc<[u8]> = Arc::from(img.rgba);
-        let scale = self.display.scale_factor;
-        self.bridge.close_overlay();
-        let _ = self
-            .bridge
-            .open_pin_with_scale(rgba, img.size, global_origin, pin_state, scale);
+        let scale = snap.scale_factor;
+        let bridge = self.bridge.clone();
+        bridge.close_overlay();
+        let bridge_task = bridge.clone();
+        bridge.spawn_detached(async move {
+            let Ok(Some(img)) = blocking(move || render_exported_rgba(snap)).await else {
+                return;
+            };
+            if !bridge_task.is_owner_live() {
+                return;
+            }
+            let rgba: Arc<[u8]> = Arc::from(img.rgba);
+            let _ =
+                bridge_task.open_pin_with_scale(rgba, img.size, global_origin, pin_state, scale);
+        });
     }
 
     /// Transitions the active selection into Scroll Capture mode, seeding the

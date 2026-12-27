@@ -67,6 +67,10 @@ impl ScrollHudState {
         if self.phase.get_untracked() == ScrollPhase::Completed {
             return;
         }
+        self.apply_progress_inner(progress);
+    }
+
+    fn apply_progress_inner(&self, progress: ScrollProgress) {
         batch(|| {
             let recovered = progress.frames > self.frame_count.get_untracked()
                 || progress.size != self.stitched_size.get_untracked();
@@ -103,17 +107,30 @@ impl ScrollHudState {
         }
     }
 
-    /// Stops live streaming and transitions the HUD into post-capture review mode.
+    /// Stops live streaming and transitions the HUD into post-capture review mode,
+    /// refreshing the final downsampled preview off-thread so the UI never blocks
+    /// on stitcher mutex contention or Lanczos-3 resampling.
     pub fn finish_capture(&self) {
         if self.phase.get_untracked() == ScrollPhase::Completed {
             return;
         }
         self.pipeline.stop();
-        if let Some(final_snap) = self.pipeline.snapshot_preview(self.scale_factor) {
-            self.apply_progress(final_snap);
-        }
         self.last_mismatch.set(false);
         self.phase.set(ScrollPhase::Completed);
+
+        let state = self.clone();
+        let owner = self.owner;
+        let pipeline = self.pipeline.clone();
+        let scale = self.scale_factor;
+        self.spawn_in_window(async move {
+            let res = blocking(move || pipeline.snapshot_preview(scale)).await;
+            if !owner.is_live() || state.phase.get_untracked() != ScrollPhase::Completed {
+                return;
+            }
+            if let Ok(Some(final_snap)) = res {
+                state.apply_progress_inner(final_snap);
+            }
+        });
     }
 
     /// Stops the capture stream immediately and dismisses the Scroll Capture session.

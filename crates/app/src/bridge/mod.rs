@@ -25,7 +25,8 @@ mod tray;
 #[cfg(test)]
 pub(crate) use export::reserve_unique_path_with_limit;
 pub(crate) use export::{
-    SavePathReservation, SaveTarget, reserve_unique_path, save_rgba_to_target,
+    SavePathReservation, SaveTarget, next_staging_temp_path, publish_file_chosen,
+    publish_file_no_overwrite, reserve_unique_path, save_rgba_to_target,
 };
 pub use export::{local_utc_offset_secs, timestamp_filename};
 pub use sessions::{CaptureSession, OverlayMode, PinEntry, RecordingSession, ScrollSession};
