@@ -1295,3 +1295,111 @@ fn tall_completed_preview_preserves_full_retina_width() {
     let preview = st.preview_for_viewport(568, 12_288);
     assert_eq!(preview.size, PhysicalSize::new(568, 8520));
 }
+
+#[test]
+fn max_height_clamped_downward_commit_keeps_boundary_frame_and_reverse_scroll_exact() {
+    let w = 240_u32;
+    let fh = 200_u32;
+    let doc_h = 520_u32;
+    let doc = synthetic_tall_page(w, doc_h);
+    let row_bytes = w as usize * 4;
+
+    let mut st = ScrollStitcher::new(&slice_frame(&doc, w, 0, fh));
+    // Simulate a stitcher 30px below `MAX_SCROLL_HEIGHT_PX` whose canvas bottom
+    // corresponds to document rows [0, 200).
+    let base_max_y = i64::from(MAX_SCROLL_HEIGHT_PX - fh - 30);
+    st.total_height = MAX_SCROLL_HEIGHT_PX - 30;
+    st.min_y = 0;
+    st.max_y = base_max_y;
+    st.cursor_y = base_max_y;
+    // Pad strips so canvas total_height matches `st.total_height` for window extraction.
+    let pad_rows = (st.total_height - fh) as usize;
+    st.strips.push_front(vec![0_u8; pad_rows * row_bytes]);
+
+    // Scroll downward by 80px (exceeding the 30px cap remaining -> trimmed_rows = 50).
+    let next = slice_frame(&doc, w, 80, fh);
+    let out = st.append_frame(&next);
+    assert_eq!(
+        out,
+        ScrollAppendOutcome::Stitched {
+            added_rows: 30,
+            total_height: MAX_SCROLL_HEIGHT_PX,
+        }
+    );
+    let expected_max_y = base_max_y + 30;
+    assert_eq!(st.max_y, expected_max_y);
+    assert_eq!(st.cursor_y, expected_max_y);
+    // `last_frame` and `bottom_frame` must match the clamped window [30, 230),
+    // NOT the untrimmed `next` frame [80, 280).
+    let expected_boundary = slice_frame(&doc, w, 30, fh);
+    assert_eq!(st.last_frame.as_ref(), expected_boundary.rgba.as_slice());
+    assert_eq!(st.bottom_frame.as_ref(), expected_boundary.rgba.as_slice());
+
+    // Further downward scroll past cap must return MaxHeightReached WITHOUT
+    // mutating `cursor_y` outside [min_y, max_y] or replacing `last_frame`.
+    let past_cap = slice_frame(&doc, w, 90, fh);
+    let cap_out = st.append_frame(&past_cap);
+    assert_eq!(cap_out, ScrollAppendOutcome::NoScroll);
+    assert_eq!(st.last_reason(), ScrollRejectReason::MaxHeightReached);
+    assert_eq!(st.cursor_y, expected_max_y);
+    assert_eq!(st.last_frame.as_ref(), expected_boundary.rgba.as_slice());
+
+    // Scrolling back UP by 25px from the clamped bottom boundary (doc row 5)
+    // must align with zero drift to `expected_max_y - 25`.
+    let rev = slice_frame(&doc, w, 5, fh);
+    let rev_out = st.append_frame(&rev);
+    assert_eq!(rev_out, ScrollAppendOutcome::NoScroll);
+    assert_eq!(st.last_reason(), ScrollRejectReason::InsideCapturedRange);
+    assert_eq!(st.cursor_y, expected_max_y - 25);
+}
+
+#[test]
+fn max_height_clamped_upward_commit_keeps_top_boundary_and_reverse_scroll_exact() {
+    let w = 240_u32;
+    let fh = 200_u32;
+    let doc_h = 520_u32;
+    let doc = synthetic_tall_page(w, doc_h);
+    let row_bytes = w as usize * 4;
+
+    // Seed at document y = 120 so we can scroll upward by 80px (to doc y = 40).
+    let mut st = ScrollStitcher::new(&slice_frame(&doc, w, 120, fh));
+    let pad_rows = (MAX_SCROLL_HEIGHT_PX - 30 - fh) as usize;
+    st.strips.push_back(vec![0_u8; pad_rows * row_bytes]);
+    st.total_height = MAX_SCROLL_HEIGHT_PX - 30;
+    st.min_y = 0;
+    st.max_y = i64::from(st.total_height - fh);
+    st.cursor_y = 0;
+
+    // Scroll upward by 80px (only 30px remaining -> trimmed_rows = 50).
+    let up = slice_frame(&doc, w, 40, fh);
+    let out = st.append_frame(&up);
+    assert_eq!(
+        out,
+        ScrollAppendOutcome::Stitched {
+            added_rows: 30,
+            total_height: MAX_SCROLL_HEIGHT_PX,
+        }
+    );
+    assert_eq!(st.min_y, -30);
+    assert_eq!(st.cursor_y, -30);
+    // Top boundary frame must match clamped window [90, 290), NOT [40, 240).
+    let expected_top = slice_frame(&doc, w, 90, fh);
+    assert_eq!(st.last_frame.as_ref(), expected_top.rgba.as_slice());
+    assert_eq!(st.top_frame.as_ref(), expected_top.rgba.as_slice());
+
+    // Further upward scroll past cap must not push `cursor_y` below `min_y`.
+    let past_top = slice_frame(&doc, w, 30, fh);
+    let cap_out = st.append_frame(&past_top);
+    assert_eq!(cap_out, ScrollAppendOutcome::NoScroll);
+    assert_eq!(st.last_reason(), ScrollRejectReason::MaxHeightReached);
+    assert_eq!(st.cursor_y, -30);
+    assert_eq!(st.last_frame.as_ref(), expected_top.rgba.as_slice());
+
+    // Scrolling back DOWN by 25px from clamped top (doc row 115) must align
+    // with zero drift to `min_y + 25 = -5`.
+    let rev = slice_frame(&doc, w, 115, fh);
+    let rev_out = st.append_frame(&rev);
+    assert_eq!(rev_out, ScrollAppendOutcome::NoScroll);
+    assert_eq!(st.last_reason(), ScrollRejectReason::InsideCapturedRange);
+    assert_eq!(st.cursor_y, -5);
+}

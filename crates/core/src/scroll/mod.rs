@@ -616,14 +616,17 @@ impl ScrollStitcher {
             match align_bidirectional(&ctx_last, min_dy, max_dy_last, self.last_delta_y) {
                 Ok(matched) => {
                     let delta_y = matched.delta_y;
+                    let new_y = self.cursor_y + delta_y;
+                    let extends_canvas = new_y > self.max_y || new_y < self.min_y;
+                    if extends_canvas && self.total_height >= MAX_SCROLL_HEIGHT_PX {
+                        return self.record_no_scroll(ScrollRejectReason::MaxHeightReached);
+                    }
                     if let Some(prev_dy) = self.last_delta_y
                         && prev_dy.signum() != delta_y.signum()
                     {
                         self.direction_flips += 1;
                     }
                     self.last_delta_y = Some(delta_y);
-
-                    let new_y = self.cursor_y + delta_y;
                     self.cursor_y = new_y;
 
                     self.overlay_tracker
@@ -642,7 +645,9 @@ impl ScrollStitcher {
                     } else {
                         self.record_no_scroll(ScrollRejectReason::InsideCapturedRange)
                     };
-                    self.apply_overlay_heals(&next.rgba, new_y);
+                    if self.apply_overlay_heals(&next.rgba, new_y) && self.cursor_y != new_y {
+                        self.sync_clamped_boundary_frame(new_y > self.max_y);
+                    }
                     return outcome;
                 }
                 Err(reason) => reason,
@@ -730,6 +735,9 @@ impl ScrollStitcher {
         }
 
         if let Some((is_down, dy, _mae, sticky_h)) = best_boundary {
+            if self.total_height >= MAX_SCROLL_HEIGHT_PX {
+                return self.record_no_scroll(ScrollRejectReason::MaxHeightReached);
+            }
             let signed_dy = if is_down {
                 i64::from(dy)
             } else {
@@ -757,7 +765,9 @@ impl ScrollStitcher {
             } else {
                 self.commit_upward(&next.rgba, dy, new_y, sticky_h)
             };
-            self.apply_overlay_heals(&next.rgba, new_y);
+            if self.apply_overlay_heals(&next.rgba, new_y) && self.cursor_y != new_y {
+                self.sync_clamped_boundary_frame(is_down);
+            }
             return outcome;
         }
 
@@ -775,14 +785,16 @@ impl ScrollStitcher {
 
     /// Backfills previously occluded canvas rows with authentic unoccluded
     /// pixels from `frame` positioned at `frame_origin_y`.
-    fn apply_overlay_heals(&mut self, frame: &[u8], frame_origin_y: i64) {
+    ///
+    /// Returns `true` when at least one canvas span was updated.
+    fn apply_overlay_heals(&mut self, frame: &[u8], frame_origin_y: i64) -> bool {
         let heals = self.overlay_tracker.take_heal_spans(frame_origin_y);
         if heals.is_empty() {
-            return;
+            return false;
         }
         let row_bytes = self.width as usize * 4;
         if row_bytes == 0 {
-            return;
+            return false;
         }
         let body_start = self.leading_header_rows as usize;
         let body_rows = self
@@ -790,6 +802,7 @@ impl ScrollStitcher {
             .iter()
             .map(|s| s.len() / row_bytes)
             .sum::<usize>();
+        let mut modified = false;
 
         for (canvas_y, x0, x1, vp_y) in heals {
             let rel = canvas_y - self.min_y;
@@ -813,11 +826,78 @@ impl ScrollStitcher {
                     let dst_end = target_row * row_bytes + x1 as usize * 4;
                     if dst_end <= strip.len() {
                         strip[dst_start..dst_end].copy_from_slice(&frame[src_start..src_end]);
+                        modified = true;
                     }
                     break;
                 }
                 target_row -= s_rows;
             }
+        }
+        modified
+    }
+
+    /// Extracts `count` contiguous RGBA rows starting at canvas row `start_row`
+    /// across `leading_header`, `strips`, and `trailing_footer`.
+    fn extract_canvas_window_rows(&self, start_row: u32, count: u32) -> Vec<u8> {
+        let row_bytes = self.width as usize * 4;
+        let mut out = Vec::with_capacity(count as usize * row_bytes);
+        let target_start = start_row as usize;
+        let target_end = target_start.saturating_add(count as usize);
+        let mut cursor = 0_usize;
+
+        let mut copy_from = |slice: &[u8]| {
+            if row_bytes == 0 || slice.is_empty() || cursor >= target_end {
+                return;
+            }
+            let rows = slice.len() / row_bytes;
+            let slice_end = cursor + rows;
+            if slice_end > target_start {
+                let take_start = target_start.saturating_sub(cursor);
+                let take_end = target_end.min(slice_end) - cursor;
+                out.extend_from_slice(&slice[take_start * row_bytes..take_end * row_bytes]);
+            }
+            cursor = slice_end;
+        };
+
+        copy_from(&self.leading_header);
+        for strip in &self.strips {
+            copy_from(strip);
+        }
+        copy_from(&self.trailing_footer);
+        out
+    }
+
+    /// Rebuilds `last_frame`/`last_bands` and the matching boundary frame
+    /// (`bottom_frame` or `top_frame`) directly from the stitched canvas when a
+    /// cap-clamped commit trimmed rows off `next_rgba`.
+    ///
+    /// This keeps `last_frame`, `bottom_frame`/`top_frame`, and `cursor_y`
+    /// strictly aligned to the true `[min_y, max_y]` boundary so subsequent
+    /// reverse scrolling never drifts by `trimmed_rows`.
+    fn sync_clamped_boundary_frame(&mut self, is_bottom: bool) {
+        let start_row = if is_bottom {
+            self.total_height.saturating_sub(self.frame_height)
+        } else {
+            0
+        };
+        let clamped = self.extract_canvas_window_rows(start_row, self.frame_height);
+        let expected_len = self.frame_height as usize * self.width as usize * 4;
+        if clamped.len() != expected_len {
+            return;
+        }
+        let bands = Arc::new(BandFrame::from_rgba(
+            &clamped,
+            self.width,
+            self.frame_height,
+        ));
+        copy_arc_into(&mut self.last_frame, &clamped);
+        self.last_bands = Arc::clone(&bands);
+        if is_bottom {
+            self.bottom_frame = Arc::clone(&self.last_frame);
+            self.bottom_bands = bands;
+        } else {
+            self.top_frame = Arc::clone(&self.last_frame);
+            self.top_bands = bands;
         }
     }
 
@@ -904,12 +984,14 @@ impl ScrollStitcher {
 
         self.total_height += add_rows;
         self.max_y = new_max_y - i64::from(trimmed_rows);
+        self.last_stitch_edge = StitchEdge::Bottom;
         if trimmed_rows > 0 {
             self.cursor_y = self.max_y;
+            self.sync_clamped_boundary_frame(true);
+        } else {
+            self.bottom_frame = Arc::clone(&self.last_frame);
+            self.bottom_bands = Arc::clone(&self.last_bands);
         }
-        self.last_stitch_edge = StitchEdge::Bottom;
-        self.bottom_frame = Arc::clone(&self.last_frame);
-        self.bottom_bands = Arc::clone(&self.last_bands);
         self.frame_count += 1;
         self.last_reason = ScrollRejectReason::None;
 
@@ -992,12 +1074,14 @@ impl ScrollStitcher {
 
         self.total_height += add_rows;
         self.min_y = new_min_y + i64::from(trimmed_rows);
+        self.last_stitch_edge = StitchEdge::Top;
         if trimmed_rows > 0 {
             self.cursor_y = self.min_y;
+            self.sync_clamped_boundary_frame(false);
+        } else {
+            self.top_frame = Arc::clone(&self.last_frame);
+            self.top_bands = Arc::clone(&self.last_bands);
         }
-        self.last_stitch_edge = StitchEdge::Top;
-        self.top_frame = Arc::clone(&self.last_frame);
-        self.top_bands = Arc::clone(&self.last_bands);
         self.frame_count += 1;
         self.last_reason = ScrollRejectReason::None;
 
