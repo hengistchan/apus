@@ -40,7 +40,7 @@ fn in_flight_save_paths() -> &'static Mutex<HashSet<PathBuf>> {
 /// Staging happens in a sibling `.apus-save-{pid}-{seq}.tmp` file and
 /// publishing uses atomic `hard_link` (falling back to `create_new(true)`
 /// copy), so no 0-byte placeholder is ever created at [`Self::path`].
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SavePathReservation {
     path: PathBuf,
 }
@@ -356,6 +356,97 @@ fn write_image_no_overwrite(
         }
         Err(err) => Err(WriteImageError::Other(err.to_string())),
     }
+}
+
+/// Allocates a unique sibling staging file path inside `dir` for atomic
+/// multi-step exports (e.g. trimmed MP4 recordings).
+#[must_use]
+pub(crate) fn next_staging_temp_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = SAVE_RESERVATION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ext = ext.trim_start_matches('.');
+    dir.join(format!("{prefix}-{pid}-{seq}.{ext}"))
+}
+
+fn link_or_copy_no_overwrite(src: &Path, dest: &Path) -> Result<(), WriteImageError> {
+    match std::fs::hard_link(src, dest) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(WriteImageError::AlreadyExists(format!(
+                "destination already exists: {}",
+                dest.display()
+            )))
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::CrossesDevices
+            ) || err.raw_os_error() == Some(18) =>
+        {
+            copy_no_overwrite(src, dest)
+        }
+        Err(err) => Err(WriteImageError::Other(err.to_string())),
+    }
+}
+
+/// Publishes an existing staged file (`src`) to a unique non-overwriting path
+/// inside `dir` while holding `initial_reservation` live across the entire
+/// link/copy operation, retrying with fresh reservations if an external writer
+/// races the destination.
+///
+/// Removes `src` only after the published destination is safely on disk.
+pub(crate) fn publish_file_no_overwrite(
+    src: &Path,
+    dir: &Path,
+    filename: &str,
+    ext: &str,
+    mut initial_reservation: Option<Arc<SavePathReservation>>,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    for attempt in 0..=MAX_EXTERNAL_RACE_RETRIES {
+        let reservation = match initial_reservation.take() {
+            Some(res) => res,
+            None => Arc::new(reserve_unique_path(dir, filename, ext)),
+        };
+        let saved_path = reservation.path().to_path_buf();
+        match link_or_copy_no_overwrite(src, &saved_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(src);
+                drop(reservation);
+                return Ok(saved_path);
+            }
+            Err(WriteImageError::AlreadyExists(msg)) => {
+                drop(reservation);
+                if attempt == MAX_EXTERNAL_RACE_RETRIES {
+                    return Err(msg);
+                }
+            }
+            Err(WriteImageError::Other(msg)) => {
+                drop(reservation);
+                return Err(msg);
+            }
+        }
+    }
+    Err("exhausted unique save path retries".to_string())
+}
+
+/// Publishes an existing staged file (`src`) to a user-chosen destination
+/// (`dest`, e.g. from Save As), using fast same-volume `rename` with a
+/// cross-volume `copy` fallback.
+pub(crate) fn publish_file_chosen(src: &Path, dest: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    if std::fs::rename(src, dest).is_ok() {
+        return Ok(dest.to_path_buf());
+    }
+    std::fs::copy(src, dest).map_err(|err| err.to_string())?;
+    let _ = std::fs::remove_file(src);
+    Ok(dest.to_path_buf())
 }
 
 /// Saves `rgba` with `format` according to `target`.
@@ -981,6 +1072,48 @@ mod tests {
         assert_eq!(r3.path(), failed_path);
         drop((r2, r3));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_file_no_overwrite_keeps_reservation_and_retries_on_external_race() {
+        let dir = std::env::temp_dir().join(format!(
+            "apus-publish-file-no-overwrite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let src = dir.join("staged-recording.mp4");
+        std::fs::write(&src, b"new-recording-payload").expect("write staged recording");
+
+        let res1 = Arc::new(reserve_unique_path(&dir, "Apus-2026.mp4", "mp4"));
+        let res2 = reserve_unique_path(&dir, "Apus-2026.mp4", "mp4");
+        assert_eq!(res1.path(), dir.join("Apus-2026.mp4"));
+        assert_eq!(res2.path(), dir.join("Apus-2026-2.mp4"));
+
+        // External process races and writes `Apus-2026.mp4` before publish runs.
+        std::fs::write(res1.path(), b"external-existing-file").expect("simulate external race");
+
+        // Publish must NOT overwrite `Apus-2026.mp4` and must skip `res2` (`-2`)
+        // which is still reserved in-flight, landing cleanly on `-3.mp4`.
+        let published = publish_file_no_overwrite(&src, &dir, "Apus-2026.mp4", "mp4", Some(res1))
+            .expect("publish should retry onto collision-free path");
+        assert_eq!(published, dir.join("Apus-2026-3.mp4"));
+        assert_eq!(
+            std::fs::read(dir.join("Apus-2026.mp4")).expect("read external"),
+            b"external-existing-file"
+        );
+        assert_eq!(
+            std::fs::read(&published).expect("read published"),
+            b"new-recording-payload"
+        );
+        assert!(
+            !src.exists(),
+            "staged source should be removed after publish"
+        );
+
+        drop(res2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

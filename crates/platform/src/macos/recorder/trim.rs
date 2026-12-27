@@ -2,9 +2,11 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
+
+static TRIM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use apus_core::recording::RecordingFormat;
 use block2::RcBlock;
@@ -118,7 +120,11 @@ fn trim_mp4_inner(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("trim.mp4");
-        let tmp_path = parent.join(format!(".{stem}.apus-trim-{}.mp4", std::process::id()));
+        let seq = TRIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            ".{stem}.apus-trim-{}-{seq}.mp4",
+            std::process::id()
+        ));
         if tmp_path.exists() {
             let _ = std::fs::remove_file(&tmp_path);
         }

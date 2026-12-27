@@ -100,8 +100,35 @@ pub fn relaunch_app() -> Result<(), PlatformError> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MAX_RELEASE_API_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+const MAX_CURL_STDERR_BYTES: usize = 8 * 1024;
+
+/// Reads at most `max_bytes` from `reader`, returning `Ok(Err(()))` if the
+/// stream yields more than `max_bytes` (preventing chunked responses without
+/// `Content-Length` from bypassing `--max-filesize`).
+#[cfg(any(target_os = "macos", test))]
+fn read_bounded_stream<R: std::io::Read>(
+    reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Result<Vec<u8>, ()>> {
+    use std::io::Read;
+    let cap = max_bytes.saturating_add(1);
+    let mut buf = Vec::new();
+    reader.take(cap as u64).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        Ok(Err(()))
+    } else {
+        Ok(Ok(buf))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn curl_get_text(url: &str, accept: &str, proxy: Option<&str>) -> Result<String, PlatformError> {
+    use std::process::Stdio;
+
     let mut cmd = std::process::Command::new("/usr/bin/curl");
     cmd.args([
         "-fsSL",
@@ -110,7 +137,7 @@ fn curl_get_text(url: &str, accept: &str, proxy: Option<&str>) -> Result<String,
         "--proto-redir",
         "=https",
         "--max-filesize",
-        "2097152",
+        &MAX_RELEASE_API_BYTES.to_string(),
         "--max-time",
         "15",
         "-H",
@@ -121,19 +148,59 @@ fn curl_get_text(url: &str, accept: &str, proxy: Option<&str>) -> Result<String,
     if let Some(proxy_url) = proxy {
         cmd.args(["--proxy", proxy_url]);
     }
-    let output = cmd
+    let mut child = cmd
         .arg(url)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| PlatformError::Backend(format!("update check failed to run curl: {e}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| PlatformError::Backend("curl stdout pipe unavailable".into()))?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .and_then(|s| read_bounded_stream(s, MAX_CURL_STDERR_BYTES).ok())
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    });
+
+    let read_res = read_bounded_stream(stdout_pipe, MAX_RELEASE_API_BYTES);
+    let body_bytes = match read_res {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(())) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            return Err(PlatformError::Backend(format!(
+                "update check response exceeds maximum allowed size ({MAX_RELEASE_API_BYTES} bytes)"
+            )));
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            return Err(PlatformError::Backend(format!(
+                "update check failed reading response: {e}"
+            )));
+        }
+    };
+
+    let status = child
+        .wait()
+        .map_err(|e| PlatformError::Backend(format!("update check failed waiting on curl: {e}")))?;
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(PlatformError::Backend(format!(
             "update check HTTP error: {}",
             stderr.trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&body_bytes).into_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -489,6 +556,22 @@ mod tests {
             None
         );
         assert_eq!(extract_top_level_json_string(r#"{"a":"中"#, "a"), None);
+    }
+
+    #[test]
+    fn bounded_stream_rejects_oversized_chunked_payload() {
+        let within = vec![b'a'; 128];
+        let ok = read_bounded_stream(within.as_slice(), 128).unwrap();
+        assert_eq!(ok.unwrap().len(), 128);
+
+        let oversized = vec![b'b'; 129];
+        let err = read_bounded_stream(oversized.as_slice(), 128).unwrap();
+        assert!(err.is_err());
+
+        // An unbounded infinite stream (modeling chunked responses with no
+        // Content-Length) must be aborted at `MAX_RELEASE_API_BYTES`.
+        let infinite = read_bounded_stream(std::io::repeat(b'x'), MAX_RELEASE_API_BYTES).unwrap();
+        assert!(infinite.is_err());
     }
 
     #[test]

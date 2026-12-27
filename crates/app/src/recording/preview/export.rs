@@ -193,9 +193,51 @@ pub(super) fn trim_recording_with_options(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RecordingSaveTarget {
+    /// Explicit path picked via OS Save As dialog (user confirmed replacing).
+    Chosen(PathBuf),
+    /// Automatic save in `dir` keeping a [`crate::bridge::SavePathReservation`]
+    /// alive across async export/trim/copy and retrying on external collisions.
+    Reserved {
+        reservation: Arc<crate::bridge::SavePathReservation>,
+        dir: PathBuf,
+        filename: String,
+        ext: &'static str,
+    },
+}
+
+impl RecordingSaveTarget {
+    fn ensure_parent_dir(&self) -> Result<(), std::io::Error> {
+        match self {
+            Self::Chosen(dest) => {
+                if let Some(parent) = dest.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Ok(())
+            }
+            Self::Reserved { dir, .. } => std::fs::create_dir_all(dir),
+        }
+    }
+}
+
+fn publish_recording_file(src: &Path, target: RecordingSaveTarget) -> Result<PathBuf, String> {
+    match target {
+        RecordingSaveTarget::Chosen(dest) => crate::bridge::publish_file_chosen(src, &dest),
+        RecordingSaveTarget::Reserved {
+            reservation,
+            dir,
+            filename,
+            ext,
+        } => crate::bridge::publish_file_no_overwrite(src, &dir, &filename, ext, Some(reservation)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum PendingGifAction {
-    Save(PathBuf),
+    Save(RecordingSaveTarget),
     Copy,
 }
 
@@ -522,44 +564,29 @@ impl PreviewController {
         });
     }
 
-    fn finalize_save_exported_gif(&self, gif_path: PathBuf, dest: PathBuf) {
-        if std::fs::rename(&gif_path, &dest).is_ok() {
-            tracing::info!(path = %dest.display(), "saved exported GIF to disk");
-            self.player.close();
-            self.temp_files.retain(&gif_path);
-            self.record_saved_recording(&dest);
-            self.saved_output_path.set(Some(dest));
-            self.bridge.close_recording();
-            return;
-        }
+    fn finalize_save_exported_gif(&self, gif_path: PathBuf, target: RecordingSaveTarget) {
         self.exporting.set(true);
         self.temp_files.retain(&gif_path);
         let gif_path_err = gif_path.clone();
         let ctrl = self.clone();
         self.spawn_in_window(async move {
-            let dst_bg = dest.clone();
-            let res = blocking(move || {
-                std::fs::copy(&gif_path, &dst_bg)?;
-                let _ = std::fs::remove_file(&gif_path);
-                Ok::<_, std::io::Error>(())
-            })
-            .await;
+            let res = blocking(move || publish_recording_file(&gif_path, target)).await;
             if !ctrl.alive.load(Ordering::Acquire) {
                 return;
             }
             match res {
-                Ok(Ok(())) => {
-                    tracing::info!(path = %dest.display(), "saved exported GIF across volumes");
+                Ok(Ok(saved_path)) => {
+                    tracing::info!(path = %saved_path.display(), "saved exported GIF to disk");
                     ctrl.player.close();
                     ctrl.exporting.set(false);
-                    ctrl.record_saved_recording(&dest);
-                    ctrl.saved_output_path.set(Some(dest));
+                    ctrl.record_saved_recording(&saved_path);
+                    ctrl.saved_output_path.set(Some(saved_path));
                     ctrl.bridge.close_recording();
                 }
                 Ok(Err(err)) => {
                     ctrl.exporting.set(false);
                     ctrl.temp_files.unretain(&gif_path_err);
-                    ctrl.status_note.set(Some(err.to_string()));
+                    ctrl.status_note.set(Some(err));
                 }
                 Err(err) => {
                     ctrl.exporting.set(false);
@@ -593,13 +620,11 @@ impl PreviewController {
         }
     }
 
-    pub(super) fn save_to_path(&self, dest: PathBuf) {
+    pub(super) fn save_to_target(&self, target: RecordingSaveTarget) {
         if self.exporting.get_untracked() {
             return;
         }
-        if let Some(parent) = dest.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
+        if let Err(err) = target.ensure_parent_dir() {
             self.status_note.set(Some(err.to_string()));
             return;
         }
@@ -619,7 +644,7 @@ impl PreviewController {
                     path,
                     ..
                 } if range == trim && p_fps == fps && p_w == max_width => {
-                    self.finalize_save_exported_gif(path, dest);
+                    self.finalize_save_exported_gif(path, target);
                     return;
                 }
                 GifExportState::Running {
@@ -630,14 +655,14 @@ impl PreviewController {
                 } if range == trim && p_fps == fps && p_w == max_width => {
                     self.exporting.set(true);
                     self.pending_gif_action
-                        .set(Some(PendingGifAction::Save(dest)));
+                        .set(Some(PendingGifAction::Save(target)));
                     return;
                 }
                 _ => {
                     self.exporting.set(true);
                     self.start_gif_export();
                     self.pending_gif_action
-                        .set(Some(PendingGifAction::Save(dest)));
+                        .set(Some(PendingGifAction::Save(target)));
                     return;
                 }
             }
@@ -645,41 +670,27 @@ impl PreviewController {
 
         // MP4 save path
         if !trim.is_trimmed(total_ms) {
-            if std::fs::rename(&self.temp_path, &dest).is_ok() {
-                self.player.close();
-                self.temp_files.retain(&self.temp_path);
-                self.record_saved_recording(&dest);
-                self.saved_output_path.set(Some(dest));
-                self.bridge.close_recording();
-                return;
-            }
             self.exporting.set(true);
             self.temp_files.retain(&self.temp_path);
             let src = self.temp_path.clone();
             let ctrl = self.clone();
             self.spawn_in_window(async move {
-                let dst_bg = dest.clone();
-                let res = blocking(move || {
-                    std::fs::copy(&src, &dst_bg)?;
-                    let _ = std::fs::remove_file(&src);
-                    Ok::<_, std::io::Error>(())
-                })
-                .await;
+                let res = blocking(move || publish_recording_file(&src, target)).await;
                 if !ctrl.alive.load(Ordering::Acquire) {
                     return;
                 }
                 match res {
-                    Ok(Ok(())) => {
+                    Ok(Ok(saved_path)) => {
                         ctrl.player.close();
                         ctrl.exporting.set(false);
-                        ctrl.record_saved_recording(&dest);
-                        ctrl.saved_output_path.set(Some(dest));
+                        ctrl.record_saved_recording(&saved_path);
+                        ctrl.saved_output_path.set(Some(saved_path));
                         ctrl.bridge.close_recording();
                     }
                     Ok(Err(err)) => {
                         ctrl.exporting.set(false);
                         ctrl.temp_files.unretain(&ctrl.temp_path);
-                        ctrl.status_note.set(Some(err.to_string()));
+                        ctrl.status_note.set(Some(err));
                     }
                     Err(err) => {
                         ctrl.exporting.set(false);
@@ -700,25 +711,60 @@ impl PreviewController {
         let gif_opts = build_gif_export_options(trim, fps, max_width, self.scale_factor);
         let ctrl = self.clone();
         self.spawn_in_window(async move {
-            let dst_bg = dest.clone();
-            let res = blocking(move || {
-                trim_recording_with_options(&src, &dst_bg, RecordingFormat::Mp4, trim, gif_opts)
+            let res = blocking(move || match target {
+                RecordingSaveTarget::Chosen(dest) => {
+                    trim_recording_with_options(&src, &dest, RecordingFormat::Mp4, trim, gif_opts)
+                        .map(|()| dest)
+                        .map_err(|e| e.to_string())
+                }
+                RecordingSaveTarget::Reserved {
+                    reservation,
+                    dir,
+                    filename,
+                    ext,
+                } => {
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let stage =
+                        crate::bridge::next_staging_temp_path(&dir, ".apus-trim-stage", ext);
+                    let trim_res = trim_recording_with_options(
+                        &src,
+                        &stage,
+                        RecordingFormat::Mp4,
+                        trim,
+                        gif_opts,
+                    );
+                    if let Err(err) = trim_res {
+                        let _ = std::fs::remove_file(&stage);
+                        return Err(err.to_string());
+                    }
+                    let pub_res = crate::bridge::publish_file_no_overwrite(
+                        &stage,
+                        &dir,
+                        &filename,
+                        ext,
+                        Some(reservation),
+                    );
+                    if pub_res.is_err() {
+                        let _ = std::fs::remove_file(&stage);
+                    }
+                    pub_res
+                }
             })
             .await;
             if !ctrl.alive.load(Ordering::Acquire) {
                 return;
             }
             match res {
-                Ok(Ok(())) => {
+                Ok(Ok(saved_path)) => {
                     ctrl.player.close();
                     ctrl.exporting.set(false);
-                    ctrl.record_saved_recording(&dest);
-                    ctrl.saved_output_path.set(Some(dest));
+                    ctrl.record_saved_recording(&saved_path);
+                    ctrl.saved_output_path.set(Some(saved_path));
                     ctrl.bridge.close_recording();
                 }
                 Ok(Err(err)) => {
                     ctrl.exporting.set(false);
-                    ctrl.status_note.set(Some(err.to_string()));
+                    ctrl.status_note.set(Some(err));
                 }
                 Err(err) => {
                     ctrl.exporting.set(false);
@@ -729,15 +775,23 @@ impl PreviewController {
     }
 
     pub(super) fn save_to_default_dir(&self) {
+        if self.exporting.get_untracked() {
+            return;
+        }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let format = self.format.get_untracked();
         let dir = self.bridge.shared_settings.save_directory();
         let filename = default_recording_filename(format, ts);
-        let reservation = crate::bridge::reserve_unique_path(&dir, &filename, format.extension());
-        let dest = reservation.path().to_path_buf();
-        self.save_to_path(dest);
+        let ext = format.extension();
+        let reservation = Arc::new(crate::bridge::reserve_unique_path(&dir, &filename, ext));
+        self.save_to_target(RecordingSaveTarget::Reserved {
+            reservation,
+            dir,
+            filename,
+            ext,
+        });
     }
 
     pub(super) fn save_as_dialog(&self) {
@@ -761,7 +815,7 @@ impl PreviewController {
                 return;
             }
             match prompt_res {
-                Ok(Some(dest)) => ctrl.save_to_path(dest),
+                Ok(Some(dest)) => ctrl.save_to_target(RecordingSaveTarget::Chosen(dest)),
                 Ok(None) => {}
                 Err(err) => ctrl.status_note.set(Some(err)),
             }

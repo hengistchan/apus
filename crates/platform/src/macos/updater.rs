@@ -4,7 +4,8 @@
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apus_core::update::{SemVer, UpdateArch, is_newer_version, update_package_urls};
@@ -26,6 +27,9 @@ const MAX_SIG_BYTES: u64 = 1024;
 
 /// Maximum allowed size of an update ZIP archive (200 MiB).
 const MAX_UPDATE_ZIP_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Maximum bytes read from `curl` stderr for diagnostics.
+const MAX_CURL_STDERR_BYTES: u64 = 8 * 1024;
 
 /// Swaps the app bundle once the running process has exited, restoring the
 /// previous bundle if the move fails, then relaunches. Aborts cleanly without
@@ -112,6 +116,182 @@ fn curl_command(proxy: Option<&str>, enforce_https: bool) -> Command {
         cmd.args(["--proxy", p]);
     }
     cmd
+}
+
+fn run_curl_stdout_bounded(
+    cmd: &mut Command,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, PlatformError> {
+    use std::io::Read;
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| backend(format!("cannot fetch {label}: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| backend(format!("cannot read {label}: stdout unavailable")))?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut err_buf = Vec::new();
+        if let Some(s) = stderr_pipe {
+            let _ = s.take(MAX_CURL_STDERR_BYTES).read_to_end(&mut err_buf);
+        }
+        err_buf
+    });
+
+    let mut buf = Vec::new();
+    let read_res = stdout
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf);
+    if let Err(e) = read_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(backend(format!("cannot read {label}: {e}")));
+    }
+    if buf.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(backend(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| backend(format!("cannot fetch {label}: {e}")))?;
+    let _ = stderr_handle.join();
+    if !status.success() {
+        return Err(backend(format!("{label} is not published")));
+    }
+    Ok(buf)
+}
+
+fn download_curl_to_file_bounded(
+    cmd: &mut Command,
+    dst_path: &Path,
+    max_bytes: u64,
+    total: Option<u64>,
+    on_progress: &mut dyn FnMut(UpdateProgress),
+    cancel: &AtomicBool,
+) -> Result<u64, PlatformError> {
+    use std::io::{Read, Write};
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| backend(format!("cannot start download: {e}")))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| backend("download stdout pipe unavailable"))?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut err_buf = Vec::new();
+        if let Some(s) = stderr_pipe {
+            let _ = s.take(MAX_CURL_STDERR_BYTES).read_to_end(&mut err_buf);
+        }
+        String::from_utf8_lossy(&err_buf).trim().to_string()
+    });
+
+    let written_atomic = Arc::new(AtomicU64::new(0));
+    let exceeded_atomic = Arc::new(AtomicBool::new(false));
+    let written_bg = Arc::clone(&written_atomic);
+    let exceeded_bg = Arc::clone(&exceeded_atomic);
+    let dst_bg = dst_path.to_path_buf();
+
+    // Stream curl stdout directly to disk with a hard byte ceiling so chunked
+    // responses without Content-Length cannot bypass `--max-filesize`.
+    let copy_handle = std::thread::spawn(move || -> Result<(), String> {
+        let mut file = std::fs::File::create(&dst_bg)
+            .map_err(|e| format!("cannot create download file: {e}"))?;
+        let mut chunk = [0_u8; 64 * 1024];
+        let mut total_written: u64 = 0;
+        loop {
+            let n = stdout
+                .read(&mut chunk)
+                .map_err(|e| format!("cannot read download stream: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let next_total = total_written.saturating_add(n as u64);
+            if next_total > max_bytes {
+                exceeded_bg.store(true, Ordering::Release);
+                return Ok(());
+            }
+            file.write_all(&chunk[..n])
+                .map_err(|e| format!("cannot write download file: {e}"))?;
+            total_written = next_total;
+            written_bg.store(total_written, Ordering::Release);
+        }
+        file.flush()
+            .map_err(|e| format!("cannot flush download file: {e}"))?;
+        Ok(())
+    });
+
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = copy_handle.join();
+            let _ = stderr_handle.join();
+            let _ = std::fs::remove_file(dst_path);
+            return Err(backend("update download cancelled"));
+        }
+        if exceeded_atomic.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = copy_handle.join();
+            let _ = stderr_handle.join();
+            let _ = std::fs::remove_file(dst_path);
+            return Err(backend(format!(
+                "update package exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let downloaded = written_atomic.load(Ordering::Acquire);
+                on_progress(UpdateProgress { downloaded, total });
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = copy_handle.join();
+                let _ = stderr_handle.join();
+                let _ = std::fs::remove_file(dst_path);
+                return Err(backend(format!("download failed: {e}")));
+            }
+        }
+    };
+
+    let copy_res = copy_handle
+        .join()
+        .unwrap_or_else(|_| Err("download writer thread panicked".to_string()));
+    let stderr = stderr_handle.join().unwrap_or_default();
+
+    if exceeded_atomic.load(Ordering::Acquire) {
+        let _ = std::fs::remove_file(dst_path);
+        return Err(backend(format!(
+            "update package exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(dst_path);
+        return Err(backend(err));
+    }
+    if !status.success() {
+        let _ = std::fs::remove_file(dst_path);
+        return Err(backend(format!("download failed: {stderr}")));
+    }
+    Ok(written_atomic.load(Ordering::Acquire))
 }
 
 fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PlatformError> {
@@ -221,25 +401,16 @@ fn stage_update(
     }
 
     // Fail fast before downloading the full archive if this release has no signature.
-    let signature = curl_command(proxy, enforce_https)
-        .args([
-            "--max-time",
-            "30",
-            "--max-filesize",
-            &MAX_SIG_BYTES.to_string(),
-            sig_url,
-        ])
-        .output()
-        .map_err(|e| backend(format!("cannot fetch signature: {e}")))?;
-    if !signature.status.success() {
-        return Err(backend("update signature is not published"));
-    }
-    if signature.stdout.len() as u64 > MAX_SIG_BYTES {
-        return Err(backend("update signature exceeds maximum allowed size"));
-    }
-    let sig_hex = String::from_utf8_lossy(&signature.stdout)
-        .trim()
-        .to_string();
+    let mut sig_cmd = curl_command(proxy, enforce_https);
+    sig_cmd.args([
+        "--max-time",
+        "30",
+        "--max-filesize",
+        &MAX_SIG_BYTES.to_string(),
+        sig_url,
+    ]);
+    let sig_bytes = run_curl_stdout_bounded(&mut sig_cmd, MAX_SIG_BYTES, "update signature")?;
+    let sig_hex = String::from_utf8_lossy(&sig_bytes).trim().to_string();
     if sig_hex.is_empty() {
         return Err(backend("update signature is empty"));
     }
@@ -254,51 +425,23 @@ fn stage_update(
         )));
     }
 
-    let mut child = curl_command(proxy, enforce_https)
+    let mut dl_cmd = curl_command(proxy, enforce_https);
+    dl_cmd
         .args([
             "--max-time",
             DOWNLOAD_TIMEOUT_SECS,
             "--max-filesize",
             &MAX_UPDATE_ZIP_BYTES.to_string(),
-            "-o",
         ])
-        .arg(&zip_path)
-        .arg(zip_url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| backend(format!("cannot start download: {e}")))?;
-
-    let status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(backend("update download cancelled"));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let downloaded = std::fs::metadata(&zip_path).map_or(0, |m| m.len());
-                on_progress(UpdateProgress { downloaded, total });
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            Err(e) => return Err(backend(format!("download failed: {e}"))),
-        }
-    };
-    if !status.success() {
-        let stderr = child
-            .stderr
-            .take()
-            .map(|mut s| {
-                let mut buf = String::new();
-                let _ = std::io::Read::read_to_string(&mut s, &mut buf);
-                buf
-            })
-            .unwrap_or_default();
-        return Err(backend(format!("download failed: {}", stderr.trim())));
-    }
-
-    let size = std::fs::metadata(&zip_path).map_or(0, |m| m.len());
+        .arg(zip_url);
+    let size = download_curl_to_file_bounded(
+        &mut dl_cmd,
+        &zip_path,
+        MAX_UPDATE_ZIP_BYTES,
+        total,
+        on_progress,
+        cancel,
+    )?;
     on_progress(UpdateProgress {
         downloaded: size,
         total: total.or(Some(size)),
@@ -604,6 +747,44 @@ mod tests {
             staging_root(&valid_root.join("extracted/Apus.app")),
             Some(valid_root.as_path())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_download_cap_aborts_oversized_payload_without_content_length() {
+        let dir = std::env::temp_dir().join(format!("apus-updater-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("big.bin");
+        let dst = dir.join("out.bin");
+        std::fs::write(&src, vec![0xAB_u8; 4096]).unwrap();
+
+        let mut cmd = Command::new("/bin/cat");
+        cmd.arg(&src);
+        let res = download_curl_to_file_bounded(
+            &mut cmd,
+            &dst,
+            1024,
+            None,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        );
+        assert!(res.is_err(), "oversized stream must be rejected");
+        assert!(!dst.exists(), "partial oversized file must be cleaned up");
+
+        let mut cmd_ok = Command::new("/bin/cat");
+        cmd_ok.arg(&src);
+        let written = download_curl_to_file_bounded(
+            &mut cmd_ok,
+            &dst,
+            4096,
+            None,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("stream within cap must succeed");
+        assert_eq!(written, 4096);
+        assert_eq!(std::fs::metadata(&dst).unwrap().len(), 4096);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

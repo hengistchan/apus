@@ -534,24 +534,41 @@ impl PrefsState {
             .update_settings(|s| s.diagnostics_enabled = checked);
     }
 
-    /// Exports scrubbed diagnostic logs into the user's save directory and opens them.
+    /// Exports scrubbed diagnostic logs into the user's save directory off-thread
+    /// and opens the exported bundle in the default viewer.
     pub(crate) fn export_diagnostic_logs(&self) {
         let save_dir = self.bridge.shared_settings.save_directory();
-        let lang = self.bridge.current_language();
-        match diagnostics::export_diagnostic_logs(&save_dir) {
-            Ok(path) => {
+        let state = self.clone();
+        let owner = self.owner;
+        self.spawn_in_window(async move {
+            let res = blocking(move || {
+                let path = diagnostics::export_diagnostic_logs(&save_dir)?;
                 let _ = open_file_in_default_app(&path);
-                let name = path.file_name().map_or_else(
-                    || path.display().to_string(),
-                    |n| n.to_string_lossy().to_string(),
-                );
-                self.status_note
-                    .set(Some(format!("{}: {name}", strings(lang).logs_exported)));
+                Ok::<_, String>(path)
+            })
+            .await;
+            if !owner.is_live() {
+                return;
             }
-            Err(err) => {
-                self.status_note.set(Some(err));
+            let lang = state.bridge.current_language();
+            match res {
+                Ok(Ok(path)) => {
+                    let name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().to_string(),
+                    );
+                    state
+                        .status_note
+                        .set(Some(format!("{}: {name}", strings(lang).logs_exported)));
+                }
+                Ok(Err(err)) => {
+                    state.status_note.set(Some(err));
+                }
+                Err(join_err) => {
+                    state.status_note.set(Some(join_err.to_string()));
+                }
             }
-        }
+        });
     }
 
     /// Copies the local diagnostics log directory path to the clipboard.
@@ -664,12 +681,23 @@ impl PrefsState {
                     state
                         .update_state
                         .set(UpdateCheckState::Installing(info.clone()));
-                    match install_update(&staged) {
-                        Ok(()) => quit(),
-                        Err(err) => {
+                    // `install_update` runs `codesign --verify --deep --strict`
+                    // synchronously, so keep it off the UI thread.
+                    let install_res = blocking(move || install_update(&staged)).await;
+                    if !state.owner.is_live() {
+                        return;
+                    }
+                    match install_res {
+                        Ok(Ok(())) => quit(),
+                        Ok(Err(err)) => {
                             state
                                 .update_state
                                 .set(UpdateCheckState::InstallFailed(info, err.to_string()));
+                        }
+                        Err(join_err) => {
+                            state
+                                .update_state
+                                .set(UpdateCheckState::InstallFailed(info, join_err.to_string()));
                         }
                     }
                 }

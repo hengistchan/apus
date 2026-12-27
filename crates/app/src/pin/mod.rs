@@ -28,10 +28,10 @@ use nsh_core::desktop::{WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, window as desktop_window};
 use nsh_core::prelude::{
-    AnyElement, Bounds, ContextMenuEvent, Cursor, Interactive, IntoElement, MouseEvent, Painter,
-    ParentElement, PinchEvent, PointerEvents, Points, PressEvent, ResizeMode, ResponderEvent,
-    Styled, TouchClaim, WheelEvent, bounds, canvas, cleanup, dynamic, each, image, on_key, point,
-    px, rgba, size, view, when,
+    AnyElement, Bounds, ContextMenuEvent, Cursor, Interactive, IntoElement, MouseEvent, Owner,
+    Painter, ParentElement, PinchEvent, PointerEvents, Points, PressEvent, ResizeMode,
+    ResponderEvent, Signal, SignalEquals, Styled, TouchClaim, WheelEvent, blocking, bounds, canvas,
+    cleanup, dynamic, each, image, on_key, point, px, rgba, signal_with, size, view, when,
 };
 
 use self::toolbar::{
@@ -178,7 +178,28 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
 
     let base_size = entry.state.base_size();
 
-    let image_src = build_gpu_pin_src(&entry.rgba, entry.pixel_size, base_size);
+    let needs_async_downsample =
+        entry.pixel_size.width.max(entry.pixel_size.height) > MAX_PIN_GPU_DIM;
+    let initial_image_src = if needs_async_downsample {
+        None
+    } else {
+        build_gpu_pin_src(&entry.rgba, entry.pixel_size, base_size)
+    };
+    let gpu_image_sig: Signal<Option<ImageSrc>> =
+        signal_with(initial_image_src, SignalEquals::Never);
+    if needs_async_downsample {
+        let owner_img = Owner::current();
+        let rgba_bg = Arc::clone(&entry.rgba);
+        let pixel_size_bg = entry.pixel_size;
+        crate::ui::spawn_if_live(owner_img, async move {
+            let res = blocking(move || build_gpu_pin_src(&rgba_bg, pixel_size_bg, base_size)).await;
+            if owner_img.is_live()
+                && let Ok(Some(src)) = res
+            {
+                gpu_image_sig.set(Some(src));
+            }
+        });
+    }
 
     let pin_state_sig = ctrl.pin_state;
     let half_image_sig = ctrl.half_image_src;
@@ -222,24 +243,28 @@ pub fn pin_content(entry: PinEntry, bridge: AppBridge) -> AnyElement {
         })
         .opacity(move || pin_state_sig.get().opacity() as f32);
 
-    if let Some(src) = image_src {
-        image_layer = image_layer.child(
+    image_layer = image_layer.child(when(
+        move || gpu_image_sig.get().is_some(),
+        move || {
             image(move || {
                 if pin_state_sig.get().scale() <= 0.6
                     && let Some(half) = half_image_sig.get()
                 {
                     half
+                } else if let Some(src) = gpu_image_sig.get() {
+                    src
                 } else {
-                    src.clone()
+                    ImageSrc::rgba(1, 1, Arc::from([0_u8; 4]))
                 }
             })
             .absolute()
             .inset_0()
             .size_full()
             .object_fit(ResizeMode::Contain)
-            .rounded(px(metrics::PIN_WINDOW_RADIUS)),
-        );
-    }
+            .rounded(px(metrics::PIN_WINDOW_RADIUS))
+            .into_element()
+        },
+    ));
 
     // Paint the 1px hairline border ON TOP of the edge-to-edge rounded image
     // so it never insets the image or exposes a 1px gap.

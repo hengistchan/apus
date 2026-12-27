@@ -352,32 +352,98 @@ impl RotatingFileMakeWriter {
     }
 }
 
+const MAX_BUFFERED_LOG_LINE_BYTES: usize = 64 * 1024;
+/// Tail overlap kept when flushing an overlong non-newline chunk so a path
+/// prefix like `/Users/` or `/home/` can never be split across flushes.
+const STREAM_SCRUB_OVERLAP_BYTES: usize = 32;
+
 struct RotatingFileWriter {
     file: Option<File>,
+    line_buf: Vec<u8>,
+}
+
+impl RotatingFileWriter {
+    fn write_scrubbed_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref mut f) = self.file {
+            let text = String::from_utf8_lossy(bytes);
+            if text.contains("/Users/") || text.contains("/home/") {
+                let scrubbed = scrub_user_paths(&text);
+                f.write_all(scrubbed.as_bytes())
+            } else {
+                f.write_all(bytes)
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    fn flush_complete_lines(&mut self) -> io::Result<()> {
+        if let Some(last_nl) = self.line_buf.iter().rposition(|&b| b == b'\n') {
+            let split = last_nl + 1;
+            let complete: Vec<u8> = self.line_buf.drain(..split).collect();
+            self.write_scrubbed_bytes(&complete)?;
+        }
+        // Bound memory if a caller writes huge chunks without newlines while
+        // preserving a safe overlap tail on a UTF-8 boundary.
+        if self.line_buf.len() > MAX_BUFFERED_LOG_LINE_BYTES {
+            let mut flush_len = self
+                .line_buf
+                .len()
+                .saturating_sub(STREAM_SCRUB_OVERLAP_BYTES);
+            // Step back until we are not inside a UTF-8 continuation byte
+            // (0b10xx_xxxx) or a trailing `/Users/` / `/home/` username token.
+            while flush_len > 0 && (self.line_buf[flush_len] & 0b1100_0000) == 0b1000_0000 {
+                flush_len -= 1;
+            }
+            while flush_len > 0
+                && !self.line_buf[flush_len - 1].is_ascii_whitespace()
+                && flush_len > self.line_buf.len().saturating_sub(512)
+            {
+                flush_len -= 1;
+            }
+            if flush_len > 0 {
+                let prefix: Vec<u8> = self.line_buf.drain(..flush_len).collect();
+                self.write_scrubbed_bytes(&prefix)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_all_buffered(&mut self) -> io::Result<()> {
+        if !self.line_buf.is_empty() {
+            let remaining = std::mem::take(&mut self.line_buf);
+            self.write_scrubbed_bytes(&remaining)?;
+        }
+        Ok(())
+    }
 }
 
 impl Write for RotatingFileWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(ref mut f) = self.file {
-            if let Ok(s) = std::str::from_utf8(buf)
-                && (s.contains("/Users/") || s.contains("/home/"))
-            {
-                let scrubbed = scrub_user_paths(s);
-                f.write_all(scrubbed.as_bytes()).map(|()| buf.len())
-            } else {
-                f.write(buf)
-            }
-        } else {
-            Ok(buf.len())
+        if self.file.is_none() {
+            return Ok(buf.len());
         }
+        self.line_buf.extend_from_slice(buf);
+        self.flush_complete_lines()?;
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.flush_all_buffered()?;
         if let Some(ref mut f) = self.file {
             f.flush()
         } else {
             Ok(())
         }
+    }
+}
+
+impl Drop for RotatingFileWriter {
+    fn drop(&mut self) {
+        let _ = self.flush_all_buffered();
     }
 }
 
@@ -400,7 +466,10 @@ impl<'a> MakeWriter<'a> for RotatingFileMakeWriter {
             .append(true)
             .open(&self.path)
             .ok();
-        RotatingFileWriter { file }
+        RotatingFileWriter {
+            file,
+            line_buf: Vec::with_capacity(256),
+        }
     }
 }
 
@@ -491,6 +560,35 @@ mod tests {
             scrub_user_paths(raw),
             "failed to save /Users/<redacted>/Desktop/Apus-1.png and /home/<redacted>/.config/apus"
         );
+    }
+
+    #[test]
+    fn rotating_file_writer_scrubs_split_chunks_and_multibyte_utf8() {
+        let dir = std::env::temp_dir().join(format!("apus-diag-scrub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("apus.log");
+        let make = RotatingFileMakeWriter::new(log_path.clone());
+
+        {
+            let mut w = make.make_writer();
+            // Split `/Users/alice/` and a 3-byte UTF-8 character across multiple `write()` calls.
+            let chinese = "截图".as_bytes();
+            w.write_all(&chinese[..2]).unwrap();
+            w.write_all(&chinese[2..]).unwrap();
+            w.write_all(b" path=/Us").unwrap();
+            w.write_all(b"ers/ali").unwrap();
+            w.write_all(b"ce/Desktop/a.png\n").unwrap();
+            // Also test trailing fragment flushed only on Drop (no newline).
+            w.write_all(b"tail=/ho").unwrap();
+            w.write_all(b"me/bob/file").unwrap();
+        }
+
+        let written = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            written,
+            "截图 path=/Users/<redacted>/Desktop/a.png\ntail=/home/<redacted>/file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
