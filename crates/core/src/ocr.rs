@@ -46,17 +46,7 @@ impl DetectedBarcode {
     }
 }
 
-/// Returns `true` when `ch` is a Unicode zero-width, bidirectional override/isolate,
-/// BOM, or invisible formatting character.
-fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}'
-    )
-}
+use crate::settings::is_bidi_or_format_char;
 
 /// Validates that `url` is a canonical, safe `https://` URL with a well-formed
 /// host authority.

@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 
 /// Minimum vertical displacement (physical pixels) for a frame step to count
 /// as real motion behind a candidate floating overlay.
-const MIN_OVERLAY_SHIFT_PX: i64 = 16;
+const MIN_OVERLAY_SHIFT_PX: i64 = super::MIN_STITCH_DY_PX as i64;
 /// Number of consecutive moving frames a compact viewport blob must stay
 /// pixel-stable (while differing from scrolled content) before confirmation.
 const MIN_PERSIST_FRAMES: u16 = 3;
@@ -133,12 +133,12 @@ impl FloatingOverlayTracker {
                 cell_rgb[gy * gw + gx] = cur;
 
                 let stayed = rgb_diff(cur, prev_same) <= CELL_STABLE_DIFF;
-                let moved_match = if src_in_frame {
+                // Short-circuit when `!stayed` (~90–99% of cells during active
+                // scrolling) to skip sampling `prev_scrolled`.
+                let moved_match = stayed && src_in_frame && {
                     let sy = src_y0 as usize;
                     let prev_scrolled = mean_rgb(prev_rgba, row_bytes, x0, sy, x1, sy + (y1 - y0));
                     rgb_diff(cur, prev_scrolled) <= CELL_STABLE_DIFF
-                } else {
-                    false
                 };
 
                 let idx = gy * gw + gx;

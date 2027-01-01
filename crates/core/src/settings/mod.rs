@@ -10,7 +10,10 @@ use crate::recording::{RecordingFormat, RecordingOptions, VideoCodec};
 mod filename;
 mod hotkey;
 
-pub use filename::{CivilDateTime, DEFAULT_FILENAME_TEMPLATE, civil_from_unix, format_filename};
+pub use filename::{
+    CivilDateTime, DEFAULT_FILENAME_TEMPLATE, civil_from_unix, format_filename,
+    is_bidi_or_format_char,
+};
 pub use hotkey::{Hotkey, HotkeyKey, HotkeyModifiers};
 
 /// Minimum allowed JPEG export quality.

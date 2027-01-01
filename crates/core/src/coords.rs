@@ -145,6 +145,23 @@ impl LogicalRect {
             && point.y <= self.max_y()
     }
 
+    /// Returns an equivalent rectangle with non-negative `width` and `height`
+    /// (normalizing negative drag deltas leftward or upward).
+    #[must_use]
+    pub const fn normalized(self) -> Self {
+        let x = if self.width < 0.0 {
+            self.x + self.width
+        } else {
+            self.x
+        };
+        let y = if self.height < 0.0 {
+            self.y + self.height
+        } else {
+            self.y
+        };
+        Self::new(x, y, self.width.abs(), self.height.abs())
+    }
+
     /// Computes the intersection of two rectangles, returning `None` if disjoint.
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Option<Self> {

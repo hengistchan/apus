@@ -268,8 +268,8 @@ pub struct PinDisplayPlacement {
     pub display_count: usize,
     /// `true` when the pin intersects two or more displays simultaneously.
     pub cross_display: bool,
-    /// `true` when any edge of the pin lies within [`EDGE_SNAP_TOLERANCE_PT`]
-    /// of an intersecting display's edge (or extends past it).
+    /// `true` when any edge of the pin lies within `EDGE_SNAP_TOLERANCE_PT`
+    /// (`8.0` pt) of an intersecting display's edge (or extends past it).
     pub edge_snapped: bool,
 }
 

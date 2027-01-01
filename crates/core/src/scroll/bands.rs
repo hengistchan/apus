@@ -121,19 +121,21 @@ impl BandFrame {
             }
         }
 
-        // Light `[1, 2, 1] / 4` vertical smoothing widens the basin of
+        // Light `[1, 2, 1] / 4` vertical smoothing in-place (64-byte stack row
+        // instead of cloning the ~110 KB `cells` buffer) widens the basin of
         // attraction for thin horizontal strokes during coarse search.
         if h >= 3 {
-            let mut smoothed = cells.clone();
+            let mut prev_unsmoothed = [BandCell::default(); NUM_BANDS];
+            prev_unsmoothed[..band_count].copy_from_slice(&cells[..band_count]);
             for y in 1..(h - 1) {
-                let prev_r = (y - 1) * band_count;
                 let cur_r = y * band_count;
                 let next_r = (y + 1) * band_count;
-                for b in 0..band_count {
-                    let a = cells[prev_r + b];
+                for (b, prev_slot) in prev_unsmoothed[..band_count].iter_mut().enumerate() {
+                    let a = *prev_slot;
                     let c = cells[cur_r + b];
                     let d = cells[next_r + b];
-                    smoothed[cur_r + b] = BandCell {
+                    *prev_slot = c;
+                    cells[cur_r + b] = BandCell {
                         r: ((u16::from(a.r) + u16::from(c.r) * 2 + u16::from(d.r)) >> 2) as u8,
                         g: ((u16::from(a.g) + u16::from(c.g) * 2 + u16::from(d.g)) >> 2) as u8,
                         b: ((u16::from(a.b) + u16::from(c.b) * 2 + u16::from(d.b)) >> 2) as u8,
@@ -142,7 +144,6 @@ impl BandFrame {
                     };
                 }
             }
-            cells = smoothed;
         }
 
         Self { band_count, cells }
@@ -217,7 +218,7 @@ pub(super) fn analyze_motion_region(
             diff_cnt += 4;
             y += probe_step;
         }
-        if diff_cnt > 0 && (diff_sum as f64 / diff_cnt as f64) >= 1.5 {
+        if diff_cnt > 0 && (diff_sum as f64 / diff_cnt as f64) >= super::STATIONARY_MAE_FLOOR {
             *slot = true;
             active_count += 1;
         }
@@ -268,14 +269,16 @@ pub(super) fn analyze_motion_region(
     let max_sticky = frame_h / 3;
     let mut static_top = 0_u32;
     while static_top < max_sticky
-        && raw_row_diff(prev_rgba, next_rgba, row_bytes, static_top, &exact_xs) < 1.5
+        && raw_row_diff(prev_rgba, next_rgba, row_bytes, static_top, &exact_xs)
+            < super::STATIONARY_MAE_FLOOR
     {
         static_top += 1;
     }
     let mut static_bottom = 0_u32;
     while static_bottom < max_sticky {
         let y = frame_h - 1 - static_bottom;
-        if raw_row_diff(prev_rgba, next_rgba, row_bytes, y, &exact_xs) < 1.5 {
+        if raw_row_diff(prev_rgba, next_rgba, row_bytes, y, &exact_xs) < super::STATIONARY_MAE_FLOOR
+        {
             static_bottom += 1;
         } else {
             break;
@@ -341,7 +344,7 @@ pub(super) fn analyze_motion_region(
 
     let align_y_start = excl_top.max(edge_guard);
     let align_y_end = frame_h.saturating_sub(excl_bottom.max(edge_guard));
-    let (align_y_start, align_y_end) = if align_y_end > align_y_start + 16 {
+    let (align_y_start, align_y_end) = if align_y_end > align_y_start + super::MIN_STITCH_DY_PX {
         (align_y_start, align_y_end)
     } else {
         (margin_y, frame_h.saturating_sub(margin_y))

@@ -205,8 +205,9 @@ fn expand_template_single_pass(
 }
 
 /// Returns `true` for Unicode bidi/zero-width/BOM format characters that can
-/// visually spoof filenames or extensions.
-fn is_bidi_or_format_char(ch: char) -> bool {
+/// visually spoof filenames, URLs, or extensions.
+#[must_use]
+pub const fn is_bidi_or_format_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{200b}'..='\u{200f}'
