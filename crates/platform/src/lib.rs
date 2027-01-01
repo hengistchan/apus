@@ -4,7 +4,7 @@
 //! traits and the [`PlatformServices`] dependency-injection container. It
 //! intentionally has **zero** UI framework dependency.
 //!
-//! - macOS 15+ implementation lives under [`macos`] (`#[cfg(target_os = "macos")]`).
+//! - macOS 15+ implementation lives under `macos` (`#[cfg(target_os = "macos")]`).
 //! - Future Windows and Linux backends can implement the exact same contract under
 //!   `src/windows/` and `src/linux/` without modifying `apus-core` or `apus-app`.
 //!
