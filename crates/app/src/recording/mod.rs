@@ -2,7 +2,7 @@
 //!
 //! ## Module Contract
 //! - Entrypoint: [`recording_host`] mounted once inside [`crate::ApusApp`].
-//! - Subscribes to [`AppBridge::recording_session`].
+//! - Subscribes to [`crate::bridge::AppBridge::recording_session_signal`].
 //! - When `session.is_recording == true`: starts `services.recorder` off-thread
 //!   and renders up to 3 borderless NSH windows:
 //!   1. **Region Guide** (`WindowKind::Overlay`, click-through, red 2px frame

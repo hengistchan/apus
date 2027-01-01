@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apus_core::annotation::{AnnotationShape, composite_annotations};
+use apus_core::annotation::{AnnotationShape, composite_annotations, point_to_segment_dist_sq};
 use apus_core::coords::{LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize};
 use apus_core::image::{PixelFormat, RgbaImageData, crop_to_rgba};
 use nsh_core::element::ImageSrc;
@@ -361,21 +361,11 @@ pub(crate) struct BlurShapeCluster {
     pub(crate) bounds: BlurPreviewBounds,
 }
 
-fn normalized_rect(rect: LogicalRect) -> LogicalRect {
-    let x = rect.x.min(rect.x + rect.width);
-    let y = rect.y.min(rect.y + rect.height);
-    LogicalRect::new(x, y, rect.width.abs(), rect.height.abs())
-}
-
-fn rects_intersect(a: LogicalRect, b: LogicalRect) -> bool {
-    a.x < b.max_x() && a.max_x() > b.x && a.y < b.max_y() && a.max_y() > b.y
-}
-
 fn shape_fingerprint(shape: &AnnotationShape) -> String {
     let mut out = String::new();
     match shape {
         AnnotationShape::BlurRect { rect, blur_radius } => {
-            let r = normalized_rect(*rect);
+            let r = rect.normalized();
             out.push_str(&format!(
                 "BR:{:x}:{:x}:{:x}:{:x}:{blur_radius}",
                 r.x.to_bits(),
@@ -385,7 +375,7 @@ fn shape_fingerprint(shape: &AnnotationShape) -> String {
             ));
         }
         AnnotationShape::Mosaic { rect, block_size } => {
-            let r = normalized_rect(*rect);
+            let r = rect.normalized();
             out.push_str(&format!(
                 "MR:{:x}:{:x}:{:x}:{:x}:{block_size}",
                 r.x.to_bits(),
@@ -472,7 +462,7 @@ pub(crate) fn cluster_blur_shapes(
 
     for i in 0..n {
         for j in (i + 1)..n {
-            if rects_intersect(entries[i].2, entries[j].2) {
+            if entries[i].2.intersect(&entries[j].2).is_some() {
                 union(&mut parent, i, j);
             }
         }
@@ -539,39 +529,23 @@ fn is_solid_rect_cluster(shapes: &[AnnotationShape]) -> bool {
         )
 }
 
-fn dist_sq_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
-    let dx = bx - ax;
-    let dy = by - ay;
-    let len_sq = dx * dx + dy * dy;
-    if len_sq <= 1e-9 {
-        let ex = px - ax;
-        let ey = py - ay;
-        return ex * ex + ey * ey;
-    }
-    let t = (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0);
-    let cx = ax + t * dx;
-    let cy = ay + t * dy;
-    let ex = px - cx;
-    let ey = py - cy;
-    ex * ex + ey * ey
-}
-
 fn point_inside_shape(x: f64, y: f64, shape: &AnnotationShape, aa_pad: f64) -> bool {
     match shape {
         AnnotationShape::BlurRect { rect, .. } | AnnotationShape::Mosaic { rect, .. } => {
-            let r = normalized_rect(*rect);
+            let r = rect.normalized();
             x >= r.x && x <= r.max_x() && y >= r.y && y <= r.max_y()
         }
         AnnotationShape::BlurBrush { points, radius }
         | AnnotationShape::MosaicBrush { points, radius, .. } => {
             let r = (*radius).max(1.0) + aa_pad;
             let r_sq = r * r;
+            let pt = LogicalPoint::new(x, y);
             match points.as_slice() {
                 [] => false,
-                [p] => dist_sq_to_segment(x, y, p.x, p.y, p.x, p.y) <= r_sq,
+                [p] => point_to_segment_dist_sq(pt, *p, *p) <= r_sq,
                 pts => pts
                     .windows(2)
-                    .any(|w| dist_sq_to_segment(x, y, w[0].x, w[0].y, w[1].x, w[1].y) <= r_sq),
+                    .any(|w| point_to_segment_dist_sq(pt, w[0], w[1]) <= r_sq),
             }
         }
         _ => false,

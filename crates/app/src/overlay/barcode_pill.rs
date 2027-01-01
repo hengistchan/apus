@@ -122,7 +122,7 @@ pub(super) fn compute_barcode_pill_bottom_offset(
 }
 
 /// Renders a clickable floating pill near the bottom center of the display
-/// whenever [`OverlayController::barcodes`] is non-empty.
+/// whenever `OverlayController::barcodes` is non-empty.
 pub fn overlay_barcode_pill(ctrl: OverlayController) -> AnyElement {
     let barcodes_sig = ctrl.barcodes;
     let session_sig = ctrl.session;

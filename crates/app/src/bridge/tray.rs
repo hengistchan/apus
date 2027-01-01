@@ -93,7 +93,7 @@ impl AppBridge {
 
     /// Registers `capture_hotkey` and `record_hotkey` via NSH's built-in
     /// desktop global shortcut API and tracks registration failures on
-    /// [`Self::startup_hotkey_failed`].
+    /// `self.startup_hotkey_failed`.
     pub fn sync_global_shortcuts(&self) {
         let current = self.settings.get_untracked();
         let cap_label = hotkey_to_nsh_keystroke(current.capture_hotkey);

@@ -9,7 +9,7 @@ use super::state::{OverlayController, ToastKind};
 use crate::ui::{ToastTone, status_toast_pill};
 
 /// Renders a non-interactive floating status pill centered near the top of the
-/// display whenever [`OverlayController::toast`] is `Some`.
+/// display whenever `OverlayController::toast` is `Some`.
 pub fn overlay_toast(ctrl: OverlayController) -> AnyElement {
     let toast_sig = ctrl.toast;
     let bridge = ctrl.bridge.clone();

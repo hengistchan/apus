@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 
 use apus_core::settings::AppSettings;
 
@@ -125,6 +125,14 @@ impl SharedSettings {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Returns the shared process-wide default [`SharedSettings`] instance,
+    /// reading the user config file from disk at most once during startup.
+    #[must_use]
+    pub fn process_default() -> Self {
+        static PROCESS_SETTINGS: OnceLock<SharedSettings> = OnceLock::new();
+        PROCESS_SETTINGS.get_or_init(Self::load_default).clone()
     }
 
     /// Loads persisted settings from the default user config path, falling back

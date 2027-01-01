@@ -16,7 +16,7 @@ use super::state::OverlayController;
 use crate::i18n::{resolve_language, strings};
 use crate::theme::SurfaceTheme;
 
-/// Renders the floating inline text editor whenever [`OverlayController::text_edit`]
+/// Renders the floating inline text editor whenever `OverlayController::text_edit`
 /// is active.
 pub fn inline_text_editor(ctrl: OverlayController) -> AnyElement {
     let text_sig = ctrl.text_edit;

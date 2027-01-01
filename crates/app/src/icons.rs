@@ -8,7 +8,6 @@
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::{AnyElement, Hsla, IntoElement, Styled, image, px};
 
-#[allow(dead_code)]
 mod generated_masks {
     include!(concat!(env!("OUT_DIR"), "/icon_masks.rs"));
 }
@@ -29,14 +28,6 @@ impl IconMask {
         Self {
             width: 48,
             height: 48,
-            alpha,
-        }
-    }
-
-    const fn icon_36(alpha: &'static [u8]) -> Self {
-        Self {
-            width: 36,
-            height: 36,
             alpha,
         }
     }
@@ -250,8 +241,6 @@ pub const ICON_VOLUME_ON: IconMask = IconMask::icon_48(generated_masks::VOLUME_O
 pub const ICON_VOLUME_OFF: IconMask = IconMask::icon_48(generated_masks::VOLUME_OFF);
 /// Solid circular record dot mask.
 pub const ICON_RECORD_DOT: IconMask = IconMask::icon_48(generated_masks::RECORD_DOT);
-/// 18×18pt macOS menu bar tray swift (`Apus`) pre-rasterized mask (`@2x` = 36×36px).
-pub const ICON_TRAY_VIEWFINDER: IconMask = IconMask::icon_36(generated_masks::TRAY_VIEWFINDER);
 /// True vector SVG markup for the macOS menu bar tray swift (`Apus`) icon.
 ///
 /// Loaded through `ImageSrc::svg_markup` with NSH's `svg` feature enabled so
