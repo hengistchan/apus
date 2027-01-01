@@ -195,7 +195,7 @@ impl OverlayController {
 
     /// Auto-saves the composited selection directly to the configured save
     /// directory (`Cmd+S` / Save button) off-thread using
-    /// [`AppBridge::save_rgba_auto_image`], closing the overlay immediately.
+    /// [`crate::bridge::AppBridge::save_rgba_auto_image`], closing the overlay immediately.
     pub fn save_png(&self) {
         if self.text_edit.get_untracked().is_some() {
             self.commit_text_edit();
@@ -538,11 +538,9 @@ impl OverlayController {
                         &shapes,
                     );
                 }
-                let text_res = services.ocr.recognize_rgba(&cropped.rgba, cropped.size);
-                let barcode_res = services
+                services
                     .ocr
-                    .detect_barcodes_rgba(&cropped.rgba, cropped.size);
-                (text_res, barcode_res)
+                    .recognize_and_detect_barcodes_rgba(&cropped.rgba, cropped.size)
             })
             .await;
 

@@ -24,15 +24,14 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 echo "==> Building ${APP_NAME} v${VERSION} (release)..."
-BUNDLE_LINK_FLAGS="-C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-objc_stubs_small"
-export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${BUNDLE_LINK_FLAGS}"
+CARGO_ARGS=(rustc --release --locked -p apus-app --bin apus-app --manifest-path "$ROOT_DIR/Cargo.toml")
 if [ -n "$TARGET_TRIPLE" ]; then
-    cargo build --release -p apus-app --target "$TARGET_TRIPLE" --manifest-path "$ROOT_DIR/Cargo.toml"
+    CARGO_ARGS+=(--target "$TARGET_TRIPLE")
     BIN_PATH="$ROOT_DIR/target/${TARGET_TRIPLE}/release/apus-app"
 else
-    cargo build --release -p apus-app --manifest-path "$ROOT_DIR/Cargo.toml"
     BIN_PATH="$ROOT_DIR/target/release/apus-app"
 fi
+cargo "${CARGO_ARGS[@]}" -- -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-objc_stubs_small
 
 if [ ! -x "$BIN_PATH" ]; then
     echo "ERROR: expected compiled binary at $BIN_PATH" >&2
@@ -101,6 +100,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 </plist>
 EOF
 
+if command -v plutil >/dev/null 2>&1; then
+    plutil -lint "$CONTENTS_DIR/Info.plist" >/dev/null
+fi
+
 if command -v codesign >/dev/null 2>&1; then
     SIGN_IDENTITY="${APUS_SIGN_IDENTITY:--}"
     if [ "$SIGN_IDENTITY" = "-" ]; then
@@ -109,8 +112,15 @@ if command -v codesign >/dev/null 2>&1; then
     else
         echo "==> Signing ${APP_DIR} with identity: ${SIGN_IDENTITY}..."
         if [ "${APUS_HARDENED_RUNTIME:-0}" = "1" ]; then
-            # Developer ID builds destined for notarization.
-            codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
+            # Developer ID builds destined for notarization require explicit
+            # microphone audio-input entitlement under Hardened Runtime.
+            ENTITLEMENTS_PLIST="${APUS_ENTITLEMENTS_PLIST:-$ROOT_DIR/scripts/entitlements.macos.plist}"
+            if command -v plutil >/dev/null 2>&1; then
+                plutil -lint "$ENTITLEMENTS_PLIST" >/dev/null
+            fi
+            codesign --force --deep --options runtime --timestamp \
+                --entitlements "$ENTITLEMENTS_PLIST" \
+                --sign "$SIGN_IDENTITY" "$APP_DIR"
         else
             # Self-signed identity: the stable certificate keeps the code
             # signing requirement identical across releases so macOS privacy

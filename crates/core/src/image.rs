@@ -106,7 +106,8 @@ pub fn sample_pixel(rgba: &[u8], size: PhysicalSize, point: PhysicalPoint) -> Op
 /// returns tightly packed lossless **RGBA8** pixels (`size.width * size.height * 4`).
 ///
 /// When `format == PixelFormat::Bgra8`, channel swapping happens only for the
-/// cropped selection region rather than the entire Retina display frame.
+/// cropped selection region rather than the entire Retina display frame, and
+/// parallelizes across worker threads when the output exceeds 4 MiB.
 #[must_use]
 pub fn crop_to_rgba(
     pixels: &[u8],
@@ -114,52 +115,7 @@ pub fn crop_to_rgba(
     format: PixelFormat,
     rect: PhysicalRect,
 ) -> Option<RgbaImageData> {
-    let expected_len = (size.width as usize)
-        .checked_mul(size.height as usize)?
-        .checked_mul(4)?;
-    if pixels.len() < expected_len {
-        return None;
-    }
-
-    let x1 = rect.x.clamp(0, size.width as i32) as u32;
-    let y1 = rect.y.clamp(0, size.height as i32) as u32;
-    let x2 = rect
-        .x
-        .saturating_add(rect.width as i32)
-        .clamp(0, size.width as i32) as u32;
-    let y2 = rect
-        .y
-        .saturating_add(rect.height as i32)
-        .clamp(0, size.height as i32) as u32;
-
-    if x2 <= x1 || y2 <= y1 {
-        return None;
-    }
-
-    let out_w = x2 - x1;
-    let out_h = y2 - y1;
-    let mut out = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
-    let src_stride = (size.width as usize) * 4;
-    let row_bytes = (out_w as usize) * 4;
-
-    if format == PixelFormat::Bgra8 {
-        for row in y1..y2 {
-            let start = (row as usize) * src_stride + (x1 as usize) * 4;
-            for px in pixels[start..start + row_bytes].as_chunks::<4>().0 {
-                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
-        }
-    } else {
-        for row in y1..y2 {
-            let start = (row as usize) * src_stride + (x1 as usize) * 4;
-            out.extend_from_slice(&pixels[start..start + row_bytes]);
-        }
-    }
-
-    Some(RgbaImageData {
-        size: PhysicalSize::new(out_w, out_h),
-        rgba: out,
-    })
+    crop_pixels(pixels, size, format, PixelFormat::Rgba8, rect)
 }
 
 /// Crops `rect` out of a tightly packed buffer of any [`PixelFormat`] and
@@ -175,6 +131,16 @@ pub fn crop_to_bgra(
     format: PixelFormat,
     rect: PhysicalRect,
 ) -> Option<RgbaImageData> {
+    crop_pixels(pixels, size, format, PixelFormat::Bgra8, rect)
+}
+
+fn crop_pixels(
+    pixels: &[u8],
+    size: PhysicalSize,
+    src_format: PixelFormat,
+    dst_format: PixelFormat,
+    rect: PhysicalRect,
+) -> Option<RgbaImageData> {
     let expected_len = (size.width as usize)
         .checked_mul(size.height as usize)?
         .checked_mul(4)?;
@@ -199,21 +165,50 @@ pub fn crop_to_bgra(
 
     let out_w = x2 - x1;
     let out_h = y2 - y1;
-    let mut out = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
     let src_stride = (size.width as usize) * 4;
     let row_bytes = (out_w as usize) * 4;
+    let total_bytes = row_bytes.checked_mul(out_h as usize)?;
+    let x_off = (x1 as usize) * 4;
+    let y_start = y1 as usize;
+    let out_rows = out_h as usize;
 
-    if format == PixelFormat::Rgba8 {
-        for row in y1..y2 {
-            let start = (row as usize) * src_stride + (x1 as usize) * 4;
-            for px in pixels[start..start + row_bytes].as_chunks::<4>().0 {
-                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    let mut out = vec![0_u8; total_bytes];
+    if src_format != dst_format {
+        if total_bytes >= PARALLEL_SWIZZLE_THRESHOLD_BYTES && out_rows > 1 {
+            let threads = std::thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .clamp(1, 8)
+                .min(out_rows);
+            if threads > 1 {
+                let rows_per_chunk = out_rows.div_ceil(threads).max(1);
+                let chunk_bytes = rows_per_chunk * row_bytes;
+                std::thread::scope(|s| {
+                    for (chunk_idx, dst_chunk) in out.chunks_mut(chunk_bytes).enumerate() {
+                        let base_row = y_start + chunk_idx * rows_per_chunk;
+                        s.spawn(move || {
+                            for (r, dst_row) in dst_chunk.chunks_exact_mut(row_bytes).enumerate() {
+                                let start = (base_row + r) * src_stride + x_off;
+                                swizzle_rb_copy_chunk(&pixels[start..start + row_bytes], dst_row);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (r, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+                    let start = (y_start + r) * src_stride + x_off;
+                    swizzle_rb_copy_chunk(&pixels[start..start + row_bytes], dst_row);
+                }
+            }
+        } else {
+            for (r, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+                let start = (y_start + r) * src_stride + x_off;
+                swizzle_rb_copy_chunk(&pixels[start..start + row_bytes], dst_row);
             }
         }
     } else {
-        for row in y1..y2 {
-            let start = (row as usize) * src_stride + (x1 as usize) * 4;
-            out.extend_from_slice(&pixels[start..start + row_bytes]);
+        for (r, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+            let start = (y_start + r) * src_stride + x_off;
+            dst_row.copy_from_slice(&pixels[start..start + row_bytes]);
         }
     }
 
@@ -428,35 +423,36 @@ pub fn downsample_bgra_2x_box_strided(
         let row1 = &src_bgra[sy1 * src_bytes_per_row..sy1 * src_bytes_per_row + min_row_bytes];
         let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
 
-        for dx in 0..dw {
-            let sx0 = (dx * 2).min(sw - 1) * 4;
-            let sx1 = (dx * 2 + 1).min(sw - 1) * 4;
-            let o = dx * 4;
-            // BGRA8 -> RGBA8 while averaging the 2×2 block.
-            let b = u32::from(row0[sx0])
-                + u32::from(row0[sx1])
-                + u32::from(row1[sx0])
-                + u32::from(row1[sx1])
-                + 2;
-            let g = u32::from(row0[sx0 + 1])
-                + u32::from(row0[sx1 + 1])
-                + u32::from(row1[sx0 + 1])
-                + u32::from(row1[sx1 + 1])
-                + 2;
-            let r = u32::from(row0[sx0 + 2])
-                + u32::from(row0[sx1 + 2])
-                + u32::from(row1[sx0 + 2])
-                + u32::from(row1[sx1 + 2])
-                + 2;
-            let a = u32::from(row0[sx0 + 3])
-                + u32::from(row0[sx1 + 3])
-                + u32::from(row1[sx0 + 3])
-                + u32::from(row1[sx1 + 3])
-                + 2;
-            dst_row[o] = (r >> 2) as u8;
-            dst_row[o + 1] = (g >> 2) as u8;
-            dst_row[o + 2] = (b >> 2) as u8;
-            dst_row[o + 3] = (a >> 2) as u8;
+        if sw >= 2 {
+            let pair_bytes = dw * 8;
+            for ((p0, p1), dst) in row0[..pair_bytes]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(row1[..pair_bytes].as_chunks::<8>().0.iter())
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let b =
+                    u32::from(p0[0]) + u32::from(p0[4]) + u32::from(p1[0]) + u32::from(p1[4]) + 2;
+                let g =
+                    u32::from(p0[1]) + u32::from(p0[5]) + u32::from(p1[1]) + u32::from(p1[5]) + 2;
+                let r =
+                    u32::from(p0[2]) + u32::from(p0[6]) + u32::from(p1[2]) + u32::from(p1[6]) + 2;
+                let a =
+                    u32::from(p0[3]) + u32::from(p0[7]) + u32::from(p1[3]) + u32::from(p1[7]) + 2;
+                *dst = [
+                    (r >> 2) as u8,
+                    (g >> 2) as u8,
+                    (b >> 2) as u8,
+                    (a >> 2) as u8,
+                ];
+            }
+        } else {
+            let b = (u32::from(row0[0]) * 2 + u32::from(row1[0]) * 2 + 2) >> 2;
+            let g = (u32::from(row0[1]) * 2 + u32::from(row1[1]) * 2 + 2) >> 2;
+            let r = (u32::from(row0[2]) * 2 + u32::from(row1[2]) * 2 + 2) >> 2;
+            let a = (u32::from(row0[3]) * 2 + u32::from(row1[3]) * 2 + 2) >> 2;
+            dst_row.copy_from_slice(&[r as u8, g as u8, b as u8, a as u8]);
         }
     }
 
@@ -493,21 +489,17 @@ pub fn resize_bgra_strided_to_rgba(
 
     // Fast path 1: 1:1 native copy with B<->R swap.
     if sw == dw && sh == dh {
+        if src_bytes_per_row == min_row_bytes {
+            return Some(RgbaImageData {
+                size: dst_size,
+                rgba: bgra_to_rgba_vec(&src_bgra[..min_row_bytes * sh]),
+            });
+        }
         let mut out = vec![0_u8; dw * dh * 4];
         for y in 0..dh {
             let src_row = &src_bgra[y * src_bytes_per_row..y * src_bytes_per_row + min_row_bytes];
             let dst_row = &mut out[y * dw * 4..(y + 1) * dw * 4];
-            for (s, d) in src_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-            {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
-            }
+            swizzle_rb_copy_chunk(src_row, dst_row);
         }
         return Some(RgbaImageData {
             size: dst_size,
@@ -522,13 +514,13 @@ pub fn resize_bgra_strided_to_rgba(
 
     // General path: fixed-point bilinear resize with BGRA -> RGBA swap.
     let scale_x = sw as f64 / dw as f64;
-    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
+    let mut x_lut: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(dw);
     for dx in 0..dw {
         let sx_f = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f64);
         let x0 = sx_f.floor() as usize;
         let x1 = (x0 + 1).min(sw - 1);
         let fx = ((sx_f - x0 as f64) * 256.0).round() as u32;
-        x_lut.push((x0 * 4, x1 * 4, fx));
+        x_lut.push((x0, x1, 256 - fx, fx));
     }
 
     let scale_y = sh as f64 / dh as f64;
@@ -541,45 +533,48 @@ pub fn resize_bgra_strided_to_rgba(
         let y1 = (y0 + 1).min(sh - 1);
         let fy = ((sy_f - y0 as f64) * 256.0).round() as u32;
         let inv_fy = 256 - fy;
-        let row0 = &src_bgra[y0 * src_bytes_per_row..y0 * src_bytes_per_row + min_row_bytes];
-        let row1 = &src_bgra[y1 * src_bytes_per_row..y1 * src_bytes_per_row + min_row_bytes];
+        let (r0_px, _) = src_bgra[y0 * src_bytes_per_row..y0 * src_bytes_per_row + min_row_bytes]
+            .as_chunks::<4>();
+        let (r1_px, _) = src_bgra[y1 * src_bytes_per_row..y1 * src_bytes_per_row + min_row_bytes]
+            .as_chunks::<4>();
         let dst_row = &mut out[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
 
-        for (dx, &(x0_off, x1_off, fx)) in x_lut.iter().enumerate() {
-            let inv_fx = 256 - fx;
+        for (dst_px, &(x0, x1, inv_fx, fx)) in
+            dst_row.as_chunks_mut::<4>().0.iter_mut().zip(x_lut.iter())
+        {
             let w00 = inv_fx * inv_fy;
             let w10 = fx * inv_fy;
             let w01 = inv_fx * fy;
             let w11 = fx * fy;
-            let o = dx * 4;
-            let b = (u32::from(row0[x0_off]) * w00
-                + u32::from(row0[x1_off]) * w10
-                + u32::from(row1[x0_off]) * w01
-                + u32::from(row1[x1_off]) * w11
+            let p00 = r0_px[x0];
+            let p10 = r0_px[x1];
+            let p01 = r1_px[x0];
+            let p11 = r1_px[x1];
+            let b = (u32::from(p00[0]) * w00
+                + u32::from(p10[0]) * w10
+                + u32::from(p01[0]) * w01
+                + u32::from(p11[0]) * w11
                 + 32_768)
                 >> 16;
-            let g = (u32::from(row0[x0_off + 1]) * w00
-                + u32::from(row0[x1_off + 1]) * w10
-                + u32::from(row1[x0_off + 1]) * w01
-                + u32::from(row1[x1_off + 1]) * w11
+            let g = (u32::from(p00[1]) * w00
+                + u32::from(p10[1]) * w10
+                + u32::from(p01[1]) * w01
+                + u32::from(p11[1]) * w11
                 + 32_768)
                 >> 16;
-            let r = (u32::from(row0[x0_off + 2]) * w00
-                + u32::from(row0[x1_off + 2]) * w10
-                + u32::from(row1[x0_off + 2]) * w01
-                + u32::from(row1[x1_off + 2]) * w11
+            let r = (u32::from(p00[2]) * w00
+                + u32::from(p10[2]) * w10
+                + u32::from(p01[2]) * w01
+                + u32::from(p11[2]) * w11
                 + 32_768)
                 >> 16;
-            let a = (u32::from(row0[x0_off + 3]) * w00
-                + u32::from(row0[x1_off + 3]) * w10
-                + u32::from(row1[x0_off + 3]) * w01
-                + u32::from(row1[x1_off + 3]) * w11
+            let a = (u32::from(p00[3]) * w00
+                + u32::from(p10[3]) * w10
+                + u32::from(p01[3]) * w01
+                + u32::from(p11[3]) * w11
                 + 32_768)
                 >> 16;
-            dst_row[o] = r as u8;
-            dst_row[o + 1] = g as u8;
-            dst_row[o + 2] = b as u8;
-            dst_row[o + 3] = a as u8;
+            *dst_px = [r as u8, g as u8, b as u8, a as u8];
         }
     }
 
@@ -632,38 +627,50 @@ where
     let row_bytes = sw.checked_mul(4)?;
     let out_len = dw.checked_mul(dh)?.checked_mul(4)?;
 
-    // Precompute horizontal tap tables.
+    // Precompute flat contiguous horizontal tap tables (2 allocations total
+    // instead of `dw` per-column heap vectors).
     let scale_x = sw as f64 / dw as f64;
+    let inv_filter_x = 1.0 / scale_x.max(1.0);
     let support_x = 3.0 * scale_x.max(1.0);
-    let mut x_taps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dw);
+    let est_taps_per_col = ((support_x.ceil() as usize) * 2 + 2).max(7);
+    let mut x_weights: Vec<f32> = Vec::with_capacity(dw.saturating_mul(est_taps_per_col));
+    let mut x_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(dw);
     for dx in 0..dw {
         let center = (dx as f64 + 0.5) * scale_x - 0.5;
         let left = (center - support_x).floor().max(0.0) as usize;
         let right = (center + support_x).ceil().min((sw - 1) as f64) as usize;
-        let mut weights = Vec::with_capacity(right - left + 1);
+        let w_start = x_weights.len();
         let mut sum = 0.0;
         for sx in left..=right {
-            let w = lanczos3((sx as f64 - center) / scale_x.max(1.0));
-            if w.abs() > 1e-6 {
-                weights.push((sx, w as f32));
+            let w = lanczos3((sx as f64 - center) * inv_filter_x);
+            let wf = if w.abs() > 1e-6 {
                 sum += w;
-            }
+                w as f32
+            } else {
+                0.0
+            };
+            x_weights.push(wf);
         }
+        let tap_len = right - left + 1;
         let inv = if sum.abs() > 1e-9 {
             (1.0 / sum) as f32
         } else {
             1.0
         };
-        for (_, w) in &mut weights {
+        for w in &mut x_weights[w_start..w_start + tap_len] {
             *w *= inv;
         }
-        x_taps.push(weights);
+        x_spans.push((left * 4, w_start, tap_len));
     }
 
     let scale_y = sh as f64 / dh as f64;
+    let inv_filter_y = 1.0 / scale_y.max(1.0);
     let support_y = 3.0 * scale_y.max(1.0);
-    let mut horiz_ring: VecDeque<(usize, Vec<f32>)> = VecDeque::new();
+    let max_y_taps = ((support_y.ceil() as usize) * 2 + 2).max(8);
+    let mut horiz_ring: VecDeque<(usize, Vec<f32>)> = VecDeque::with_capacity(max_y_taps);
     let mut spare_rows: Vec<Vec<f32>> = Vec::new();
+    let mut y_weights: Vec<(usize, f32)> = Vec::with_capacity(max_y_taps);
+    let mut acc_row = vec![0.0_f32; dw * 4];
     let mut next_sy_to_fill = 0_usize;
 
     let mut out = vec![0u8; out_len];
@@ -691,17 +698,20 @@ where
             if let Some(src_row) = read_row(sy as u32)
                 && src_row.len() >= row_bytes
             {
-                for (dx, weights) in x_taps.iter().enumerate() {
+                let src_row = &src_row[..row_bytes];
+                for (&(left_off, w_start, tap_len), dst_px) in
+                    x_spans.iter().zip(hrow.as_chunks_mut::<4>().0.iter_mut())
+                {
                     let mut acc = [0.0_f32; 4];
-                    for &(sx, w) in weights {
-                        let off = sx * 4;
-                        acc[0] += f32::from(src_row[off]) * w;
-                        acc[1] += f32::from(src_row[off + 1]) * w;
-                        acc[2] += f32::from(src_row[off + 2]) * w;
-                        acc[3] += f32::from(src_row[off + 3]) * w;
+                    let src_span = &src_row[left_off..left_off + tap_len * 4];
+                    let w_span = &x_weights[w_start..w_start + tap_len];
+                    for (px, &w) in src_span.as_chunks::<4>().0.iter().zip(w_span.iter()) {
+                        acc[0] += f32::from(px[0]) * w;
+                        acc[1] += f32::from(px[1]) * w;
+                        acc[2] += f32::from(px[2]) * w;
+                        acc[3] += f32::from(px[3]) * w;
                     }
-                    let out_off = dx * 4;
-                    hrow[out_off..out_off + 4].copy_from_slice(&acc);
+                    *dst_px = acc;
                 }
             } else {
                 hrow.fill(0.0);
@@ -709,10 +719,10 @@ where
             horiz_ring.push_back((sy, hrow));
         }
 
-        let mut y_weights: Vec<(usize, f32)> = Vec::with_capacity(bottom - top + 1);
+        y_weights.clear();
         let mut y_sum = 0.0;
         for sy in top..=bottom {
-            let w = lanczos3((sy as f64 - center) / scale_y.max(1.0));
+            let w = lanczos3((sy as f64 - center) * inv_filter_y);
             if w.abs() > 1e-6 {
                 y_weights.push((sy - top, w as f32));
                 y_sum += w;
@@ -724,24 +734,21 @@ where
             1.0
         };
 
-        let dst_row = dy * dw * 4;
-        for dx in 0..dw {
-            let mut acc = [0.0_f32; 4];
-            for &(ring_idx, w) in &y_weights {
-                if let Some((_, hrow)) = horiz_ring.get(ring_idx) {
-                    let off = dx * 4;
-                    let nw = w * y_inv;
-                    acc[0] += hrow[off] * nw;
-                    acc[1] += hrow[off + 1] * nw;
-                    acc[2] += hrow[off + 2] * nw;
-                    acc[3] += hrow[off + 3] * nw;
+        // Vectorizable vertical convolution: resolve `VecDeque` slices once per
+        // vertical tap and accumulate across contiguous `dw * 4` `f32` lanes.
+        acc_row.fill(0.0);
+        for &(ring_idx, w) in &y_weights {
+            if let Some((_, hrow)) = horiz_ring.get(ring_idx) {
+                let nw = w * y_inv;
+                for (a, &v) in acc_row.iter_mut().zip(hrow.iter()) {
+                    *a += v * nw;
                 }
             }
-            let out_off = dst_row + dx * 4;
-            out[out_off] = acc[0].round().clamp(0.0, 255.0) as u8;
-            out[out_off + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
-            out[out_off + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
-            out[out_off + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
+        }
+
+        let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+        for (dst_b, &val) in dst_row.iter_mut().zip(acc_row.iter()) {
+            *dst_b = val.round().clamp(0.0, 255.0) as u8;
         }
     }
 

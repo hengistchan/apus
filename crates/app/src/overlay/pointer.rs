@@ -52,18 +52,27 @@ impl OverlayController {
         self.pointer_inside.set(true);
 
         // 1. Active OCR layer drag or hover.
-        if let OcrUiState::Ready(_) = self.ocr.get_untracked() {
-            let mut changed = false;
-            self.ocr.update(|state| {
-                if let OcrUiState::Ready(layer) = state {
-                    changed = layer.on_pointer_move(pt);
+        if self
+            .ocr
+            .with_untracked(|state| matches!(state, OcrUiState::Ready(_)))
+        {
+            let needs_ocr_update = self.ocr.with_untracked(|state| match state {
+                OcrUiState::Ready(layer) => {
+                    layer.is_dragging() || layer.hit_test(pt) != layer.hovered_index()
                 }
+                _ => false,
             });
+            if needs_ocr_update {
+                self.ocr.update(|state| {
+                    if let OcrUiState::Ready(layer) = state {
+                        let _ = layer.on_pointer_move(pt);
+                    }
+                });
+            }
             self.session.update(|s| {
                 // Keep cursor updated even while in OCR mode.
                 s.on_pointer_move(pt, &self.windows, Some(std::process::id() as i32), None);
             });
-            let _ = changed;
             return;
         }
 
@@ -721,7 +730,7 @@ pub fn finalize_draft_shape(shape: AnnotationShape) -> Option<AnnotationShape> {
             stroke_width,
             fill_mode,
         } => {
-            let norm = normalize_signed_rect(rect);
+            let norm = rect.normalized();
             (norm.width >= 3.0 && norm.height >= 3.0).then_some(AnnotationShape::Rectangle {
                 rect: norm,
                 color,
@@ -735,7 +744,7 @@ pub fn finalize_draft_shape(shape: AnnotationShape) -> Option<AnnotationShape> {
             stroke_width,
             fill_mode,
         } => {
-            let norm = normalize_signed_rect(rect);
+            let norm = rect.normalized();
             (norm.width >= 3.0 && norm.height >= 3.0).then_some(AnnotationShape::Ellipse {
                 rect: norm,
                 color,
@@ -744,21 +753,21 @@ pub fn finalize_draft_shape(shape: AnnotationShape) -> Option<AnnotationShape> {
             })
         }
         AnnotationShape::Mosaic { rect, block_size } => {
-            let norm = normalize_signed_rect(rect);
+            let norm = rect.normalized();
             (norm.width >= 4.0 && norm.height >= 4.0).then_some(AnnotationShape::Mosaic {
                 rect: norm,
                 block_size,
             })
         }
         AnnotationShape::BlurRect { rect, blur_radius } => {
-            let norm = normalize_signed_rect(rect);
+            let norm = rect.normalized();
             (norm.width >= 4.0 && norm.height >= 4.0).then_some(AnnotationShape::BlurRect {
                 rect: norm,
                 blur_radius,
             })
         }
         AnnotationShape::Spotlight { rect, dim_opacity } => {
-            let norm = normalize_signed_rect(rect);
+            let norm = rect.normalized();
             (norm.width >= 6.0 && norm.height >= 6.0).then_some(AnnotationShape::Spotlight {
                 rect: norm,
                 dim_opacity,
@@ -839,21 +848,4 @@ pub const fn resize_handle_cursor(handle: ResizeHandle) -> Cursor {
         ResizeHandle::TopLeft | ResizeHandle::BottomRight => Cursor::NwseResize,
         ResizeHandle::TopRight | ResizeHandle::BottomLeft => Cursor::NeswResize,
     }
-}
-
-/// Normalizes a rectangle whose `width` or `height` may be negative during a
-/// live drag.
-#[must_use]
-pub fn normalize_signed_rect(rect: LogicalRect) -> LogicalRect {
-    let x = if rect.width < 0.0 {
-        rect.x + rect.width
-    } else {
-        rect.x
-    };
-    let y = if rect.height < 0.0 {
-        rect.y + rect.height
-    } else {
-        rect.y
-    };
-    LogicalRect::new(x, y, rect.width.abs(), rect.height.abs())
 }

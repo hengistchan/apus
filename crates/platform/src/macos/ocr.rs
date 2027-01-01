@@ -28,13 +28,14 @@ use objc2_vision::{
 };
 
 use super::ocr_subprocess::{
-    detect_barcodes_via_worker, is_vision_worker_enabled, recognize_via_worker,
+    detect_barcodes_via_worker, is_vision_worker_enabled, recognize_and_detect_barcodes_via_worker,
+    recognize_via_worker,
 };
 pub use super::ocr_subprocess::{
     enable_vision_worker_subprocess, run_vision_worker_loop, shutdown_vision_worker,
 };
 use crate::error::PlatformError;
-use crate::traits::{BarcodeDetection, OcrBlock, OcrEngine};
+use crate::traits::{BarcodeDetection, CombinedOcrResult, OcrBlock, OcrEngine};
 
 /// macOS offline [`OcrEngine`] backed by Apple Vision `VNRecognizeTextRequest`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -88,6 +89,24 @@ impl OcrEngine for MacVisionOcrEngine {
         }
 
         detect_barcodes_rgba_in_process(rgba, size)
+    }
+
+    fn recognize_and_detect_barcodes_rgba(
+        &self,
+        rgba: &[u8],
+        size: PhysicalSize,
+    ) -> CombinedOcrResult {
+        if size.width == 0 || size.height == 0 {
+            return (Ok(Vec::new()), Ok(Vec::new()));
+        }
+
+        if is_vision_worker_enabled()
+            && let Some(result) = recognize_and_detect_barcodes_via_worker(rgba, size)
+        {
+            return result;
+        }
+
+        recognize_and_detect_barcodes_in_process(rgba, size)
     }
 }
 
@@ -265,6 +284,134 @@ pub(super) fn recognize_rgba_in_process(
             "Apple Vision OCR completed"
         );
         Ok(blocks)
+    })
+}
+
+/// Runs both `VNRecognizeTextRequest` and `VNDetectBarcodesRequest` against a
+/// single `CGImage` and `VNImageRequestHandler` so Apple Vision shares its
+/// image pyramid across both passes.
+pub(super) fn recognize_and_detect_barcodes_in_process(
+    rgba: &[u8],
+    size: PhysicalSize,
+) -> CombinedOcrResult {
+    if size.width == 0 || size.height == 0 {
+        return (Ok(Vec::new()), Ok(Vec::new()));
+    }
+
+    let started = Instant::now();
+    let cg_image = match rgba_to_cg_image(rgba, size) {
+        Ok(img) => img,
+        Err(err) => {
+            let msg = err.to_string();
+            return (Err(err), Err(PlatformError::Backend(msg)));
+        }
+    };
+
+    autoreleasepool(|_| {
+        let text_req = VNRecognizeTextRequest::new();
+        text_req.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+        text_req.setUsesLanguageCorrection(true);
+        text_req.setAutomaticallyDetectsLanguage(false);
+        let zh_hans = NSString::from_str("zh-Hans");
+        let zh_hant = NSString::from_str("zh-Hant");
+        let en_us = NSString::from_str("en-US");
+        let langs = NSArray::from_slice(&[&*zh_hans, &*zh_hant, &*en_us]);
+        text_req.setRecognitionLanguages(&langs);
+
+        // SAFETY: `VNDetectBarcodesRequest::new()` initializes a default barcode request.
+        let barcode_req = unsafe { VNDetectBarcodesRequest::new() };
+        let options: Retained<NSDictionary<VNImageOption, AnyObject>> = NSDictionary::new();
+        // SAFETY: `cg_image` and `options` are valid retained CoreGraphics / Foundation objects.
+        let handler = unsafe {
+            VNImageRequestHandler::initWithCGImage_options(
+                VNImageRequestHandler::alloc(),
+                &cg_image,
+                &options,
+            )
+        };
+
+        let text_ref: &VNRequest = &text_req;
+        let barcode_ref: &VNRequest = &barcode_req;
+        let requests: Retained<NSArray<VNRequest>> = NSArray::from_slice(&[text_ref, barcode_ref]);
+
+        if handler.performRequests_error(&requests).is_err() {
+            // Isolate partial failures (e.g. unsupported barcode runtime) so
+            // text recognition still succeeds if only one request fails.
+            return (
+                recognize_rgba_in_process(rgba, size),
+                detect_barcodes_rgba_in_process(rgba, size),
+            );
+        }
+
+        let mut blocks = Vec::new();
+        if let Some(observations) = text_req.results() {
+            blocks.reserve(observations.len());
+            for obs in observations.iter() {
+                let candidates = obs.topCandidates(1);
+                let Some(best) = candidates.firstObject() else {
+                    continue;
+                };
+                let text = best.string().to_string();
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let confidence = best.confidence();
+                // SAFETY: `boundingBox()` returns the normalized bottom-left CGRect in `[0, 1]`.
+                let bbox = unsafe { obs.boundingBox() };
+                let normalized_bounds = vision_normalized_to_top_left(
+                    bbox.origin.x,
+                    bbox.origin.y,
+                    bbox.size.width,
+                    bbox.size.height,
+                );
+                blocks.push(OcrBlock {
+                    text,
+                    normalized_bounds,
+                    confidence,
+                });
+            }
+        }
+
+        let mut detections = Vec::new();
+        // SAFETY: `barcode_req.results()` is called after `performRequests_error` succeeded.
+        if let Some(observations) = unsafe { barcode_req.results() } {
+            detections.reserve(observations.len());
+            for obs in observations.iter() {
+                // SAFETY: `payloadStringValue()` returns an optional immutable `NSString`.
+                let Some(payload_ns) = (unsafe { obs.payloadStringValue() }) else {
+                    continue;
+                };
+                let Some(payload) = filter_non_empty_barcode_payload(&payload_ns.to_string())
+                else {
+                    continue;
+                };
+                // SAFETY: `symbology()` returns the observation's symbology identifier string.
+                let kind = normalize_symbology_name(&unsafe { obs.symbology() }.to_string());
+                // SAFETY: `boundingBox()` returns the normalized bottom-left CGRect in `[0, 1]`.
+                let bbox = unsafe { obs.boundingBox() };
+                let normalized_bounds = vision_normalized_to_top_left(
+                    bbox.origin.x,
+                    bbox.origin.y,
+                    bbox.size.width,
+                    bbox.size.height,
+                );
+                detections.push(BarcodeDetection {
+                    payload,
+                    kind,
+                    normalized_bounds,
+                });
+            }
+        }
+
+        tracing::debug!(
+            width = size.width,
+            height = size.height,
+            blocks = blocks.len(),
+            barcodes = detections.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "Apple Vision combined OCR + barcode pass completed"
+        );
+        (Ok(blocks), Ok(detections))
     })
 }
 

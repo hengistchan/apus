@@ -16,7 +16,7 @@ use apus_core::image::{
     resize_bgra_strided_to_rgba, swap_red_blue_in_place,
 };
 use apus_core::recording::{
-    compute_gif_delta_patch, compute_gif_output_size, even_physical_dimensions,
+    compute_gif_delta_patch_into, compute_gif_output_size, even_physical_dimensions,
 };
 use objc2::runtime::AnyObject;
 use objc2_av_foundation::{
@@ -28,7 +28,7 @@ use objc2_core_video::{
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
     CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
 };
-use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 use crate::GifExportOptions;
 use crate::error::PlatformError;
@@ -52,7 +52,7 @@ const GIF_PASS_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 /// squared Oklab error to exceed [`GIF_PALETTE_DRIFT_OKLAB_THRESHOLD`], falls
 /// back to a fresh local palette for that frame so colors remain accurate.
 pub(super) fn build_quantized_gif_frame(
-    global_quant: &mut GifPaletteQuantizer,
+    global_quant: &GifPaletteQuantizer,
     rgba: &[u8],
     width: u16,
     height: u16,
@@ -62,7 +62,7 @@ pub(super) fn build_quantized_gif_frame(
     let mapped = global_quant.map_rgba(rgba, width, height);
     let (indices, local_palette, has_trans) =
         if mapped.mean_oklab_sq_error > GIF_PALETTE_DRIFT_OKLAB_THRESHOLD {
-            let mut local = GifPaletteQuantizer::from_rgba(rgba);
+            let local = GifPaletteQuantizer::from_rgba(rgba);
             let remapped = local.map_rgba(rgba, width, height);
             (
                 remapped.indices,
@@ -93,8 +93,7 @@ fn read_mp4_frames_in_range(
         let end_ms = options.end_ms;
         let max_width = options.max_width.max(64);
         let scale_factor = options.scale_factor;
-        let ns_path = NSString::from_str(&src_mp4.to_string_lossy());
-        let url = NSURL::fileURLWithPath(&ns_path);
+        let url = crate::macos::file_url_from_path(src_mp4);
         let fps = options.fps.clamp(4, 30);
         let step_ms = (1_000.0 / f64::from(fps)).max(16.0);
         let span_ms = end_ms.saturating_sub(start_ms).max(1) as f64;
@@ -400,7 +399,7 @@ pub fn export_mp4_to_gif(
         ));
     }
 
-    let mut global_quant = acc.build_quantizer();
+    let global_quant = acc.build_quantizer();
     let out_w = out_size.width as u16;
     let out_h = out_size.height as u16;
 
@@ -422,18 +421,20 @@ pub fn export_mp4_to_gif(
 
         let mut prev_full: Option<Vec<u8>> = None;
         let mut pending: Option<(gif::Frame<'static>, u64)> = None;
+        let mut delta_rgba: Vec<u8> = Vec::new();
 
         let mut push_frame = |rgba: Vec<u8>, pts_ms: u64, rel: f32| -> Result<(), PlatformError> {
             if cancel.load(Ordering::Relaxed) {
                 return Err(PlatformError::Backend("GIF export cancelled".into()));
             }
             if let Some(ref prev) = prev_full {
-                let Some(patch) = compute_gif_delta_patch(
+                let Some((patch_left, patch_top, patch_w, patch_h)) = compute_gif_delta_patch_into(
                     prev,
                     &rgba,
                     u32::from(out_w),
                     u32::from(out_h),
                     GIF_DELTA_THRESHOLD,
+                    &mut delta_rgba,
                 ) else {
                     on_progress((0.35 + rel * 0.65).clamp(0.35, 0.99));
                     return Ok(());
@@ -446,18 +447,18 @@ pub fn export_mp4_to_gif(
                     })?;
                 }
                 let next_frame = build_quantized_gif_frame(
-                    &mut global_quant,
-                    &patch.rgba,
-                    patch.width,
-                    patch.height,
-                    patch.left,
-                    patch.top,
+                    &global_quant,
+                    &delta_rgba,
+                    patch_w,
+                    patch_h,
+                    patch_left,
+                    patch_top,
                 );
                 prev_full = Some(rgba);
                 pending = Some((next_frame, pts_ms));
             } else {
                 let first_frame =
-                    build_quantized_gif_frame(&mut global_quant, &rgba, out_w, out_h, 0, 0);
+                    build_quantized_gif_frame(&global_quant, &rgba, out_w, out_h, 0, 0);
                 prev_full = Some(rgba);
                 pending = Some((first_frame, pts_ms));
             }
@@ -512,6 +513,7 @@ pub fn export_mp4_to_gif(
 #[cfg(test)]
 mod tests {
     use apus_core::gif_quant::{oklab_sq_dist, srgb_to_oklab};
+    use apus_core::recording::compute_gif_delta_patch;
 
     use super::*;
 
@@ -579,18 +581,18 @@ mod tests {
         let dark = make_dark_ui_frame(w, h);
         let warm = make_warm_scene_frame(w, h);
 
-        let mut global_quant = GifPaletteQuantizer::from_rgba(&dark);
+        let global_quant = GifPaletteQuantizer::from_rgba(&dark);
         let global_pal = global_quant.palette_rgb().to_vec();
 
         // Dark frame fits global palette with zero local rebuild.
-        let dark_frame = build_quantized_gif_frame(&mut global_quant, &dark, w, h, 0, 0);
+        let dark_frame = build_quantized_gif_frame(&global_quant, &dark, w, h, 0, 0);
         assert!(dark_frame.palette.is_none());
         let (dark_mean, dark_max) = mean_and_max_oklab_de(&dark, &dark_frame.buffer, &global_pal);
         assert!(dark_mean < 1e-6, "dark frame mean dE={dark_mean}");
         assert!(dark_max < 1e-6, "dark frame max dE={dark_max}");
 
         // Sudden warm scene triggers local palette rebuild with tight color fidelity.
-        let warm_frame = build_quantized_gif_frame(&mut global_quant, &warm, w, h, 0, 0);
+        let warm_frame = build_quantized_gif_frame(&global_quant, &warm, w, h, 0, 0);
         let local_pal = warm_frame
             .palette
             .as_deref()
@@ -607,7 +609,7 @@ mod tests {
     fn gif_delta_threshold_suppresses_noise_and_emits_transparent_patch() {
         let (w, h) = (64_u16, 48_u16);
         let base = make_dark_ui_frame(w, h);
-        let mut quant = GifPaletteQuantizer::from_rgba(&base);
+        let quant = GifPaletteQuantizer::from_rgba(&base);
 
         // Identical frame is skipped.
         assert!(
@@ -666,7 +668,7 @@ mod tests {
             (12, 10, 4, 4)
         );
         let frame = build_quantized_gif_frame(
-            &mut quant,
+            &quant,
             &patch.rgba,
             patch.width,
             patch.height,
@@ -685,8 +687,8 @@ mod tests {
     fn gif_quantized_dark_ui_frame_preserves_exact_neutral_grays() {
         let (w, h) = (64_u16, 48_u16);
         let dark = make_dark_ui_frame(w, h);
-        let mut quant = GifPaletteQuantizer::from_rgba(&dark);
-        let frame = build_quantized_gif_frame(&mut quant, &dark, w, h, 0, 0);
+        let quant = GifPaletteQuantizer::from_rgba(&dark);
+        let frame = build_quantized_gif_frame(&quant, &dark, w, h, 0, 0);
         let pal = quant.palette_rgb();
         assert!(frame.palette.is_none());
         assert!(frame.transparent.is_none());

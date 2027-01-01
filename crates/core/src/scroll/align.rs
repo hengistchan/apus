@@ -13,11 +13,11 @@
 //!    more than `20.0` (`0.25`).
 //! 6. [`MIN_ZNCC`] — structural luma correlation (`0.85`, `0.92` on small overlaps).
 
-use super::ScrollRejectReason;
 use super::bands::{BandFrame, MotionRegion, band_cell_diff, pixel_luma, row_is_textured};
+use super::{STATIONARY_MAE_FLOOR, ScrollRejectReason};
 
 /// Below this `dy = 0` RGB MAE, frames are treated as stationary immediately.
-pub(super) const ZERO_SCROLL_MAE: f64 = 1.5;
+pub(super) const ZERO_SCROLL_MAE: f64 = STATIONARY_MAE_FLOOR;
 /// Minimum physical overlap rows required for any accepted alignment.
 const MIN_OVERLAP_ROWS: u32 = 24;
 /// Largest mean RGB channel error accepted at native resolution.
@@ -33,7 +33,7 @@ const OUTLIER_ROW_DIFF: f64 = 20.0;
 /// Minimum Zero-Mean Normalized Cross-Correlation required for acceptance.
 const MIN_ZNCC: f64 = 0.85;
 /// Minimum vertical texture energy required to reject flat solid-color bands.
-const MIN_TEXTURE_ENERGY: f64 = 1.5;
+const MIN_TEXTURE_ENERGY: f64 = STATIONARY_MAE_FLOOR;
 
 /// Small-overlap tightening threshold (`< max(64, usable_h * 25%)`).
 const SMALL_OVERLAP_MIN_PX: u32 = 64;
@@ -261,9 +261,12 @@ fn find_coarse_peaks(
     max_dy: u32,
     predicted_dy: Option<u32>,
 ) -> Vec<u32> {
-    let mut scored: Vec<(u32, f64)> = Vec::new();
+    let coarse_cap = ((max_dy.saturating_sub(min_dy)) / COARSE_STEP) as usize
+        + (VELOCITY_WINDOW as usize * 2)
+        + 4;
+    let mut scored: Vec<(u32, f64)> = Vec::with_capacity(coarse_cap);
 
-    if let Some(pred) = predicted_dy {
+    let pred_window = predicted_dy.map(|pred| {
         let lo = pred.saturating_sub(VELOCITY_WINDOW).max(min_dy);
         let hi = pred.saturating_add(VELOCITY_WINDOW).min(max_dy);
         for dy in lo..=hi {
@@ -272,13 +275,17 @@ fn find_coarse_peaks(
                 scored.push((dy, s));
             }
         }
-    }
+        (lo, hi)
+    });
 
     let mut dy = min_dy;
     while dy <= max_dy {
-        let s = coarse_band_score(ctx, dy);
-        if s.is_finite() {
-            scored.push((dy, s));
+        let already_scored = pred_window.is_some_and(|(lo, hi)| dy >= lo && dy <= hi);
+        if !already_scored {
+            let s = coarse_band_score(ctx, dy);
+            if s.is_finite() {
+                scored.push((dy, s));
+            }
         }
         dy = dy.saturating_add(COARSE_STEP);
     }
@@ -497,6 +504,7 @@ fn region_mae_exact(ctx: &AlignCtx<'_>, dy: u32) -> f64 {
     )
 }
 
+// Low-level strided MAE kernel passes flat slice + stride scalars directly to avoid wrapper indirection in hot alignment loops.
 #[allow(clippy::too_many_arguments)]
 fn mae_with_step(
     prev: &[u8],

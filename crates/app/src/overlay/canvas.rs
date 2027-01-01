@@ -19,7 +19,7 @@ use apus_core::ocr::OcrLayerState;
 use nsh_core::canvas::{CanvasTextAlign, CanvasTextBaseline, FillRule, LineCap, LineJoin};
 use nsh_core::prelude::{Bounds, Hsla, Painter, Radians, point, px, rgba, size};
 
-use super::state::{ColorFormat, OcrUiState, OverlayController, normalize_signed_rect};
+use super::state::{ColorFormat, OcrUiState, OverlayController};
 use crate::bridge::OverlayMode;
 
 const LOUPE_RADIUS: i32 = 5; // 11x11 grid
@@ -50,21 +50,62 @@ fn to_bounds(r: LogicalRect) -> Bounds<nsh_core::prelude::Points> {
     }
 }
 
+/// Minimal `PartialEq` projection of [`apus_core::capture::CaptureSessionState`]
+/// consumed by [`paint_overlay_with_session`].
+///
+/// Omits live cursor coordinates once a selection is locked (`Selected` /
+/// `MovingSelection`, where the pixel loupe is hidden) so 120Hz mouse moves
+/// over the selection or toolbar do not rebuild the full-screen `Painter`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct CanvasSessionView {
+    phase: CapturePhase,
+    highlight: Option<LogicalRect>,
+    selection_rect: Option<LogicalRect>,
+    hovered_snap: Option<LogicalRect>,
+    loupe_cursor: Option<(LogicalPoint, PhysicalPoint)>,
+}
+
+impl CanvasSessionView {
+    pub(super) fn from_session(session: &apus_core::capture::CaptureSessionState) -> Self {
+        let phase = session.phase();
+        let loupe_eligible = matches!(
+            phase,
+            CapturePhase::HoverSnap
+                | CapturePhase::DraggingNew { .. }
+                | CapturePhase::ResizingSelection { .. }
+        );
+        Self {
+            phase,
+            highlight: session.active_highlight_rect(),
+            selection_rect: session.selection().map(|s| s.rect()),
+            hovered_snap: session.hovered_snap(),
+            loupe_cursor: loupe_eligible.then(|| (session.cursor(), session.cursor_physical())),
+        }
+    }
+}
+
 /// Builds the full NSH [`Painter`] display list for the current overlay frame.
 ///
 /// Reads reactive signals from `ctrl` so NSH automatically repaints only when
 /// pointer, selection, annotation, OCR, or loupe state changes.
 #[must_use]
 pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
-    let session = ctrl.session.get();
+    let view = ctrl.session.with(CanvasSessionView::from_session);
+    paint_overlay_with_session(ctrl, view)
+}
+
+#[must_use]
+pub(super) fn paint_overlay_with_session(
+    ctrl: &OverlayController,
+    session_view: CanvasSessionView,
+) -> Painter {
     let pointer_inside = ctrl.pointer_inside.get();
     let color_format = ctrl.color_format.get();
     let active_tool = ctrl.active_tool.get();
-    let annotations = ctrl.annotations.get();
-    let draft = ctrl.draft_shape.get();
     let selected_ann = ctrl.selected_annotation.get();
-    let ocr_state = ctrl.ocr.get();
-    let editing_text_idx = ctrl.text_edit.get().and_then(|t| t.editing_index);
+    let editing_text_idx = ctrl
+        .text_edit
+        .with(|te| te.as_ref().and_then(|t| t.editing_index));
     let locked_elsewhere = ctrl
         .bridge
         .locked_display_signal()
@@ -83,51 +124,58 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
     let highlight = if locked_elsewhere {
         None
     } else {
-        session.active_highlight_rect()
+        session_view.highlight
     };
     p = paint_dimmed_backdrop(p, display_rect, highlight);
 
-    // 2. Selection & annotation layers.
-    if !locked_elsewhere && let Some(sel) = session.selection() {
-        let sel_rect = sel.rect();
+    // 2. Selection & annotation layers (borrowed via `Signal::with` — zero
+    //    cloning of `AnnotationStack`, `OcrLayerState`, or freehand point Vecs).
+    if !locked_elsewhere && let Some(sel_rect) = session_view.selection_rect {
+        let mut is_ocr_idle = true;
 
         // 2a. Clip annotations to the active selection rectangle.
         p = p.save().begin_path().rect(to_bounds(sel_rect)).clip();
 
-        // Spotlight dim layer (committed cutouts, draft cutout, or live tool preview).
-        p = paint_spotlights(
-            p,
-            sel_rect,
-            annotations.items(),
-            draft.as_ref(),
-            active_spotlight_dim,
-        );
+        p = ctrl.annotations.with(|annotations| {
+            ctrl.draft_shape.with(|draft| {
+                let mut inner_p = paint_spotlights(
+                    p,
+                    sel_rect,
+                    annotations.items(),
+                    draft.as_ref(),
+                    active_spotlight_dim,
+                );
 
-        // Committed annotations (skipping text currently open in the inline editor).
-        for (idx, shape) in annotations.items().iter().enumerate() {
-            if editing_text_idx == Some(idx) {
-                continue;
+                for (idx, shape) in annotations.items().iter().enumerate() {
+                    if editing_text_idx == Some(idx) {
+                        continue;
+                    }
+                    inner_p = paint_annotation(inner_p, shape.as_ref());
+                }
+
+                if let Some(draft_shape) = draft {
+                    inner_p = paint_annotation(inner_p, draft_shape);
+                    inner_p = paint_redaction_draft_outline(inner_p, draft_shape);
+                }
+
+                if let Some(idx) = selected_ann
+                    && let Some(shape) = annotations.get(idx)
+                {
+                    inner_p = paint_selected_annotation_chrome(inner_p, shape);
+                }
+
+                inner_p
+            })
+        });
+
+        p = ctrl.ocr.with(|ocr_state| {
+            is_ocr_idle = matches!(ocr_state, OcrUiState::Idle);
+            if let OcrUiState::Ready(layer) = ocr_state {
+                paint_ocr_layer(p, layer)
+            } else {
+                p
             }
-            p = paint_annotation(p, shape.as_ref());
-        }
-
-        // In-progress draft annotation.
-        if let Some(ref draft_shape) = draft {
-            p = paint_annotation(p, draft_shape);
-            p = paint_redaction_draft_outline(p, draft_shape);
-        }
-
-        // Selected annotation bounding box & endpoint handles.
-        if let Some(idx) = selected_ann
-            && let Some(shape) = annotations.get(idx)
-        {
-            p = paint_selected_annotation_chrome(p, shape);
-        }
-
-        // In-selection OCR text layer.
-        if let OcrUiState::Ready(ref layer) = ocr_state {
-            p = paint_ocr_layer(p, layer);
-        }
+        });
 
         p = p.restore();
 
@@ -137,9 +185,9 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
         } else {
             (rgba(0x38BDF8FF).into(), rgba(0x0284C7FF).into())
         };
-        let show_handles = session.phase() == CapturePhase::Selected
+        let show_handles = session_view.phase == CapturePhase::Selected
             && active_tool == AnnotationTool::Select
-            && matches!(ocr_state, OcrUiState::Idle);
+            && is_ocr_idle;
         p = paint_selection_chrome(
             p,
             sel_rect,
@@ -149,7 +197,7 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
             ctrl.display.scale_factor,
             ctrl.safe_area_insets(),
         );
-    } else if !locked_elsewhere && let Some(snap) = session.hovered_snap() {
+    } else if !locked_elsewhere && let Some(snap) = session_view.hovered_snap {
         // Smart Snap highlight border (`#60A5FA` @ 93% alpha, 1px).
         let hover_border: Hsla = if ctrl.mode == OverlayMode::Record {
             rgba(0xFF3B30EE).into()
@@ -165,20 +213,15 @@ pub fn paint_overlay(ctrl: &OverlayController) -> Painter {
     }
 
     // 3. Circular 11x11 Pixel Loupe when hovering or actively dragging/resizing a selection.
-    let show_loupe = !locked_elsewhere
+    if !locked_elsewhere
         && pointer_inside
-        && matches!(
-            session.phase(),
-            CapturePhase::HoverSnap
-                | CapturePhase::DraggingNew { .. }
-                | CapturePhase::ResizingSelection { .. }
-        );
-    if show_loupe {
+        && let Some((cursor, cursor_phys)) = session_view.loupe_cursor
+    {
         p = paint_pixel_loupe(
             p,
             PixelLoupeParams {
-                cursor: session.cursor(),
-                cursor_phys: session.cursor_physical(),
+                cursor,
+                cursor_phys,
                 display_size: LogicalSize::new(display_w, display_h),
                 safe_area: ctrl.safe_area_insets(),
                 rgba_backdrop: &ctrl.rgba_backdrop,
@@ -344,7 +387,7 @@ fn paint_spotlights(
         dim_opacity: d,
     }) = draft
     {
-        let norm = normalize_signed_rect(*rect);
+        let norm = rect.normalized();
         if norm.width >= 2.0 && norm.height >= 2.0 {
             holes.push(norm);
             dim_opacity = Some(dim_opacity.map_or(*d, |cur| cur.max(*d)));
@@ -383,7 +426,7 @@ fn paint_annotation(mut p: Painter, shape: &AnnotationShape) -> Painter {
             stroke_width,
             fill_mode,
         } => {
-            let norm = normalize_signed_rect(*rect);
+            let norm = rect.normalized();
             p = p.save();
             match fill_mode {
                 ShapeFillMode::None => {}
@@ -418,7 +461,7 @@ fn paint_annotation(mut p: Painter, shape: &AnnotationShape) -> Painter {
             stroke_width,
             fill_mode,
         } => {
-            let norm = normalize_signed_rect(*rect);
+            let norm = rect.normalized();
             let rx = (norm.width * 0.5).max(0.5);
             let ry = (norm.height * 0.5).max(0.5);
             let cx = norm.x + rx;
@@ -557,7 +600,7 @@ fn paint_annotation(mut p: Painter, shape: &AnnotationShape) -> Painter {
 fn paint_redaction_draft_outline(p: Painter, shape: &AnnotationShape) -> Painter {
     match shape {
         AnnotationShape::Mosaic { rect, .. } | AnnotationShape::BlurRect { rect, .. } => {
-            let norm = normalize_signed_rect(*rect);
+            let norm = rect.normalized();
             if norm.width < 1.0 || norm.height < 1.0 {
                 return p;
             }

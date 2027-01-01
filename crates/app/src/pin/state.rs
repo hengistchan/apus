@@ -549,12 +549,9 @@ impl PinController {
 
         self.spawn_in_window(async move {
             let started = Instant::now();
-            let result = blocking(move || {
-                let text = ocr_engine.recognize_rgba(&rgba, phys_size);
-                let barcodes = ocr_engine.detect_barcodes_rgba(&rgba, phys_size);
-                (text, barcodes)
-            })
-            .await;
+            let result =
+                blocking(move || ocr_engine.recognize_and_detect_barcodes_rgba(&rgba, phys_size))
+                    .await;
 
             if !ctrl.owner.is_live()
                 || ctrl.ocr_seq.get_untracked() != next_seq

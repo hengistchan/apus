@@ -43,11 +43,14 @@ if ! otool -L "$BIN" | grep -q "ServiceManagement.framework"; then
 fi
 echo "  OK: ServiceManagement.framework linked"
 
-echo "=== [3/4] End-to-End --vision-worker OCR & 25s Idle Auto-Exit ==="
+echo "=== [3/4] End-to-End --vision-worker Combined OCR+Barcode (v3) & Idle Auto-Exit ==="
 python3 - "$BIN" << 'PYEOF'
 import os, struct, subprocess, sys, time
 
 bin_path = sys.argv[1]
+idle_ms = max(500, min(60000, int(os.environ.get("APUS_VISION_WORKER_IDLE_MS", "3000"))))
+worker_env = dict(os.environ)
+worker_env["APUS_VISION_WORKER_IDLE_MS"] = str(idle_ms)
 
 # Render a 420x120 high-contrast "HELLO" bitmap (straight RGBA8)
 glyphs = [
@@ -90,11 +93,12 @@ proc = subprocess.Popen(
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
+    env=worker_env,
 )
 assert proc.stdin is not None and proc.stdout is not None
 
 t0 = time.monotonic()
-header = b"CVOW" + bytes([1]) + struct.pack("<III", w, h, len(rgba))
+header = b"CVOW" + bytes([3]) + struct.pack("<III", w, h, len(rgba))
 proc.stdin.write(header)
 proc.stdin.write(rgba)
 proc.stdin.flush()
@@ -102,7 +106,7 @@ proc.stdin.flush()
 resp_hdr = proc.stdout.read(9)
 if len(resp_hdr) != 9 or resp_hdr[:4] != b"CVOR" or resp_hdr[4] != 0:
     err_out = proc.stderr.read().decode("utf-8", "replace")
-    raise SystemExit(f"Invalid worker response header: {resp_hdr!r}, stderr={err_out!r}")
+    raise SystemExit(f"Invalid worker OCR response header: {resp_hdr!r}, stderr={err_out!r}")
 
 count = struct.unpack("<I", resp_hdr[5:9])[0]
 texts = []
@@ -113,24 +117,36 @@ for _ in range(count):
     text = proc.stdout.read(text_len).decode("utf-8")
     texts.append(text)
 
+bc_hdr = proc.stdout.read(9)
+if len(bc_hdr) != 9 or bc_hdr[:4] != b"CVOB" or bc_hdr[4] != 0:
+    err_out = proc.stderr.read().decode("utf-8", "replace")
+    raise SystemExit(f"Invalid worker barcode response header: {bc_hdr!r}, stderr={err_out!r}")
+bc_count = struct.unpack("<I", bc_hdr[5:9])[0]
+for _ in range(bc_count):
+    bc_meta = proc.stdout.read(40)
+    assert len(bc_meta) == 40
+    kind_len, payload_len = struct.unpack("<II", bc_meta[32:40])
+    _ = proc.stdout.read(kind_len + payload_len)
+
 elapsed_ms = (time.monotonic() - t0) * 1000.0
 combined = " ".join(texts)
-print(f"  OCR recognized ({elapsed_ms:.1f} ms): {combined!r}")
+print(f"  OCR+Barcode v3 recognized ({elapsed_ms:.1f} ms, barcodes={bc_count}): {combined!r}")
 if "HELLO" not in combined.upper():
     raise SystemExit(f"Expected 'HELLO' in OCR output, got: {combined!r}")
 
 sample_mem(proc.pid, "vision-worker post-OCR")
 
-# Keep stdin open and verify the worker auto-exits after the 25s idle timeout.
+# Keep stdin open and verify the worker auto-exits after the configured idle timeout.
 t_idle = time.monotonic()
+wait_budget_s = (idle_ms / 1000.0) + 7.0
 try:
-    rc = proc.wait(timeout=32)
+    rc = proc.wait(timeout=wait_budget_s)
 except subprocess.TimeoutExpired:
     proc.kill()
     proc.wait()
-    raise SystemExit("ERROR: --vision-worker did not auto-exit after 25s idle timeout")
+    raise SystemExit(f"ERROR: --vision-worker did not auto-exit after {idle_ms}ms idle timeout")
 idle_s = time.monotonic() - t_idle
-print(f"  OK: --vision-worker auto-exited with code={rc} after {idle_s:.1f}s idle")
+print(f"  OK: --vision-worker auto-exited with code={rc} after {idle_s:.1f}s idle (target={idle_ms}ms)")
 if rc != 0:
     raise SystemExit(f"Unexpected --vision-worker exit code: {rc}")
 PYEOF

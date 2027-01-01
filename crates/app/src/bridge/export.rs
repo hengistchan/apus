@@ -687,14 +687,14 @@ impl AppBridge {
         file_dialog().directory(dir).open_folder().await
     }
 
-    /// Resolves a unique PNG path inside [`SharedSettings::save_directory`],
+    /// Resolves a unique PNG path inside [`super::settings_store::SharedSettings::save_directory`],
     /// spawns off-thread PNG encoding, and returns the destination path immediately.
     #[must_use]
     pub fn save_rgba_auto_png(&self, prefix: &str, size: PhysicalSize, rgba: Arc<[u8]>) -> PathBuf {
         self.save_rgba_auto_png_with_scale(prefix, size, 1.0, rgba)
     }
 
-    /// Resolves a unique PNG path inside [`SharedSettings::save_directory`],
+    /// Resolves a unique PNG path inside [`super::settings_store::SharedSettings::save_directory`],
     /// spawns off-thread PNG encoding with `pHYs` DPI metadata matching
     /// `scale_factor`, and returns the destination path immediately.
     #[must_use]
@@ -714,7 +714,7 @@ impl AppBridge {
         )
     }
 
-    /// Resolves a unique path inside [`SharedSettings::save_directory`] using the
+    /// Resolves a unique path inside [`super::settings_store::SharedSettings::save_directory`] using the
     /// user's configured `save_format`, `jpeg_quality`, and `filename_template`,
     /// spawns off-thread encoding, records the entry in recent captures after the
     /// write succeeds, and returns the destination path immediately.

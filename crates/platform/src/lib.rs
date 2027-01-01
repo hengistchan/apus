@@ -22,8 +22,7 @@
 //!    - [`ImageFilterBackend`] — optional GPU blur/mosaic acceleration (returns `false` to fall back to `apus-core` CPU rendering).
 //!    - [`LaunchAtLoginProvider`] — login-item toggle integration.
 //! 2. **Media facade** (dispatched in [`media`]):
-//!    - [`PreviewAudioPlayer`], [`load_recording_preview_stream`], [`load_recording_preview_frames`],
-//!      [`export_mp4_to_gif`], [`trim_recording`], [`trim_recording_with_gif_options`], and
+//!    - [`export_mp4_to_gif`], [`trim_recording`], [`trim_recording_with_gif_options`], and
 //!      [`composite_blur_mosaic_gpu`].
 //! 3. **Image export facade** (dispatched in [`export`]):
 //!    - PNG and WebP encoding are pure Rust and work on every OS out of the box.
@@ -60,8 +59,7 @@ pub use export::{
     webp_dimensions_supported,
 };
 pub use media::{
-    GifExportOptions, PreviewAudioPlayer, composite_blur_mosaic_gpu, export_mp4_to_gif,
-    load_recording_preview_frames, load_recording_preview_stream, trim_recording,
+    GifExportOptions, composite_blur_mosaic_gpu, export_mp4_to_gif, trim_recording,
     trim_recording_with_gif_options,
 };
 pub use ocr_worker::VISION_WORKER_FLAG;
@@ -79,7 +77,7 @@ pub use system::{
 pub use traits::{
     ActiveRecording, BarcodeDetection, CapturedFrame, ClipboardImage, ClipboardProvider,
     ImageFilterBackend, InputActivityEvent, InputActivityMonitor, InputMonitorGuard,
-    LaunchAtLoginProvider, OcrBlock, OcrEngine, PermissionChecker, PermissionStatus, PreviewFrame,
+    LaunchAtLoginProvider, OcrBlock, OcrEngine, PermissionChecker, PermissionStatus,
     RecordingRequest, RegionFrameStream, ScreenCapturer, ScreenRecorder, TextRasterizer,
     UiElementDetector, WindowDetector,
 };

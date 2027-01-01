@@ -1,10 +1,14 @@
 {
   "name": "Apus",
   "id": "com.apus.app",
+  "icon": "assets/AppIcon.icns",
   "rust": "crates/app",
   "root": "ApusApp",
   "macos": {
     "activationPolicy": "accessory",
+    "entitlements": {
+      "com.apple.security.device.audio-input": true
+    },
     "infoPlist": {
       "LSMinimumSystemVersion": "15.0",
       "NSScreenCaptureUsageDescription": "Apus needs Screen Recording permission to freeze displays, capture Retina screenshots, and record screen videos.",

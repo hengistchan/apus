@@ -4,8 +4,10 @@
 //! - Entrypoint: [`preferences_host`] mounted once inside [`crate::ApusApp`].
 //! - Inner view: [`preferences_content`] cleanly separated for `nsh-testing`
 //!   headless tests.
-//! - Subscribes to [`AppBridge::preferences_open`], [`AppBridge::preferences_check_updates`],
-//!   [`AppBridge::settings`], and [`AppBridge::theme_pref`].
+//! - Subscribes to [`crate::bridge::AppBridge::preferences_open_signal`],
+//!   [`crate::bridge::AppBridge::preferences_check_updates_signal`],
+//!   [`crate::bridge::AppBridge::settings_signal`], and
+//!   [`crate::bridge::AppBridge::surface_theme`].
 //! - Uses `nsh-base` controls (`button`, `switch`, `tabs`, `tab`, `link`) styled
 //!   with [`crate::theme::SurfaceTheme`] tokens and [`crate::i18n::strings`].
 
@@ -15,6 +17,7 @@ mod shortcuts;
 mod state;
 mod toolbar;
 mod ui;
+mod updates;
 
 use nsh_base::{tab, tabs};
 use nsh_core::desktop::{

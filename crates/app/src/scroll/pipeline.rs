@@ -258,6 +258,7 @@ impl ScrollPipeline {
     }
 }
 
+// Dedicated background thread entry passing owned Arc handles directly from `ScrollPipeline::start_with_seed`.
 #[allow(clippy::too_many_arguments)]
 fn run_scroll_worker(
     services: Arc<PlatformServices>,
@@ -692,42 +693,27 @@ pub(crate) fn reserve_scroll_save_path(
     settings: &SharedSettings,
 ) -> (SavePathReservation, PathBuf, String) {
     let dir = settings.save_directory();
-    let (reservation, filename) = reserve_scroll_save_path_at(&dir, SystemTime::now());
+    let template = settings.get().filename_template;
+    let (reservation, filename) = reserve_scroll_save_path_at(
+        &dir,
+        &template,
+        SystemTime::now(),
+        crate::bridge::local_utc_offset_secs(),
+    );
     (reservation, dir, filename)
 }
 
-fn reserve_scroll_save_path_at(dir: &Path, now: SystemTime) -> (SavePathReservation, String) {
-    let secs = now
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let (year, month, day, hour, min, sec) = utc_ymdhms(secs);
+fn reserve_scroll_save_path_at(
+    dir: &Path,
+    template: &str,
+    now: SystemTime,
+    utc_offset_secs: i32,
+) -> (SavePathReservation, String) {
+    let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let filename =
-        format!("Apus-Scroll-{year:04}-{month:02}-{day:02}-{hour:02}{min:02}{sec:02}.png");
+        apus_core::settings::format_filename(template, "Apus-Scroll", "png", secs, utc_offset_secs);
     let reservation = crate::bridge::reserve_unique_path(dir, &filename, "png");
     (reservation, filename)
-}
-
-/// Converts Unix epoch seconds into UTC `(year, month, day, hour, minute, second)`
-/// using Howard Hinnant's civil-from-days algorithm.
-fn utc_ymdhms(epoch_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = (epoch_secs / 86_400) as i64;
-    let rem = (epoch_secs % 86_400) as u32;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32, hour, min, sec)
 }
 
 #[cfg(test)]
@@ -799,12 +785,22 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let fixed_now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
-        let (r1, _) = reserve_scroll_save_path_at(&dir, fixed_now);
+        let (r1, _) = reserve_scroll_save_path_at(
+            &dir,
+            apus_core::settings::DEFAULT_FILENAME_TEMPLATE,
+            fixed_now,
+            0,
+        );
         assert!(!r1.path().exists());
 
         // While r1 is still held in flight, a second concurrent reservation must
         // pick a distinct path without touching disk.
-        let (r2, _) = reserve_scroll_save_path_at(&dir, fixed_now);
+        let (r2, _) = reserve_scroll_save_path_at(
+            &dir,
+            apus_core::settings::DEFAULT_FILENAME_TEMPLATE,
+            fixed_now,
+            0,
+        );
         assert_ne!(r2.path(), r1.path());
         assert!(!r2.path().exists());
         assert_eq!(r2.path().extension().and_then(|e| e.to_str()), Some("png"));
@@ -814,7 +810,12 @@ mod tests {
         std::fs::write(&first_path, b"a").expect("seed first");
         drop((r1, r2));
 
-        let (r3, _) = reserve_scroll_save_path_at(&dir, fixed_now);
+        let (r3, _) = reserve_scroll_save_path_at(
+            &dir,
+            apus_core::settings::DEFAULT_FILENAME_TEMPLATE,
+            fixed_now,
+            0,
+        );
         assert_ne!(r3.path(), first_path);
         assert!(!r3.path().exists());
         drop(r3);

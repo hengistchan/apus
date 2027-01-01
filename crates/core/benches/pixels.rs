@@ -42,14 +42,17 @@ fn bench_pixels(c: &mut Criterion) {
     });
 
     c.bench_function("scroll_append_frame_1200x800", |b| {
-        let (fw, fh) = (1200, 800);
+        let (fw, fh, scroll_dy) = (1200_u32, 800_u32, 64_u32);
+        let page = noise(fw, fh + scroll_dy, 1);
+        let frame_bytes = (fw * fh * 4) as usize;
+        let shift_bytes = (fw * scroll_dy * 4) as usize;
         let first = RgbaImageData {
             size: PhysicalSize::new(fw, fh),
-            rgba: noise(fw, fh, 1),
+            rgba: page[..frame_bytes].to_vec(),
         };
         let next = RgbaImageData {
             size: PhysicalSize::new(fw, fh),
-            rgba: noise(fw, fh, 2),
+            rgba: page[shift_bytes..shift_bytes + frame_bytes].to_vec(),
         };
         b.iter_batched(
             || ScrollStitcher::new(&first),

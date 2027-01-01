@@ -19,7 +19,6 @@ pub mod ocr;
 mod ocr_subprocess;
 pub mod permissions;
 pub(crate) mod pixel_convert;
-pub mod player;
 pub mod recorder;
 pub mod stream;
 pub mod text;
@@ -38,7 +37,6 @@ pub use ocr::{
     shutdown_vision_worker,
 };
 pub use permissions::MacPermissionChecker;
-pub use player::MacPreviewAudioPlayer;
 pub use recorder::MacScreenRecorder;
 pub use text::MacTextRasterizer;
 pub use windows::{MacWindowDetector, probe_stuck_pin_overlay, recover_unresponsive_pins};
@@ -47,8 +45,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSLocale, NSString, NSUserDefaults};
+use objc2_foundation::{NSLocale, NSString, NSURL, NSUserDefaults};
+
+/// Converts a filesystem [`std::path::Path`] into a macOS file [`NSURL`].
+#[inline]
+pub(crate) fn file_url_from_path(path: &std::path::Path) -> Retained<NSURL> {
+    let ns_path = NSString::from_str(&path.to_string_lossy());
+    NSURL::fileURLWithPath(&ns_path)
+}
 
 static CACHED_REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
 static CACHED_REDUCED_TRANSPARENCY: AtomicBool = AtomicBool::new(false);
@@ -163,6 +169,7 @@ struct LibcTm {
     tm_zone: *mut std::ffi::c_char,
 }
 
+// SAFETY: Standard POSIX / Darwin `<time.h>` C signatures matching LP64 macOS ABI.
 unsafe extern "C" {
     fn time(tloc: *mut std::ffi::c_long) -> std::ffi::c_long;
     fn localtime_r(timep: *const std::ffi::c_long, result: *mut LibcTm) -> *mut LibcTm;

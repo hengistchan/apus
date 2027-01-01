@@ -22,7 +22,7 @@ fn main() -> ExitCode {
     {
         use nsh_platform_macos::{ActivationPolicy, AppOptions, AppSource, Limits, run_app};
 
-        let initial_settings = SharedSettings::load_default().get();
+        let initial_settings = SharedSettings::process_default().get();
         let options = AppOptions {
             app_id: "com.apus.app".to_string(),
             title: "Apus".to_string(),

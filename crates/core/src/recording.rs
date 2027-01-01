@@ -418,30 +418,56 @@ pub fn compute_gif_delta_patch_into(
     let row_bytes = w * 4;
     for y in 0..h {
         let row_off = y * row_bytes;
+        let prev_row = &prev[row_off..row_off + row_bytes];
+        let curr_row = &curr[row_off..row_bytes + row_off];
         // SIMD-accelerated exact row equality fast-path skips unchanged rows
         // (typically 70–95% of rows on desktop UI recordings) in nanoseconds.
-        if prev[row_off..row_off + row_bytes] == curr[row_off..row_off + row_bytes] {
+        if prev_row == curr_row {
             continue;
         }
-        for x in 0..w {
-            let i = row_off + x * 4;
-            if curr[i].abs_diff(prev[i]) > threshold
-                || curr[i + 1].abs_diff(prev[i + 1]) > threshold
-                || curr[i + 2].abs_diff(prev[i + 2]) > threshold
+        let (prev_px, _) = prev_row.as_chunks::<4>();
+        let (curr_px, _) = curr_row.as_chunks::<4>();
+        let mut first_changed: Option<usize> = None;
+        for (x, (p, c)) in prev_px.iter().zip(curr_px.iter()).enumerate() {
+            if c[0].abs_diff(p[0]) > threshold
+                || c[1].abs_diff(p[1]) > threshold
+                || c[2].abs_diff(p[2]) > threshold
             {
-                if x < min_x {
-                    min_x = x;
-                }
-                if x > max_x {
+                first_changed = Some(x);
+                break;
+            }
+        }
+        let Some(lx) = first_changed else {
+            continue;
+        };
+        if lx < min_x {
+            min_x = lx;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+        // Scan inward from the right edge down to `max_x.max(lx)` only when
+        // trailing pixels could actually widen `max_x`.
+        let right_bound = if max_x < w { max_x.max(lx) } else { lx };
+        if right_bound + 1 < w
+            && prev_row[(right_bound + 1) * 4..] != curr_row[(right_bound + 1) * 4..]
+        {
+            for x in (right_bound + 1..w).rev() {
+                let p = prev_px[x];
+                let c = curr_px[x];
+                if c[0].abs_diff(p[0]) > threshold
+                    || c[1].abs_diff(p[1]) > threshold
+                    || c[2].abs_diff(p[2]) > threshold
+                {
                     max_x = x;
-                }
-                if y < min_y {
-                    min_y = y;
-                }
-                if y > max_y {
-                    max_y = y;
+                    break;
                 }
             }
+        } else if lx > max_x {
+            max_x = lx;
         }
     }
 
@@ -451,20 +477,28 @@ pub fn compute_gif_delta_patch_into(
 
     let dirty_w = max_x - min_x + 1;
     let dirty_h = max_y - min_y + 1;
-    out_rgba.reserve(dirty_w * dirty_h * 4);
+    out_rgba.resize(dirty_w * dirty_h * 4, 0);
 
-    for y in min_y..=max_y {
-        let row_off = y * w * 4;
-        for x in min_x..=max_x {
-            let i = row_off + x * 4;
-            let changed = curr[i].abs_diff(prev[i]) > threshold
-                || curr[i + 1].abs_diff(prev[i + 1]) > threshold
-                || curr[i + 2].abs_diff(prev[i + 2]) > threshold;
-            if changed {
-                out_rgba.extend_from_slice(&[curr[i], curr[i + 1], curr[i + 2], 255]);
+    for (dy, dst_row) in out_rgba.chunks_exact_mut(dirty_w * 4).enumerate() {
+        let row_off = (min_y + dy) * w * 4 + min_x * 4;
+        let sub_bytes = dirty_w * 4;
+        let prev_sub = &prev[row_off..row_off + sub_bytes];
+        let curr_sub = &curr[row_off..row_off + sub_bytes];
+        for ((p, c), dst) in prev_sub
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(curr_sub.as_chunks::<4>().0.iter())
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let changed = c[0].abs_diff(p[0]) > threshold
+                || c[1].abs_diff(p[1]) > threshold
+                || c[2].abs_diff(p[2]) > threshold;
+            *dst = if changed {
+                [c[0], c[1], c[2], 255]
             } else {
-                out_rgba.extend_from_slice(&[0, 0, 0, 0]);
-            }
+                [0, 0, 0, 0]
+            };
         }
     }
 

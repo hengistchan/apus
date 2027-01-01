@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,6 +33,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - name: Install Rust toolchain & target
         run: |
@@ -110,18 +112,19 @@ jobs:
             -format UDZO \
             "${DIST_DIR}/${DMG_NAME}"
 
-          # 3. Ed25519-sign the updater ZIP (<zip>.sig, hex) for in-app updates
+          # 3. Ed25519-sign and cryptographically verify the updater ZIP (<zip>.sig, hex)
           if [ -z "${APUS_UPDATE_PRIVATE_KEY:-}" ]; then
             echo "::error::APUS_UPDATE_PRIVATE_KEY secret is required to sign release updates."
             exit 1
           fi
-          cargo run -q --release -p apus-platform --example update_sign -- sign "${DIST_DIR}/${ZIP_NAME}"
+          cargo run -q --locked -p apus-platform --example update_sign -- sign "${DIST_DIR}/${ZIP_NAME}"
+          cargo run -q --locked -p apus-platform --example update_sign -- verify "${DIST_DIR}/${ZIP_NAME}"
 
           # 4. Stable, version-less aliases for the website's permanent download links
           cp "${DIST_DIR}/${DMG_NAME}" "${DIST_DIR}/Apus-macos-${ARCH}.dmg"
 
-          # 5. Generate per-arch SHA256 checksums
-          (cd "$DIST_DIR" && shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > "SHA256SUMS-${ARCH}.txt")
+          # 5. Generate per-arch SHA256 checksums covering every published asset
+          (cd "$DIST_DIR" && shasum -a 256 "${DMG_NAME}" "Apus-macos-${ARCH}.dmg" "${ZIP_NAME}" "${ZIP_NAME}.sig" > "SHA256SUMS-${ARCH}.txt")
           ls -lh "$DIST_DIR"
 
       - name: Upload build artifacts
@@ -134,6 +137,8 @@ jobs:
     name: Publish GitHub Release
     needs: build-macos
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -206,7 +211,7 @@ jobs:
           mkdir -p verify && cd verify
           curl -fsSL -o SHA256SUMS.txt "${BASE}/SHA256SUMS.txt"
           for ARCH in arm64 x64; do
-            for EXT in dmg zip; do
+            for EXT in dmg zip zip.sig; do
               NAME="Apus-${TAG}-macos-${ARCH}.${EXT}"
               curl -fsSL --retry 5 --retry-delay 5 -o "$NAME" "${BASE}/${NAME}"
               EXPECTED="$(awk -v f="$NAME" '$2 == f { print $1; exit }' SHA256SUMS.txt)"
@@ -216,10 +221,11 @@ jobs:
                 exit 1
               fi
             done
-            # Updater signature must be published and be 64 bytes of hex.
-            SIG="$(curl -fsSL "${BASE}/Apus-${TAG}-macos-${ARCH}.zip.sig" || true)"
-            if ! echo "$SIG" | grep -Eq '^[0-9a-f]{128}$'; then
-              echo "::error::Updater signature missing or malformed for ${ARCH}."
+            # Updater signature must match the build-verified 64-byte hex signature.
+            SIG="$(tr -d '[:space:]' < "Apus-${TAG}-macos-${ARCH}.zip.sig")"
+            EXPECTED_SIG="$(tr -d '[:space:]' < "../release-assets/Apus-${TAG}-macos-${ARCH}.zip.sig")"
+            if ! echo "$SIG" | grep -Eq '^[0-9a-f]{128}$' || [ "$SIG" != "$EXPECTED_SIG" ]; then
+              echo "::error::Updater signature missing, malformed, or mismatched for ${ARCH}."
               exit 1
             fi
             # Permanent version-less download link must resolve for stable releases.

@@ -151,18 +151,6 @@ pub struct RecordingRequest {
     pub exclude_pid: Option<i32>,
 }
 
-/// A single decoded RGBA8 preview frame with display duration for the
-/// post-recording preview player.
-#[derive(Debug, Clone)]
-pub struct PreviewFrame {
-    /// Physical pixel dimensions of this preview frame.
-    pub size: PhysicalSize,
-    /// Tightly packed RGBA8 pixel data.
-    pub rgba: Vec<u8>,
-    /// How long to display this frame before advancing (milliseconds).
-    pub delay_ms: u64,
-}
-
 /// Handle to an active in-progress screen recording session.
 pub trait ActiveRecording: Send {
     /// Stops recording, flushes the output file to disk, and returns its path.
@@ -256,6 +244,13 @@ pub struct BarcodeDetection {
     pub normalized_bounds: LogicalRect,
 }
 
+/// Combined outcome of running text recognition and QR/barcode detection on a
+/// single RGBA8 buffer.
+pub type CombinedOcrResult = (
+    Result<Vec<OcrBlock>, PlatformError>,
+    Result<Vec<BarcodeDetection>, PlatformError>,
+);
+
 /// Offline OCR engine (e.g. Apple Vision `VNRecognizeTextRequest` on macOS).
 pub trait OcrEngine: Send + Sync {
     /// Recognizes text in an RGBA8 image buffer.
@@ -272,6 +267,21 @@ pub trait OcrEngine: Send + Sync {
         _size: PhysicalSize,
     ) -> Result<Vec<BarcodeDetection>, PlatformError> {
         Ok(Vec::new())
+    }
+
+    /// Recognizes text and detects QR/barcodes in a single pass over `rgba`.
+    ///
+    /// Backends override this to transmit `rgba` once over worker IPC and share
+    /// image decoding / neural feature pyramids across both requests.
+    fn recognize_and_detect_barcodes_rgba(
+        &self,
+        rgba: &[u8],
+        size: PhysicalSize,
+    ) -> CombinedOcrResult {
+        (
+            self.recognize_rgba(rgba, size),
+            self.detect_barcodes_rgba(rgba, size),
+        )
     }
 
     /// Optionally prewarms neural OCR models/lexicons in the background at

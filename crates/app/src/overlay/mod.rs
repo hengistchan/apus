@@ -4,7 +4,7 @@
 //!
 //! ## Module Contract
 //! - Entrypoint: [`overlay_host`] mounted once inside [`crate::ApusApp`].
-//! - Subscribes to [`AppBridge::overlay_session`] and spawns one borderless
+//! - Subscribes to [`AppBridge::overlay_session_signal`] and spawns one borderless
 //!   `WindowKind::Overlay` window per captured display (`WindowLevel::AboveDock`,
 //!   `Workspaces::All`, `transparent: true`, `shadow: false`, `activate: false`,
 //!   `focusable: true`, `WindowPointerEvents::Auto`).
@@ -31,12 +31,14 @@ use nsh_core::keymap::When;
 use nsh_core::prelude::{
     AnyElement, ContextMenuEvent, Interactive, IntoElement, KeyCapture, KeyEvent, KeyOptions,
     KeyScope, MouseEvent, Owner, ParentElement, PointerEvents, PressEvent, ResizeMode,
-    ResponderEvent, Styled, TouchClaim, canvas as nsh_canvas, each, effect, image, on_key,
-    on_key_with, point, px, signal, size, view, when,
+    ResponderEvent, Styled, TouchClaim, canvas as nsh_canvas, computed, each, effect, image,
+    on_key, on_key_with, point, px, signal, size, view, when,
 };
 
 use self::barcode_pill::overlay_barcode_pill;
+#[cfg(test)]
 use self::canvas::paint_overlay;
+use self::canvas::{CanvasSessionView, paint_overlay_with_session};
 use self::state::OverlayController;
 use self::text_edit::inline_text_editor;
 use self::toast::overlay_toast;
@@ -44,7 +46,7 @@ use self::toolbar::overlay_toolbar;
 use crate::bridge::AppBridge;
 
 /// Reactive host rendering one borderless NSH `WindowKind::Overlay` per display
-/// whenever [`AppBridge::overlay_session`] is active.
+/// whenever [`AppBridge::overlay_session_signal`] is active.
 pub fn overlay_host(bridge: AppBridge) -> AnyElement {
     let session_sig = bridge.overlay_session_signal();
     let bridge_for_esc = bridge.clone();
@@ -272,6 +274,8 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
     }
     .size(size(px(logical_w), px(logical_h)));
 
+    let session_for_canvas = ctrl.session;
+    let canvas_session = computed(move || session_for_canvas.with(CanvasSessionView::from_session));
     let ctrl_paint = ctrl.clone();
     let ctrl_cursor = ctrl.clone();
     let ctrl_move = ctrl.clone();
@@ -340,7 +344,7 @@ fn overlay_display_content_inner(ctrl: OverlayController, focus_on_open: bool) -
             ctrl_ctx.on_right_click();
         })
         .child(
-            nsh_canvas(move || paint_overlay(&ctrl_paint))
+            nsh_canvas(move || paint_overlay_with_session(&ctrl_paint, canvas_session.get()))
                 .w(px(logical_w))
                 .h(px(logical_h))
                 .pointer_events(PointerEvents::None),

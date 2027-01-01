@@ -67,7 +67,7 @@ pub fn prepare_process_runtime() {
         return;
     }
     apus_platform::enable_vision_worker_subprocess();
-    let initial_settings = SharedSettings::load_default().get();
+    let initial_settings = SharedSettings::process_default().get();
     let guard = diagnostics::init(initial_settings.diagnostics_enabled);
     let _ = DIAGNOSTICS_GUARD.set(guard);
     std::thread::spawn(cleanup_stale_recording_temp_files);

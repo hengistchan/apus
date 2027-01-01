@@ -14,7 +14,7 @@ use crate::i18n::strings;
 use crate::ui::{rgba_preview_src, spawn_if_live};
 
 /// Reactive state shared between the Scroll Guide border, Scroll HUD, and
-/// action handlers for a single [`ScrollSession`].
+/// action handlers for a single [`crate::bridge::ScrollSession`].
 #[derive(Clone)]
 pub struct ScrollHudState {
     /// Window-root NSH [`Owner`] so export tasks survive HUD `dynamic` reruns.

@@ -23,15 +23,11 @@ pub fn resolve_language(pref: LanguagePreference) -> ResolvedLanguage {
 pub struct Strings {
     // Preferences window
     pub prefs_window_title: &'static str,
-    pub prefs_subtitle: &'static str,
     pub nav_general: &'static str,
     pub nav_toolbar: &'static str,
     pub nav_permissions: &'static str,
     pub nav_shortcuts: &'static str,
-    pub nav_general_desc: &'static str,
     pub nav_toolbar_desc: &'static str,
-    pub nav_permissions_desc: &'static str,
-    pub nav_shortcuts_desc: &'static str,
     pub btn_reset_default: &'static str,
     pub capture_shortcut: &'static str,
     pub capture_shortcut_desc: &'static str,
@@ -41,7 +37,6 @@ pub struct Strings {
     pub appearance_desc: &'static str,
     pub language: &'static str,
     pub language_desc: &'static str,
-    pub version_label: &'static str,
     pub colon: &'static str,
     pub btn_choose_dir: &'static str,
     pub status_up_to_date: &'static str,
@@ -87,8 +82,6 @@ pub struct Strings {
 
     // Inline overlay toolbar & toasts
     pub tb_ocr: &'static str,
-    pub tb_pin: &'static str,
-    pub tb_save: &'static str,
     pub tb_copy: &'static str,
     pub tb_copy_text: &'static str,
     pub tb_mosaic_pixel: &'static str,
@@ -133,7 +126,6 @@ pub struct Strings {
     pub pin_reset_transform: &'static str,
     pub tray_fix_pins: &'static str,
     pub tray_pin_clipboard: &'static str,
-    pub toast_pins_recovered: &'static str,
 
     // Screen Recording
     pub record_shortcut: &'static str,
@@ -153,7 +145,6 @@ pub struct Strings {
     pub rec_open_player: &'static str,
     pub rec_discard: &'static str,
     pub rec_discard_confirm_title: &'static str,
-    pub rec_discard_confirm_body: &'static str,
     pub rec_discard_confirm_cancel: &'static str,
     pub rec_copy_file: &'static str,
     pub rec_save_local: &'static str,
@@ -240,8 +231,6 @@ pub struct Strings {
 
     // Notifications
     pub notify_title: &'static str,
-    pub notify_pin_clipboard_image_unsupported: &'static str,
-    pub notify_pin_clipboard_text_unsupported: &'static str,
     pub notify_clipboard_empty: &'static str,
     pub notify_recent_missing: &'static str,
     pub notify_capture_failed: &'static str,
@@ -276,15 +265,11 @@ pub struct Strings {
 
 const EN: Strings = Strings {
     prefs_window_title: "Apus Preferences",
-    prefs_subtitle: "Fast desktop screenshot & OCR",
     nav_general: "General",
     nav_toolbar: "Toolbar",
     nav_permissions: "Permissions",
     nav_shortcuts: "Shortcuts",
-    nav_general_desc: "Capture shortcut, save destination, theme, and language",
     nav_toolbar_desc: "Show, hide, and reorder inline annotation tools",
-    nav_permissions_desc: "Progressive macOS privacy permissions & Smart Snap",
-    nav_shortcuts_desc: "Keyboard and mouse gestures for Overlay and Smart Pin",
     btn_reset_default: "Reset default",
     capture_shortcut: "Capture shortcut",
     capture_shortcut_desc: "Global hotkey to freeze all active displays",
@@ -294,7 +279,6 @@ const EN: Strings = Strings {
     appearance_desc: "Theme for toolbars, preview, and Preferences",
     language: "Language",
     language_desc: "Display language (System follows macOS)",
-    version_label: "Version",
     colon: ":",
     btn_choose_dir: "Choose…",
     status_up_to_date: "Up to date",
@@ -339,8 +323,6 @@ const EN: Strings = Strings {
     note_ax_prompted: "Opened System Settings → Accessibility (re-toggle if rebuilt)",
 
     tb_ocr: "OCR",
-    tb_pin: "Pin",
-    tb_save: "Save",
     tb_copy: "Copy",
     tb_copy_text: "Copy text",
     tb_mosaic_pixel: "Pixel",
@@ -384,7 +366,6 @@ const EN: Strings = Strings {
     pin_reset_transform: "Reset 100%",
     tray_fix_pins: "Fix Unresponsive Pins",
     tray_pin_clipboard: "Pin Clipboard",
-    toast_pins_recovered: "Recovered unresponsive pins",
 
     record_shortcut: "Record shortcut",
     record_shortcut_desc: "Global hotkey to start screen recording",
@@ -403,7 +384,6 @@ const EN: Strings = Strings {
     rec_open_player: "Open in player",
     rec_discard: "Discard",
     rec_discard_confirm_title: "Discard this recording?",
-    rec_discard_confirm_body: "The unsaved recording will be deleted.",
     rec_discard_confirm_cancel: "Keep",
     rec_copy_file: "Copy to clipboard",
     rec_save_local: "Save to disk",
@@ -488,8 +468,6 @@ const EN: Strings = Strings {
     barcode_dismiss_tip: "Dismiss barcode",
 
     notify_title: "Apus",
-    notify_pin_clipboard_image_unsupported: "Pinning images directly from the clipboard is not available yet.",
-    notify_pin_clipboard_text_unsupported: "Pinning text directly from the clipboard is not available yet.",
     notify_clipboard_empty: "Clipboard is empty.",
     notify_recent_missing: "File no longer exists and was removed from Recent Captures.",
     notify_capture_failed: "Could not capture the screen. Try again.",
@@ -521,15 +499,11 @@ const EN: Strings = Strings {
 
 const ZH_CN: Strings = Strings {
     prefs_window_title: "Apus 偏好设置",
-    prefs_subtitle: "极速原生截图、OCR 与悬浮贴图",
     nav_general: "通用",
     nav_toolbar: "工具栏",
     nav_permissions: "权限与吸附",
     nav_shortcuts: "快捷键",
-    nav_general_desc: "全局截图快捷键、保存路径、外观主题与语言",
     nav_toolbar_desc: "自定义内联标注工具栏的显示、隐藏与排列顺序",
-    nav_permissions_desc: "渐进式 macOS 隐私权限与智能吸附配置",
-    nav_shortcuts_desc: "截图遮罩层与悬浮贴图的快捷操作一览",
     btn_reset_default: "恢复默认",
     capture_shortcut: "截图快捷键",
     capture_shortcut_desc: "全局触发并冻结当前所有显示器画面",
@@ -539,7 +513,6 @@ const ZH_CN: Strings = Strings {
     appearance_desc: "工具栏、预览与偏好设置的外观风格",
     language: "界面语言",
     language_desc: "默认跟随 macOS 系统首选语言",
-    version_label: "版本",
     colon: "：",
     btn_choose_dir: "选择…",
     status_up_to_date: "已更新",
@@ -584,8 +557,6 @@ const ZH_CN: Strings = Strings {
     note_ax_prompted: "已打开「系统设置 → 辅助功能」（重新编译后需重新勾选并点击刷新）",
 
     tb_ocr: "OCR",
-    tb_pin: "贴图",
-    tb_save: "保存",
     tb_copy: "复制",
     tb_copy_text: "复制文字",
     tb_mosaic_pixel: "像素",
@@ -629,7 +600,6 @@ const ZH_CN: Strings = Strings {
     pin_reset_transform: "重置 100%",
     tray_fix_pins: "修复无响应贴图",
     tray_pin_clipboard: "贴出剪贴板",
-    toast_pins_recovered: "已修复无响应贴图",
 
     record_shortcut: "录屏快捷键",
     record_shortcut_desc: "随时唤起区域/窗口录屏的全局快捷键",
@@ -648,7 +618,6 @@ const ZH_CN: Strings = Strings {
     rec_open_player: "用播放器打开",
     rec_discard: "丢弃",
     rec_discard_confirm_title: "要丢弃这段录制吗？",
-    rec_discard_confirm_body: "未保存的录制将被删除。",
     rec_discard_confirm_cancel: "保留",
     rec_copy_file: "复制到剪贴板",
     rec_save_local: "保存到本地",
@@ -733,8 +702,6 @@ const ZH_CN: Strings = Strings {
     barcode_dismiss_tip: "关闭二维码",
 
     notify_title: "Apus",
-    notify_pin_clipboard_image_unsupported: "暂不支持直接从剪贴板贴图。",
-    notify_pin_clipboard_text_unsupported: "暂不支持直接从剪贴板贴入文字。",
     notify_clipboard_empty: "剪贴板为空。",
     notify_recent_missing: "文件已不存在，已从最近截图中移除。",
     notify_capture_failed: "无法截取屏幕，请重试。",
@@ -811,24 +778,6 @@ impl Strings {
             CaptureColorProfile::Srgb => self.color_profile_srgb,
             CaptureColorProfile::DisplayP3 => self.color_profile_p3,
         }
-    }
-}
-
-/// Formats localized `"Copy (N)"` button text.
-#[must_use]
-pub fn fmt_copy_count(lang: ResolvedLanguage, count: usize) -> String {
-    match lang {
-        ResolvedLanguage::En => format!("Copy ({count})"),
-        ResolvedLanguage::ZhCn => format!("复制 ({count})"),
-    }
-}
-
-/// Formats localized `"N text blocks — drag to select, ⌘C to copy"`.
-#[must_use]
-pub fn fmt_ocr_ready(lang: ResolvedLanguage, count: usize) -> String {
-    match lang {
-        ResolvedLanguage::En => format!("{count} text blocks — drag to select, ⌘C to copy"),
-        ResolvedLanguage::ZhCn => format!("识别到 {count} 处文字 — 拖拽选字，⌘C 复制"),
     }
 }
 
@@ -1003,18 +952,14 @@ impl Strings {
 mod tests {
     use super::*;
 
-    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 159] {
+    fn all_entries(s: &'static Strings) -> [(&'static str, &'static str); 150] {
         [
             ("prefs_window_title", s.prefs_window_title),
-            ("prefs_subtitle", s.prefs_subtitle),
             ("nav_general", s.nav_general),
             ("nav_toolbar", s.nav_toolbar),
             ("nav_permissions", s.nav_permissions),
             ("nav_shortcuts", s.nav_shortcuts),
-            ("nav_general_desc", s.nav_general_desc),
             ("nav_toolbar_desc", s.nav_toolbar_desc),
-            ("nav_permissions_desc", s.nav_permissions_desc),
-            ("nav_shortcuts_desc", s.nav_shortcuts_desc),
             ("btn_reset_default", s.btn_reset_default),
             ("capture_shortcut", s.capture_shortcut),
             ("capture_shortcut_desc", s.capture_shortcut_desc),
@@ -1024,7 +969,6 @@ mod tests {
             ("appearance_desc", s.appearance_desc),
             ("language", s.language),
             ("language_desc", s.language_desc),
-            ("version_label", s.version_label),
             ("colon", s.colon),
             ("btn_choose_dir", s.btn_choose_dir),
             ("status_up_to_date", s.status_up_to_date),
@@ -1068,8 +1012,6 @@ mod tests {
             ("note_ui_snap_off", s.note_ui_snap_off),
             ("note_ax_prompted", s.note_ax_prompted),
             ("tb_ocr", s.tb_ocr),
-            ("tb_pin", s.tb_pin),
-            ("tb_save", s.tb_save),
             ("tb_copy", s.tb_copy),
             ("tb_copy_text", s.tb_copy_text),
             ("tb_mosaic_pixel", s.tb_mosaic_pixel),
@@ -1112,7 +1054,6 @@ mod tests {
             ("pin_reset_transform", s.pin_reset_transform),
             ("tray_fix_pins", s.tray_fix_pins),
             ("tray_pin_clipboard", s.tray_pin_clipboard),
-            ("toast_pins_recovered", s.toast_pins_recovered),
             ("record_shortcut", s.record_shortcut),
             ("record_shortcut_desc", s.record_shortcut_desc),
             ("rec_start", s.rec_start),
@@ -1130,7 +1071,6 @@ mod tests {
             ("rec_open_player", s.rec_open_player),
             ("rec_discard", s.rec_discard),
             ("rec_discard_confirm_title", s.rec_discard_confirm_title),
-            ("rec_discard_confirm_body", s.rec_discard_confirm_body),
             ("rec_discard_confirm_cancel", s.rec_discard_confirm_cancel),
             ("rec_copy_file", s.rec_copy_file),
             ("rec_save_local", s.rec_save_local),
@@ -1225,14 +1165,6 @@ mod tests {
                 ("pin_qr_open_failed", catalog.pin_qr_open_failed),
                 ("barcode_dismiss_tip", catalog.barcode_dismiss_tip),
                 ("notify_title", catalog.notify_title),
-                (
-                    "notify_pin_clipboard_image_unsupported",
-                    catalog.notify_pin_clipboard_image_unsupported,
-                ),
-                (
-                    "notify_pin_clipboard_text_unsupported",
-                    catalog.notify_pin_clipboard_text_unsupported,
-                ),
                 ("notify_clipboard_empty", catalog.notify_clipboard_empty),
                 ("notify_recent_missing", catalog.notify_recent_missing),
                 ("notify_capture_failed", catalog.notify_capture_failed),

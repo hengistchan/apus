@@ -8,6 +8,7 @@ use objc2_foundation::NSError;
 use crate::error::PlatformError;
 use crate::traits::LaunchAtLoginProvider;
 
+// SAFETY: Empty extern block linking Apple's `ServiceManagement.framework` for `SMAppService`.
 #[link(name = "ServiceManagement", kind = "framework")]
 unsafe extern "C" {}
 

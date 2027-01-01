@@ -37,7 +37,7 @@ pub const COLOR_PALETTE: &[RgbaColor] = &[
 ];
 
 pub use super::color::{ColorFormat, format_hsl, frame_to_rgba_arc};
-pub use super::pointer::{finalize_draft_shape, normalize_signed_rect, resize_handle_cursor};
+pub use super::pointer::{finalize_draft_shape, resize_handle_cursor};
 
 /// Visual severity for a floating overlay toast notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

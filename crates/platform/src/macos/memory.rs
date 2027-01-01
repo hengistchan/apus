@@ -52,6 +52,7 @@ struct TaskVmInfoRev1 {
     phys_footprint: u64,
 }
 
+// SAFETY: Darwin `libsystem_malloc` and Mach `task_info` C ABI declarations on macOS.
 unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
     static mach_task_self_: u32;
@@ -100,7 +101,7 @@ pub fn reclaim_idle_memory() {
     );
 }
 
-/// Schedules a debounced [`reclaim_idle_memory`] call after [`RELIEF_DELAY`].
+/// Schedules a debounced [`reclaim_idle_memory`] call after `RELIEF_DELAY` (1.2 s).
 ///
 /// Repeated calls within the debounce window coalesce into a single reclamation
 /// pass and spawn at most one short-lived worker thread (zero idle threads).

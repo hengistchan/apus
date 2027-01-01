@@ -196,7 +196,7 @@ fn bench_gif_quant_pipeline(c: &mut Criterion) {
     group.bench_function("map_rgba_keyframe_cold_lut", |b| {
         b.iter_batched(
             || base_quant.clone(),
-            |mut quant| quant.map_rgba(black_box(&frames[0]), w, h),
+            |quant| quant.map_rgba(black_box(&frames[0]), w, h),
             criterion::BatchSize::LargeInput,
         );
     });
@@ -222,21 +222,17 @@ fn bench_gif_quant_pipeline(c: &mut Criterion) {
     let patches: Vec<_> = (1..frames.len())
         .filter_map(|i| compute_gif_delta_patch(&frames[i - 1], &frames[i], 1280, 720, 2))
         .collect();
-    let mut warmed_quant = base_quant.clone();
+    let warmed_quant = base_quant.clone();
     let _ = warmed_quant.map_rgba(&frames[0], w, h);
 
     group.bench_function("map_rgba_29_patches_warm_lut", |b| {
-        b.iter_batched(
-            || warmed_quant.clone(),
-            |mut quant| {
-                let mut out = Vec::with_capacity(patches.len());
-                for p in &patches {
-                    out.push(quant.map_rgba(black_box(&p.rgba), p.width, p.height));
-                }
-                out
-            },
-            criterion::BatchSize::LargeInput,
-        );
+        b.iter(|| {
+            let mut out = Vec::with_capacity(patches.len());
+            for p in &patches {
+                out.push(warmed_quant.map_rgba(black_box(&p.rgba), p.width, p.height));
+            }
+            out
+        });
     });
 
     group.bench_function("full_2pass_pipeline_30f", |b| {
@@ -245,7 +241,7 @@ fn bench_gif_quant_pipeline(c: &mut Criterion) {
             for frame in &frames {
                 local_acc.add_frame_sampled(black_box(frame), 4);
             }
-            let mut quant = local_acc.build_quantizer();
+            let quant = local_acc.build_quantizer();
             let mut encoded = Vec::with_capacity(frames.len());
             encoded.push(quant.map_rgba(black_box(&frames[0]), w, h));
             for i in 1..frames.len() {
