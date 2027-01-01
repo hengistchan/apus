@@ -9,7 +9,7 @@
 基于 **Rust** 与 **Native Shell (NSH)** 打造的开源、原生极速桌面截图与录屏应用。<br/>
 为 **macOS 15+** 深度打磨，架构上已为 Windows / Linux 跨平台后端与未来 TSX 扩展做好准备。
 
-[![Version](https://img.shields.io/badge/version-v0.2.3-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
+[![Version](https://img.shields.io/badge/version-v0.2.4-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181b.svg?style=flat-square&logo=apple&logoColor=white)](#快速上手)
 [![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.11-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#架构概览)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6.svg?style=flat-square)](./LICENSE-MIT)
@@ -67,7 +67,7 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 - **极简悬浮条、时间轴裁剪 & 录后即时预览**：录制中在选区外显示时长、**暂停/继续**、实时**麦克风电平**、可选**倒计时**与停止（`■`）胶囊；停止后弹出原生预览窗，支持流式首帧秒开、**首尾裁剪手柄**（MP4 无损秒裁 / GIF 帧区间裁剪）、**用播放器打开**、**保存（`⌘S`）**、**复制（`⌘C`）**或**放弃**（删除未保存录制前会先确认）。
 
 <div align="center">
-  <img src="./docs/assets/recording-preview.png" alt="Apus v0.2.3 录屏预览与时间轴裁剪" width="760" />
+  <img src="./docs/assets/recording-preview.png" alt="Apus v0.2.4 录屏预览与时间轴裁剪" width="760" />
 </div>
 
 ### 🎯 瞬时多屏冻结与智能吸附
@@ -109,20 +109,20 @@ Apus 安静常驻在菜单栏，**不占 Dock 图标**。按下快捷键即可�
 - **极简交互**：右键或悬停 `⋯` 展开微工具栏，双击或 `Esc` 关闭。
 
 <div align="center">
-  <img src="./docs/assets/smart-pin.png" alt="Apus v0.2.3 悬浮贴图" width="460" />
+  <img src="./docs/assets/smart-pin.png" alt="Apus v0.2.4 悬浮贴图" width="460" />
 </div>
 
 ### ⚙️ macOS 原生偏好设置
 双语（简体中文 / English）原生偏好设置窗口，支持深浅色主题、全局快捷键热切换、工具栏自定义、sRGB / Display P3 色彩配置、保存目录选择、**登录时启动**、**应用内检查更新**与渐进式权限管理。
 
 <div align="center">
-  <img src="./docs/assets/preferences-general.png" alt="Apus v0.2.3 偏好设置" width="520" />
+  <img src="./docs/assets/preferences-general.png" alt="Apus v0.2.4 偏好设置" width="520" />
 </div>
 
 ### ⚡ 轻量克制的内存设计
 Apus 内置 4 层内存回收闭环，避免重操作后常驻内存虚高：
-1. **启动期预算上限**：全局 NSH 图片缓存上限收紧至 `64 MiB`（默认 `256 MiB`），录屏预览解码预算上限 `40 MiB`（宽上限 `960px`），GIF 导出按需触发（不做打开预览后的投机性预烘焙）。
-2. **独立 OCR 子进程**：Apple Vision 运行在 `--vision-worker` 子进程中，空闲 25 秒自动退出，避免 50–140 MB 模型权重常驻主进程。
+1. **缓存预算上限与零预解码**：全局 NSH 图片缓存上限收紧至 `64 MiB`（默认 `256 MiB`），录屏预览采用原生硬件 `<video>` 流式回放（零全帧 RGBA 预解码缓存），GIF 导出按需触发。
+2. **独立单次上传 OCR 子进程**：Apple Vision 文本与二维码合并为单次 IPC 上传，在 `--vision-worker` 子进程中执行，空闲 25 秒自动退出，避免 50–140 MB 模型权重常驻主进程。
 3. **关闭即清缓冲与框架缓存**：关闭 Overlay / Pin / Scroll / 录屏预览时立即释放像素缓冲，并显式调用 `nsh_core::image::budget().clear()`。
 4. **macOS 系统页归还**：防抖 550ms 后调用 `malloc_zone_pressure_relief(NULL, 0)` 将已释放脏页归还给系统。
 
@@ -202,7 +202,7 @@ Apus 保持严格的单向 Crate 依赖边界，确保核心领域逻辑零 OS/U
 nsh.json        # NSH v0.11.0 应用清单（overlay/screenSaver 窗口层级、菜单栏 Accessory 策略与 TSX 扩展入口）
 crates/
 ├── core/       # 纯 Rust 领域逻辑（坐标换算、智能吸附、标注与模糊、滚动拼接、GIF 量化、fMP4 box 工具）
-├── platform/   # 跨平台 Trait 与 macOS 15+ 后端（ScreenCaptureKit、AVAssetWriter fMP4、AVPlayer 预览、Vision 子进程、objc2）
+├── platform/   # 跨平台 Trait 与 macOS 15+ 后端（ScreenCaptureKit、AVAssetWriter fMP4、CoreImage GPU 滤镜、Vision v3 子进程、objc2）
 └── app/        # NSH v0.11.0 纯 Rust 视图（overlay / pin / scroll / recording/preview / settings）、AppBridge 与 nsh-testing 测试
 scripts/        # macOS 打包、签名、图标生成与 E2E 验证脚本
 ```

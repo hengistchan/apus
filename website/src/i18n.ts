@@ -101,9 +101,9 @@ export const BREW_COMMAND =
 
 export const REPO_URL = 'https://github.com/hengistchan/apus';
 export const RELEASE_ARM_URL =
-  'https://github.com/hengistchan/apus/releases/download/v0.2.3/Apus-v0.2.3-macos-arm64.dmg';
+  'https://github.com/hengistchan/apus/releases/download/v0.2.4/Apus-v0.2.4-macos-arm64.dmg';
 export const RELEASE_INTEL_URL =
-  'https://github.com/hengistchan/apus/releases/download/v0.2.3/Apus-v0.2.3-macos-x64.dmg';
+  'https://github.com/hengistchan/apus/releases/download/v0.2.4/Apus-v0.2.4-macos-x64.dmg';
 
 export const COPY: Record<Locale, Copy> = {
   en: {
@@ -117,7 +117,7 @@ export const COPY: Record<Locale, Copy> = {
       github: 'GitHub',
     },
     hero: {
-      pill: 'v0.2.3 · macOS 15+ · Rust & NSH v0.11.0',
+      pill: 'v0.2.4 · macOS 15+ · Rust & NSH v0.11.0',
       title: 'Capture at Retina speed.',
       titleAccent: 'Record at 120fps.',
       subtitle:
@@ -159,7 +159,7 @@ export const COPY: Record<Locale, Copy> = {
           caption:
             'SCStream + AVAssetWriter fragmented MP4 recording with 10s periodic fragments, SCStreamDelegate error capture, drop telemetry, and inline trim handles.',
           image: './assets/recording-preview.png',
-          alt: 'Apus v0.2.3 recording preview and trim window',
+          alt: 'Apus v0.2.4 recording preview and trim window',
         },
         pin: {
           label: 'Smart Pin',
@@ -167,7 +167,7 @@ export const COPY: Record<Locale, Copy> = {
           caption:
             'Borderless, cursor-anchored floating pin windows running at 120fps across Spaces with scroll-to-scale, opacity control, and direct text selection.',
           image: './assets/smart-pin.png',
-          alt: 'Apus v0.2.3 floating Smart Pin window',
+          alt: 'Apus v0.2.4 floating Smart Pin window',
         },
       },
     },
@@ -196,7 +196,7 @@ export const COPY: Record<Locale, Copy> = {
     bento: {
       eyebrow: 'Feature Showcase',
       title: 'Built for people who live in macOS.',
-      subtitle: 'Real v0.2.3 captures — no mockups, no heavy standalone image editor window.',
+      subtitle: 'Real v0.2.4 captures — no mockups, no heavy standalone image editor window.',
       cards: {
         recording: {
           title: 'SCStream + AVAssetWriter fMP4 Recording',
@@ -242,14 +242,14 @@ export const COPY: Record<Locale, Copy> = {
           desc: 'Capped down from 256 MiB with explicit budget().clear() whenever overlay, preview, or pin windows close.',
         },
         {
-          metric: '40 MiB',
-          title: 'Recording Preview Decode Cap',
-          desc: 'Bounded AVAssetReader frame decoding keeps scrubbing smooth without runaway RAM spikes on 4K/5K clips.',
+          metric: '0 MiB',
+          title: 'Streaming Video Preview',
+          desc: 'Native hardware <video> streaming playback and on-demand GIF export avoid eager RGBA frame caches on 4K/5K clips.',
         },
         {
           metric: '25s Idle',
           title: 'Isolated --vision-worker',
-          desc: 'Apple Vision OCR runs in a separate helper subprocess that exits cleanly after 25 seconds of inactivity.',
+          desc: 'Single-upload Apple Vision OCR + barcode worker runs in a helper subprocess that exits cleanly after 25s idle.',
         },
         {
           metric: '550 ms',
@@ -317,14 +317,14 @@ export const COPY: Record<Locale, Copy> = {
     },
     cta: {
       title: 'Ready for faster captures?',
-      subtitle: 'Install Apus v0.2.3 with Homebrew or grab the signed macOS 15+ DMG directly.',
+      subtitle: 'Install Apus v0.2.4 with Homebrew or grab the signed macOS 15+ DMG directly.',
       brewLabel: 'Homebrew Cask',
       dmgArm: 'Apple Silicon DMG (arm64)',
       dmgIntel: 'Intel DMG (x86_64)',
       permTitle: 'Progressive Authorization',
       permDesc:
         'Screen Recording is requested only on first capture, while Accessibility and Microphone are strictly opt-in. Starting with v0.1.3, releases use a persistent signing certificate so macOS preserves permissions across future updates, with one-click reset & live status refresh in Settings.',
-      footerNote: 'Apus v0.2.3 · Dual-licensed under MIT OR Apache-2.0 · Built with Rust & NSH v0.11.0',
+      footerNote: 'Apus v0.2.4 · Dual-licensed under MIT OR Apache-2.0 · Built with Rust & NSH v0.11.0',
     },
   },
   zh: {
@@ -338,7 +338,7 @@ export const COPY: Record<Locale, Copy> = {
       github: 'GitHub',
     },
     hero: {
-      pill: 'v0.2.3 · macOS 15+ · Rust & NSH v0.11.0',
+      pill: 'v0.2.4 · macOS 15+ · Rust & NSH v0.11.0',
       title: 'Retina 级瞬时截图，',
       titleAccent: '120fps 流畅录屏。',
       subtitle:
@@ -380,7 +380,7 @@ export const COPY: Record<Locale, Copy> = {
           caption:
             '基于 SCStream + AVAssetWriter 的 fMP4 录制，每 10 秒定期写入防崩溃分片，支持 SCStreamDelegate 错误捕获、丢帧遥测与内联裁剪。',
           image: './assets/recording-preview.png',
-          alt: 'Apus v0.2.3 录屏预览与裁剪窗口',
+          alt: 'Apus v0.2.4 录屏预览与裁剪窗口',
         },
         pin: {
           label: '智能贴图',
@@ -388,7 +388,7 @@ export const COPY: Record<Locale, Copy> = {
           caption:
             '无边框、光标锚定的 120fps 悬浮贴图窗口，跨 Space 置顶，支持滚轮缩放、透明度调节与直接文字提取。',
           image: './assets/smart-pin.png',
-          alt: 'Apus v0.2.3 悬浮智能贴图窗口',
+          alt: 'Apus v0.2.4 悬浮智能贴图窗口',
         },
       },
     },
@@ -417,7 +417,7 @@ export const COPY: Record<Locale, Copy> = {
     bento: {
       eyebrow: '核心特性',
       title: '为重度 macOS 用户而生。',
-      subtitle: '全部来自 v0.2.3 真实截图 — 没有臃肿的独立图像编辑器窗口。',
+      subtitle: '全部来自 v0.2.4 真实截图 — 没有臃肿的独立图像编辑器窗口。',
       cards: {
         recording: {
           title: 'SCStream + AVAssetWriter fMP4 录屏',
@@ -463,14 +463,14 @@ export const COPY: Record<Locale, Copy> = {
           desc: '从 256 MiB 下调至 64 MiB，并在遮罩、预览或贴图窗口关闭时显式调用 budget().clear()。',
         },
         {
-          metric: '40 MiB',
-          title: '录屏预览解码上限',
-          desc: '受控的 AVAssetReader 帧解码预算，让 4K/5K 视频拖动预览保持丝滑且不飙升内存。',
+          metric: '0 MiB',
+          title: '流式视频预览与按需导出',
+          desc: '原生硬件 <video> 流式播放与按需 GIF 导出，彻底省去 4K/5K 录屏的预解码帧缓冲内存。',
         },
         {
           metric: '25s 空闲',
           title: '独立 --vision-worker',
-          desc: 'Apple Vision OCR 在独立子进程中执行，25 秒无活动后自动退出回收内存。',
+          desc: '单次上传合并执行 Apple Vision OCR 与二维码识别，25 秒无活动后子进程自动退出回收内存。',
         },
         {
           metric: '550 ms',
@@ -538,14 +538,14 @@ export const COPY: Record<Locale, Copy> = {
     },
     cta: {
       title: '准备好体验更快的捕获了吗？',
-      subtitle: '通过 Homebrew 一键安装 Apus v0.2.3，或直接下载已签名的 macOS 15+ DMG。',
+      subtitle: '通过 Homebrew 一键安装 Apus v0.2.4，或直接下载已签名的 macOS 15+ DMG。',
       brewLabel: 'Homebrew Cask',
       dmgArm: 'Apple Silicon DMG (arm64)',
       dmgIntel: 'Intel DMG (x86_64)',
       permTitle: '渐进式权限策略',
       permDesc:
         '仅在首次捕获时请求屏幕录制权限，辅助功能与麦克风均按需开启。自 v0.1.3 起发布包使用固定证书签名，后续升级自动保留权限；偏好设置内也提供一键重置重注册与状态自动刷新。',
-      footerNote: 'Apus v0.2.3 · MIT OR Apache-2.0 双许可 · 基于 Rust 与 NSH v0.11.0 构建',
+      footerNote: 'Apus v0.2.4 · MIT OR Apache-2.0 双许可 · 基于 Rust 与 NSH v0.11.0 构建',
     },
   },
 };

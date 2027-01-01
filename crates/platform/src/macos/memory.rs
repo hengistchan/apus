@@ -101,7 +101,7 @@ pub fn reclaim_idle_memory() {
     );
 }
 
-/// Schedules a debounced [`reclaim_idle_memory`] call after `RELIEF_DELAY` (1.2 s).
+/// Schedules a debounced [`reclaim_idle_memory`] call after `RELIEF_DELAY` (550 ms).
 ///
 /// Repeated calls within the debounce window coalesce into a single reclamation
 /// pass and spawn at most one short-lived worker thread (zero idle threads).

@@ -9,7 +9,7 @@
 An open-source, ultra-fast native desktop screenshot & screen recording app built with **Rust** and **Native Shell (NSH)**.<br/>
 Crafted for **macOS 15+** today, architected cleanly for Windows, Linux, and future TSX extensibility.
 
-[![Version](https://img.shields.io/badge/version-v0.2.3-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
+[![Version](https://img.shields.io/badge/version-v0.2.4-0ea5e9.svg?style=flat-square)](https://github.com/hengistchan/apus/releases)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-18181b.svg?style=flat-square&logo=apple&logoColor=white)](#quick-start)
 [![Rust & NSH](https://img.shields.io/badge/Rust-NSH%200.11-f97316.svg?style=flat-square&logo=rust&logoColor=white)](#architecture)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6.svg?style=flat-square)](./LICENSE-MIT)
@@ -67,7 +67,7 @@ Press `⌘⇧R` (or choose **Record Screen** from the menu bar) to select any wi
 - **Floating HUD, Inline Trim & Instant Preview**: Minimal pill outside the capture region with elapsed timer, **Pause/Resume**, live **Mic meter**, optional **Countdown**, and Stop (`■`). Stopping opens a native preview modal with streaming Frame 0 playback, **In/Out timeline Trim handles** (lossless MP4 passthrough + GIF frame trimming), **Open in Player**, **Save (`⌘S`)**, **Copy (`⌘C`)**, or **Discard** (asks to confirm before deleting the unsaved recording).
 
 <div align="center">
-  <img src="./docs/assets/recording-preview.png" alt="Apus v0.2.3 Recording Preview & Timeline Trim" width="760" />
+  <img src="./docs/assets/recording-preview.png" alt="Apus v0.2.4 Recording Preview & Timeline Trim" width="760" />
 </div>
 
 ### 🎯 Instant Multi-Monitor Capture & Smart Snap
@@ -109,20 +109,20 @@ Press `P` to float any capture as a borderless, always-on-top reference window. 
 - **Minimal Chrome**: Right-click or hover `⋯` for quick actions; double-click or `Esc` to dismiss.
 
 <div align="center">
-  <img src="./docs/assets/smart-pin.png" alt="Apus v0.2.3 Floating Smart Pin" width="460" />
+  <img src="./docs/assets/smart-pin.png" alt="Apus v0.2.4 Floating Smart Pin" width="460" />
 </div>
 
 ### ⚙️ Native macOS Preferences
 Clean bilingual (English / 简体中文) Preferences with dark & light modes, live global hotkey switching, toolbar customization, Display P3 / sRGB color profile selector, custom save directory picker, **Launch at Login**, **in-app Update Check**, and progressive privacy permission controls.
 
 <div align="center">
-  <img src="./docs/assets/preferences-general.png" alt="Apus v0.2.3 Preferences" width="520" />
+  <img src="./docs/assets/preferences-general.png" alt="Apus v0.2.4 Preferences" width="520" />
 </div>
 
 ### ⚡ Lean by Design
 Apus uses a 4-layer memory reclamation strategy so heavy captures never leave permanent bloat in your menu bar:
-1. **Bounded Caches**: Global NSH image cache capped at `64 MiB` (`256 MiB` default reduced), recording preview decode capped at `40 MiB` (`960px` max width), and on-demand GIF export (no speculative prebake).
-2. **Isolated OCR Worker**: Apple Vision runs in a dedicated `--vision-worker` subprocess that exits after 25s idle — keeping 50–140 MB of Espresso/BNNS weights out of the main process.
+1. **Bounded Caches & Zero Prebake**: Global NSH image cache capped at `64 MiB` (`256 MiB` default reduced), native hardware `<video>` streaming preview (zero eager RGBA frame-cache decoding), and on-demand GIF export.
+2. **Isolated Single-Upload OCR Worker**: Apple Vision text + barcode recognition runs in a single IPC upload inside a dedicated `--vision-worker` subprocess that exits after 25s idle — keeping 50–140 MB of Espresso/BNNS weights out of the main process.
 3. **Explicit Eviction on Close**: Closing Overlay, Pin, Scroll, or Recording Preview drops backing buffers immediately and clears NSH's image cache via `nsh_core::image::budget().clear()`.
 4. **OS Page Reclamation**: Debounced `malloc_zone_pressure_relief(NULL, 0)` returns freed dirty pages back to macOS 550ms after teardown.
 
@@ -202,7 +202,7 @@ Apus enforces a strict DAG so core logic stays 100% pure Rust and platform backe
 nsh.json        # NSH v0.11.0 manifest (overlay/screenSaver levels, accessory mode, TSX hook)
 crates/
 ├── core/       # Pure Rust domain logic (coords, Smart Snap, annotations, scroll stitching, GIF quantizer, fMP4 box utils)
-├── platform/   # OS traits + macOS 15+ backend (ScreenCaptureKit, AVAssetWriter fMP4, AVPlayer preview, Vision worker, objc2)
+├── platform/   # OS traits + macOS 15+ backend (ScreenCaptureKit, AVAssetWriter fMP4, CoreImage GPU filters, Vision worker v3, objc2)
 └── app/        # NSH v0.11.0 Pure Rust views (overlay, pin, scroll, recording/preview, settings), AppBridge & nsh-testing suites
 scripts/        # macOS bundling, signing, icon generation & E2E verification
 ```

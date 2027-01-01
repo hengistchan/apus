@@ -128,8 +128,8 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
     group: 'quick-start',
     title: 'Install & Permissions',
     summary:
-      'Install Apus v0.2.3 on macOS 15+ via Homebrew Cask or signed DMG, and configure progressive Screen Recording and Accessibility permissions.',
-    badge: 'v0.2.3',
+      'Install Apus v0.2.4 on macOS 15+ via Homebrew Cask or signed DMG, and configure progressive Screen Recording and Accessibility permissions.',
+    badge: 'v0.2.4',
     sections: [
       {
         id: 'requirements',
@@ -168,7 +168,7 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
             type: 'callout',
             variant: 'tip',
             title: 'Direct DMG Downloads',
-            body: 'Prefer a standalone installer? Download Apus-v0.2.3-macos-arm64.dmg (Apple Silicon) or Apus-v0.2.3-macos-x64.dmg (Intel) directly from GitHub Releases and drag Apus.app into /Applications.',
+            body: 'Prefer a standalone installer? Download Apus-v0.2.4-macos-arm64.dmg (Apple Silicon) or Apus-v0.2.4-macos-x64.dmg (Intel) directly from GitHub Releases and drag Apus.app into /Applications.',
           },
         ],
       },
@@ -653,14 +653,14 @@ const DOCS_EN: Record<DocSlug, DocPage> = {
                 'Capped down from 256 MiB with explicit budget().clear() whenever overlay, preview, or pin windows close.',
               ],
               [
-                '2. Preview Decode Cap',
-                '40 MiB',
-                'Bounded AVAssetReader frame decoding keeps scrubbing smooth on 4K/5K clips without runaway RAM spikes.',
+                '2. Streaming Video Preview',
+                '0 MiB Prebake',
+                'Native hardware <video> streaming playback and on-demand GIF export avoid eager RGBA frame caches on 4K/5K clips.',
               ],
               [
                 '3. Isolated OCR Worker',
                 '25s Idle',
-                'Apple Vision OCR runs inside a separate --vision-worker subprocess that exits cleanly after 25s of inactivity.',
+                'Single-upload Apple Vision OCR + barcode worker runs inside --vision-worker and exits cleanly after 25s idle.',
               ],
               [
                 '4. Pressure Relief',
@@ -766,8 +766,8 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
     group: 'quick-start',
     title: '安装与权限',
     summary:
-      '在 macOS 15+ 上通过 Homebrew Cask 或签名 DMG 安装 Apus v0.2.3，并了解渐进式屏幕录制与辅助功能权限策略。',
-    badge: 'v0.2.3',
+      '在 macOS 15+ 上通过 Homebrew Cask 或签名 DMG 安装 Apus v0.2.4，并了解渐进式屏幕录制与辅助功能权限策略。',
+    badge: 'v0.2.4',
     sections: [
       {
         id: 'requirements',
@@ -806,7 +806,7 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
             type: 'callout',
             variant: 'tip',
             title: '直接下载 DMG 安装包',
-            body: '也可以前往 GitHub Releases 直接下载 Apus-v0.2.3-macos-arm64.dmg（Apple Silicon）或 Apus-v0.2.3-macos-x64.dmg（Intel），拖入 /Applications 即可使用。',
+            body: '也可以前往 GitHub Releases 直接下载 Apus-v0.2.4-macos-arm64.dmg（Apple Silicon）或 Apus-v0.2.4-macos-x64.dmg（Intel），拖入 /Applications 即可使用。',
           },
         ],
       },
@@ -1161,8 +1161,8 @@ const DOCS_ZH: Record<DocSlug, DocPage> = {
             headers: ['层级', '上限 / 触发', '机制说明'],
             rows: [
               ['1. NSH 图像缓存上限', '64 MiB', '从 256 MiB 下调至 64 MiB，窗口关闭时显式调用 budget().clear()。'],
-              ['2. 录屏预览解码上限', '40 MiB', 'AVAssetReader 帧解码有界缓存，避免 4K/5K 视频拖动内存暴涨。'],
-              ['3. 隔离 OCR 子进程', '25s Idle', 'Apple Vision OCR 运行于独立 --vision-worker 子进程，空闲 25s 自动退出。'],
+              ['2. 流式录屏预览', '0 MiB 预解码', '原生硬件 <video> 流式播放与按需 GIF 导出，避免 4K/5K 视频预解码帧缓冲占用。'],
+              ['3. 隔离 OCR 子进程', '25s Idle', '单次上传合并执行 Apple Vision OCR 与二维码识别，子进程空闲 25s 自动退出。'],
               ['4. 堆内存压力释放', '550 ms', '重负载截图后防抖调用 malloc_zone_pressure_relief 归还未使用页。'],
             ],
           },
