@@ -1,8 +1,9 @@
 //! Release tooling for signed in-app updates.
 //!
 //! ```text
-//! update_sign keygen <private-key-file>   # prints the public key (hex)
-//! update_sign sign <file>                 # writes <file>.sig
+//! update_sign keygen <private-key-file>         # prints the public key (hex)
+//! update_sign sign <file>                       # writes <file>.sig
+//! update_sign verify <file> [<signature-file>]  # verifies against UPDATE_PUBLIC_KEY_HEX
 //! ```
 //!
 //! `sign` reads the 32-byte seed (hex) from `APUS_UPDATE_PRIVATE_KEY`.
@@ -66,8 +67,27 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("cannot write signature: {e}"))?;
             Ok(())
         }
-        _ => Err("usage: update_sign keygen <private-key-file> | sign <file>".into()),
+        ["verify", file] => verify_file(file, &format!("{file}.sig")),
+        ["verify", file, sig_file] => verify_file(file, sig_file),
+        _ => Err(
+            "usage: update_sign keygen <private-key-file> | sign <file> | verify <file> [<sig>]"
+                .into(),
+        ),
     }
+}
+
+fn verify_file(file: &str, sig_file: &str) -> Result<(), String> {
+    let data = std::fs::read(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let sig_hex =
+        std::fs::read_to_string(sig_file).map_err(|e| format!("cannot read {sig_file}: {e}"))?;
+    apus_platform::update::verify_update_signature(
+        apus_platform::update::UPDATE_PUBLIC_KEY_HEX,
+        &data,
+        sig_hex.trim(),
+    )
+    .map_err(|e| format!("signature verification failed for {file}: {e}"))?;
+    println!("verified Ed25519 signature for {file}");
+    Ok(())
 }
 
 fn main() {

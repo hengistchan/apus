@@ -49,6 +49,8 @@ fn create_system_medium_font(phys_font_size: f64) -> Option<CFRetained<CTFont>> 
     let traits_dict = unsafe {
         CFDictionary::<CFString, CFNumber>::from_slices(&[kCTFontWeightTrait], &[&weight_num])
     };
+    // SAFETY: `kCTFontTraitsAttribute` is a static CoreText key and `traits_dict`
+    // is a live retained `CFDictionary` passed as a single-element slice.
     let attrs_dict = unsafe {
         CFDictionary::<CFString, CFDictionary>::from_slices(
             &[kCTFontTraitsAttribute],

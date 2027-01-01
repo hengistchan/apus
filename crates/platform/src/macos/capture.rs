@@ -754,7 +754,9 @@ fn dispatch_display_capture(
     rx
 }
 
-pub(crate) use super::pixel_convert::{cg_image_to_opaque_rgba, cg_image_to_rgba};
+use super::pixel_convert::cg_image_to_opaque_rgba;
+#[cfg(test)]
+use super::pixel_convert::cg_image_to_rgba;
 
 #[cfg(test)]
 mod tests {

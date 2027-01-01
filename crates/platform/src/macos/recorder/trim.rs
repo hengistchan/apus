@@ -10,7 +10,7 @@ static TRIM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use apus_core::recording::RecordingFormat;
 use block2::RcBlock;
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::NSString;
 
 use super::gif::export_mp4_to_gif;
 use crate::GifExportOptions;
@@ -97,8 +97,7 @@ fn trim_mp4_inner(
     };
     use objc2_core_media::{CMTime, CMTimeFlags, CMTimeRange};
 
-    let src_ns = NSString::from_str(&src_path.to_string_lossy());
-    let src_url = NSURL::fileURLWithPath(&src_ns);
+    let src_url = crate::macos::file_url_from_path(src_path);
 
     let start = CMTime {
         value: (start_ms as i64) * 600 / 1000,
@@ -128,8 +127,7 @@ fn trim_mp4_inner(
         if tmp_path.exists() {
             let _ = std::fs::remove_file(&tmp_path);
         }
-        let tmp_ns = NSString::from_str(&tmp_path.to_string_lossy());
-        let tmp_url = NSURL::fileURLWithPath(&tmp_ns);
+        let tmp_url = crate::macos::file_url_from_path(&tmp_path);
         // SAFETY: Standard AVFoundation `AVAssetExportSession` usage on a
         // background thread; completion block signals via `sync_channel`.
         let export_res = unsafe {

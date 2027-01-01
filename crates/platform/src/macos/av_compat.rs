@@ -8,20 +8,9 @@
 
 use block2::DynBlock;
 use objc2::rc::Retained;
-use objc2_av_foundation::{
-    AVAsset, AVAssetExportSession, AVAssetImageGenerator, AVAssetTrack, AVMediaType,
-};
+use objc2_av_foundation::{AVAsset, AVAssetExportSession, AVAssetTrack, AVMediaType};
 use objc2_core_foundation::CGSize;
-use objc2_core_graphics::CGImage;
-use objc2_core_media::CMTime;
-use objc2_foundation::{NSArray, NSError};
-
-/// Reads `AVAsset.duration` synchronously on a background thread.
-#[allow(deprecated)]
-pub(crate) fn asset_duration(asset: &AVAsset) -> CMTime {
-    // SAFETY: `AVAsset::duration` is a read-only getter returning `CMTime`.
-    unsafe { asset.duration() }
-}
+use objc2_foundation::NSArray;
 
 /// Reads `AVAsset.tracksWithMediaType:` synchronously on a background thread.
 #[allow(deprecated)]
@@ -44,16 +33,6 @@ pub(crate) fn video_track_display_size(track: &AVAssetTrack) -> (f64, f64) {
     let rot_w = (nat.width * xform.a + nat.height * xform.c).abs();
     let rot_h = (nat.width * xform.b + nat.height * xform.d).abs();
     (rot_w, rot_h)
-}
-
-/// Extracts a single `CGImage` frame at `requested_time` synchronously.
-#[allow(deprecated)]
-pub(crate) fn generator_copy_cg_image(
-    generator: &AVAssetImageGenerator,
-    requested_time: CMTime,
-) -> Result<Retained<CGImage>, Retained<NSError>> {
-    // SAFETY: `requested_time` is a valid `CMTime` and `actual_time` is null.
-    unsafe { generator.copyCGImageAtTime_actualTime_error(requested_time, std::ptr::null_mut()) }
 }
 
 /// Runs `AVAssetExportSession.exportAsynchronouslyWithCompletionHandler:`.

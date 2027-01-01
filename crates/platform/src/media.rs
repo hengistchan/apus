@@ -1,12 +1,8 @@
-//! Cross-platform media preview, transcoding, trimming, and GPU filter facades.
+//! Cross-platform media transcoding, trimming, and GPU filter facades.
 //!
 //! ## Backend Contract
 //!
 //! Each OS backend module (`macos`, and future `windows` / `linux`) provides:
-//! - Preview audio playback wrapped by [`PreviewAudioPlayer`]
-//!   (`open`, `play`, `pause`, `seek_ms`, `set_muted`, `set_rate`, `current_time_ms`).
-//! - Streaming and buffered preview frame decoders backing
-//!   [`load_recording_preview_stream`] and [`load_recording_preview_frames`].
 //! - Offline MP4-to-GIF transcoding backing [`export_mp4_to_gif`].
 //! - Lossless/re-encoded media trimming backing [`trim_recording`] and
 //!   [`trim_recording_with_gif_options`].
@@ -15,123 +11,11 @@
 //!   pure-Rust CPU compositing in `apus-core`).
 
 use crate::error::PlatformError;
-use crate::traits::PreviewFrame;
 
 #[cfg(target_os = "macos")]
 use crate::macos;
 #[cfg(target_os = "macos")]
 use crate::traits::ImageFilterBackend as _;
-
-/// Lightweight audio player synchronized with the post-recording preview scrubber.
-#[derive(Debug)]
-pub struct PreviewAudioPlayer {
-    #[cfg(target_os = "macos")]
-    pub(crate) inner: macos::MacPreviewAudioPlayer,
-}
-
-impl PreviewAudioPlayer {
-    /// Opens a local media file (e.g. `.mp4`) for synchronized audio playback.
-    pub fn open(path: &std::path::Path) -> Result<Self, PlatformError> {
-        #[cfg(target_os = "macos")]
-        {
-            Ok(Self {
-                inner: macos::MacPreviewAudioPlayer::open(path)?,
-            })
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = path;
-            Err(PlatformError::Unimplemented("preview audio player"))
-        }
-    }
-
-    /// Starts or resumes playback at the configured rate.
-    pub fn play(&self) {
-        #[cfg(target_os = "macos")]
-        self.inner.play();
-    }
-
-    /// Pauses playback.
-    pub fn pause(&self) {
-        #[cfg(target_os = "macos")]
-        self.inner.pause();
-    }
-
-    /// Seeks playback to `ms` milliseconds.
-    pub fn seek_ms(&self, ms: u64) {
-        #[cfg(target_os = "macos")]
-        self.inner.seek_ms(ms);
-        #[cfg(not(target_os = "macos"))]
-        let _ = ms;
-    }
-
-    /// Mutes or unmutes audio output.
-    pub fn set_muted(&self, muted: bool) {
-        #[cfg(target_os = "macos")]
-        self.inner.set_muted(muted);
-        #[cfg(not(target_os = "macos"))]
-        let _ = muted;
-    }
-
-    /// Updates playback rate.
-    pub fn set_rate(&self, rate: f32) {
-        #[cfg(target_os = "macos")]
-        self.inner.set_rate(rate);
-        #[cfg(not(target_os = "macos"))]
-        let _ = rate;
-    }
-
-    /// Returns the current playback position in milliseconds, or `None` if unavailable.
-    #[must_use]
-    pub fn current_time_ms(&self) -> Option<u64> {
-        #[cfg(target_os = "macos")]
-        {
-            self.inner.current_time_ms()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
-        }
-    }
-}
-
-/// Streams up to `max_frames` decoded preview frames from a recorded `.mp4` or
-/// `.gif` file via `on_frame` so Frame 0 displays immediately (< 100ms).
-/// Returns the exact total media duration in milliseconds.
-pub fn load_recording_preview_stream(
-    path: &std::path::Path,
-    max_width: u32,
-    max_frames: usize,
-    on_frame: impl FnMut(PreviewFrame) -> bool,
-) -> Result<u64, PlatformError> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::recorder::load_recording_preview_stream(path, max_width, max_frames, on_frame)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (path, max_width, max_frames, on_frame);
-        Err(PlatformError::Unimplemented("recording preview decoding"))
-    }
-}
-
-/// Decodes up to `max_frames` preview frames from a recorded `.mp4` or `.gif`
-/// file so the post-recording preview window can play it smoothly.
-pub fn load_recording_preview_frames(
-    path: &std::path::Path,
-    max_width: u32,
-    max_frames: usize,
-) -> Result<Vec<PreviewFrame>, PlatformError> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::recorder::load_recording_preview_frames(path, max_width, max_frames)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (path, max_width, max_frames);
-        Err(PlatformError::Unimplemented("recording preview decoding"))
-    }
-}
 
 /// Configuration for offline 2-Pass MP4-to-GIF transcoding via `AVAssetReader`.
 #[derive(Debug, Clone, Copy, PartialEq)]
