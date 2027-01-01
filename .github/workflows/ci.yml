@@ -3,7 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "website/**"
+      - "docs/**"
+      - "README*.md"
+      - "Casks/**"
   pull_request:
+    paths-ignore:
+      - "website/**"
+      - "docs/**"
+      - "README*.md"
+      - "Casks/**"
 
 permissions:
   contents: read
@@ -29,16 +39,18 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy apus-core and apus-platform (non-macOS)
-        run: cargo clippy -p apus-core -p apus-platform --all-targets -- -D warnings
+        run: cargo clippy -p apus-core -p apus-platform --all-targets --locked -- -D warnings
       - name: Test apus-core and apus-platform (non-macOS)
-        run: cargo test -p apus-core -p apus-platform
-      - name: Check apus-core benchmark targets
-        run: cargo check -p apus-core --benches
+        run: cargo test -p apus-core -p apus-platform --locked
+      - name: Check rustdoc links and warnings (non-macOS)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps -p apus-core -p apus-platform --locked
       - name: Check shell script syntax
         run: bash -n scripts/*.sh
       - name: Verify apus-core has zero UI framework or OS dependencies
         run: |
-          TREE=$(cargo tree -p apus-core)
+          TREE=$(cargo tree -p apus-core --locked)
           echo "$TREE"
           if echo "$TREE" | grep -E "nsh-|gpui|objc2|core-graphics|raw-window-handle"; then
             echo "ERROR: apus-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
@@ -46,7 +58,7 @@ jobs:
           fi
       - name: Verify apus-platform has zero UI framework dependencies
         run: |
-          TREE=$(cargo tree -p apus-platform)
+          TREE=$(cargo tree -p apus-platform --locked)
           if echo "$TREE" | grep -E "nsh-|gpui"; then
             echo "ERROR: apus-platform must not depend on NSH or GPUI UI framework crates."
             exit 1
@@ -62,19 +74,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-workspace-macos
-      - name: Check formatting
-        run: cargo fmt --all -- --check
       - name: Clippy workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
-        run: cargo test --workspace
-      - name: Check workspace benchmark targets
-        run: cargo check --workspace --benches
-      - name: Check shell script syntax
-        run: bash -n scripts/*.sh
+        run: cargo test --workspace --locked
+      - name: Check workspace rustdoc warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --locked
       - name: Verify apus-core has zero UI framework or OS dependencies
         run: |
-          TREE=$(cargo tree -p apus-core)
+          TREE=$(cargo tree -p apus-core --locked)
           echo "$TREE"
           if echo "$TREE" | grep -E "nsh-|gpui|objc2|core-graphics|raw-window-handle"; then
             echo "ERROR: apus-core must remain 100% pure Rust without NSH, GPUI, or OS crates."
@@ -82,7 +92,7 @@ jobs:
           fi
       - name: Verify apus-platform has zero UI framework dependencies
         run: |
-          TREE=$(cargo tree -p apus-platform)
+          TREE=$(cargo tree -p apus-platform --locked)
           if echo "$TREE" | grep -E "nsh-|gpui"; then
             echo "ERROR: apus-platform must not depend on NSH or GPUI UI framework crates."
             exit 1
@@ -98,7 +108,7 @@ jobs:
           import sys
           bad = []
           for p in Path("crates/app/src").rglob("*.rs"):
-              if p.name == "i18n.rs":
+              if p.name in ("i18n.rs", "tests.rs"):
                   continue
               for idx, line in enumerate(p.read_text().splitlines(), 1):
                   if line.strip().startswith("#[cfg(test)]"):
